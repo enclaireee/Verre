@@ -19,6 +19,24 @@ public readonly record struct SpringConfig(double Stiffness, double Damping, dou
 
     /// <summary>Smooth slide for Dock Smart Dodge hide/show.</summary>
     public static SpringConfig DockSlide { get; } = new(Stiffness: 340, Damping: 31);
+
+    /// <summary>Snappy entrance for Alt+Tab switcher (~140ms).</summary>
+    public static SpringConfig SwitcherOpen { get; } = new(Stiffness: 520, Damping: 34);
+
+    /// <summary>Ultra-crisp dismissal for Alt+Tab switcher (~90ms).</summary>
+    public static SpringConfig SwitcherClose { get; } = new(Stiffness: 720, Damping: 42);
+
+    /// <summary>Silky liquid selection halo glide across Alt+Tab / Spotlight / Workspace pills.</summary>
+    public static SpringConfig SelectionGlide { get; } = new(Stiffness: 560, Damping: 36);
+
+    /// <summary>Fast confident arrival for Spotlight & Clipboard overlays.</summary>
+    public static SpringConfig SpotlightOpen { get; } = new(Stiffness: 460, Damping: 34);
+
+    /// <summary>Instantaneous retraction for Spotlight & Clipboard overlays.</summary>
+    public static SpringConfig SpotlightClose { get; } = new(Stiffness: 640, Damping: 42);
+
+    /// <summary>Fluid horizontal morph for Unified Living Center Notch OSD.</summary>
+    public static SpringConfig OsdMorph { get; } = new(Stiffness: 400, Damping: 30);
 }
 
 /// <summary>

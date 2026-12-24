@@ -2,7 +2,7 @@
 
 > **Date:** 2026-12-24  
 > **Canonical Local Path:** `C:\Users\muhfa\OneDrive\Documents\04_Proyek_dan_Teknis\Software_dan_Web\Verre`  
-> **Status:** v0.1.0 Working MVP — Release build green (`0 warnings`, `0 errors`), `6/6` xUnit tests passing, visually verified on Windows 11 (1920×1080), indexed in Windows Start Menu & App Paths.
+> **Status:** v2.1.0 Super Utility Polish Release — Release build green (`0 warnings`, `0 errors`), `17/17` xUnit tests passing, zero WinForms dependency, zero-WPF `--watchdog` force-kill taskbar/workspace guard verified live, Start-on-Windows-Login enabled, Flow Launcher cleanly uninstalled (config backed up under `%APPDATA%\Verre\backups\`), visually verified on Windows 11 26H2 (Build 26300).
 
 ---
 

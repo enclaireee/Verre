@@ -49,6 +49,15 @@ public sealed class ShellSettings
     public NotchSettings Notch { get; set; } = new();
     public DockSettings Dock { get; set; } = new();
     public ThemeSettings Theme { get; set; } = new();
+    public WorkspaceSettings Workspaces { get; set; } = new();
+    public AltTabSettings AltTab { get; set; } = new();
+    public SpotlightSettings Spotlight { get; set; } = new();
+    public ClipboardSettings Clipboard { get; set; } = new();
+    public OsdSettings Osd { get; set; } = new();
+    public CaptureSettings Capture { get; set; } = new();
+    public ScratchpadSettings Scratchpad { get; set; } = new();
+    public HotkeySettings Hotkeys { get; set; } = new();
+    public StartupSettings Startup { get; set; } = new();
     public Dictionary<string, bool> EnabledWidgets { get; set; } = new(StringComparer.OrdinalIgnoreCase)
     {
         ["system-menu"] = true,
@@ -83,6 +92,7 @@ public sealed class DockSettings
 {
     public bool Enabled { get; set; } = true;
     public bool ReplaceWindowsTaskbar { get; set; } = true;
+    public bool RestoreTaskbarOnExitOrKill { get; set; } = true;
     public DockVisibilityMode VisibilityMode { get; set; } = DockVisibilityMode.SmartDodge;
     public int IconSizePx { get; set; } = 36;
     public int BottomMarginPx { get; set; } = 8;

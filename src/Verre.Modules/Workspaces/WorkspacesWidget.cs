@@ -1,108 +1,195 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Threading;
 using Verre.Core.Contracts;
 
 namespace Verre.Modules.Workspaces;
 
 /// <summary>
-/// Ultra-minimal Windows 11 Virtual Desktop indicator pills in the Left zone.
-/// Click any dot to jump desktops, scroll wheel to cycle desktops, or click the single dot to open Task View.
+/// Dynamic Hyprland-style Workspace pills (1..9) in the Top Bar Left zone.
+/// Resting minimalism: only shows the active workspace + occupied workspaces.
+/// Click to jump, scroll wheel to cycle, right-click for auto-tiling and workspace actions.
 /// </summary>
 public sealed class WorkspacesWidget : ITopBarWidget
 {
-    private readonly IVirtualDesktopService _desktops;
-    private readonly StackPanel _strip = new() { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-    private readonly Border _container = new() { Background = Brushes.Transparent, Padding = new Thickness(4, 2, 4, 2), Cursor = Cursors.Hand };
-    private DispatcherTimer? _pollTimer;
-    private VirtualDesktopSnapshot _lastSnap = new(-1, -1, false);
+    private readonly IWorkspaceService _workspaces;
+    private readonly StackPanel _strip = new()
+    {
+        Orientation = Orientation.Horizontal,
+        VerticalAlignment = VerticalAlignment.Center
+    };
+    private readonly Border _container;
+    private string _lastSignature = string.Empty;
 
     public string Id => "workspaces";
-    public string DisplayName => "Virtual Desktops";
+    public string DisplayName => "Linux Workspaces";
     public TopBarZone Zone => TopBarZone.Left;
     public int Order => 20;
 
-    public WorkspacesWidget(IVirtualDesktopService desktops)
+    public WorkspacesWidget(IWorkspaceService workspaces)
     {
-        _desktops = desktops;
-        _container.Child = _strip;
-        _container.ToolTip = "Scroll to switch desktops · Click to jump";
+        _workspaces = workspaces;
+
+        _container = new Border
+        {
+            Background = Brushes.Transparent,
+            Padding = new Thickness(4, 2, 4, 2),
+            Cursor = Cursors.Hand,
+            ToolTip = "Alt+1..9 switch · Alt+Shift+1..9 move · Alt+T auto-tile · Scroll to cycle",
+            Child = _strip
+        };
+
         _container.MouseWheel += (_, e) =>
         {
-            if (e.Delta > 0) _desktops.SwitchToPrevious();
-            else if (e.Delta < 0) _desktops.SwitchToNext();
-            RefreshNow();
+            e.Handled = true;
+            _workspaces.SwitchRelative(e.Delta > 0 ? -1 : 1);
         };
+
+        _container.ContextMenu = BuildContextMenu();
     }
 
     public object CreateView() => _container;
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _container.Dispatcher.Invoke(() =>
-        {
-            RefreshNow();
-            _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
-            _pollTimer.Tick += (_, _) => RefreshNow();
-            _pollTimer.Start();
-        });
+        _workspaces.WorkspaceChanged += OnWorkspaceChanged;
+        _container.Dispatcher.Invoke(() => Render(_workspaces.GetSnapshot()));
         return Task.CompletedTask;
     }
 
-    private void RefreshNow()
+    private void OnWorkspaceChanged(object? sender, WorkspaceSnapshot snapshot)
     {
-        var snap = _desktops.GetSnapshot();
-        if (snap == _lastSnap) return;
-        _lastSnap = snap;
+        _container.Dispatcher.BeginInvoke(() => Render(snapshot));
+    }
+
+    private void Render(WorkspaceSnapshot snap)
+    {
+        var visible = snap.Workspaces
+            .Where(w => w.IsActive || w.IsOccupied)
+            .ToList();
+
+        if (visible.Count == 0 && snap.Workspaces.Count > 0)
+            visible.Add(snap.Workspaces[0]);
+
+        string sig = string.Join("|", visible.Select(w => $"{w.Index}:{w.Label}:{w.IsActive}:{w.IsAutoTiling}:{w.WindowCount}"));
+        if (string.Equals(sig, _lastSignature, StringComparison.Ordinal))
+            return;
+        _lastSignature = sig;
 
         _strip.Children.Clear();
-        if (!snap.IsAvailable || snap.DesktopCount <= 1)
-        {
-            // Keep resting bar ultra-minimal: tiny subtle Task View dot when only 1 desktop exists
-            var single = new Border
-            {
-                Width = 6,
-                Height = 6,
-                CornerRadius = new CornerRadius(3),
-                Margin = new Thickness(3, 0, 3, 0),
-                Opacity = 0.45,
-                ToolTip = "Desktop 1 · Click for Task View"
-            };
-            single.SetResourceReference(Border.BackgroundProperty, "TextSecondaryBrush");
-            single.MouseLeftButtonUp += (_, _) => _desktops.OpenTaskView();
-            _strip.Children.Add(single);
-            return;
-        }
 
-        int shown = Math.Min(snap.DesktopCount, 8);
-        for (int i = 0; i < shown; i++)
+        foreach (var ws in visible)
         {
-            int targetIdx = i;
-            bool active = i == snap.CurrentIndex;
+            int targetIdx = ws.Index;
+
+            var inner = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            var numText = new TextBlock
+            {
+                Text = ws.Label,
+                FontSize = 11,
+                FontWeight = ws.IsActive ? FontWeights.SemiBold : FontWeights.Medium,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            numText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+            numText.SetResourceReference(TextBlock.ForegroundProperty, ws.IsActive ? "TextPrimaryBrush" : "TextSecondaryBrush");
+            Typography.SetNumeralAlignment(numText, FontNumeralAlignment.Tabular);
+            inner.Children.Add(numText);
+
+            if (ws.IsAutoTiling)
+            {
+                var tileGlyph = new TextBlock
+                {
+                    Text = "\uE80A", // Grid/tile glyph
+                    FontSize = 9,
+                    Margin = new Thickness(4, 0.5, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Opacity = ws.IsActive ? 0.95 : 0.65
+                };
+                tileGlyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
+                tileGlyph.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+                inner.Children.Add(tileGlyph);
+            }
+
             var pill = new Border
             {
-                Width = active ? 16 : 6,
-                Height = 6,
-                CornerRadius = new CornerRadius(3),
-                Margin = new Thickness(2.5, 0, 2.5, 0),
-                Opacity = active ? 0.95 : 0.42,
-                ToolTip = $"Desktop {i + 1}"
+                MinWidth = 20,
+                Height = 20,
+                Padding = new Thickness(6.5, 0, 6.5, 0),
+                Margin = new Thickness(1.5, 0, 1.5, 0),
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(ws.IsActive ? 1 : 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = inner,
+                ToolTip = ws.IsAutoTiling
+                    ? $"Workspace {ws.Index} ({ws.WindowCount} win · Auto-Tile)"
+                    : $"Workspace {ws.Index} ({ws.WindowCount} win)"
             };
-            pill.SetResourceReference(Border.BackgroundProperty, active ? "TextPrimaryBrush" : "TextSecondaryBrush");
+
+            if (ws.IsActive)
+            {
+                pill.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
+                pill.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+            }
+            else
+            {
+                pill.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+                pill.Opacity = 0.78;
+            }
+
+            pill.MouseEnter += (_, _) =>
+            {
+                if (!ws.IsActive) pill.Opacity = 1.0;
+            };
+            pill.MouseLeave += (_, _) =>
+            {
+                if (!ws.IsActive) pill.Opacity = 0.78;
+            };
             pill.MouseLeftButtonUp += (_, e) =>
             {
                 e.Handled = true;
-                _desktops.SwitchToIndex(targetIdx);
-                RefreshNow();
+                _workspaces.SwitchToWorkspace(targetIdx);
             };
+
             _strip.Children.Add(pill);
         }
     }
 
+    private ContextMenu BuildContextMenu()
+    {
+        var menu = new ContextMenu();
+
+        var toggleTile = new MenuItem { Header = "Toggle Auto-Tiling on Active Workspace (Alt+T)" };
+        toggleTile.Click += (_, _) => _workspaces.ToggleAutoTiling();
+        menu.Items.Add(toggleTile);
+
+        var jumpMenu = new MenuItem { Header = "Jump to Workspace" };
+        for (int i = 1; i <= 9; i++)
+        {
+            int wsIdx = i;
+            var item = new MenuItem { Header = $"Workspace {wsIdx}  (Alt+{wsIdx})" };
+            item.Click += (_, _) => _workspaces.SwitchToWorkspace(wsIdx);
+            jumpMenu.Items.Add(item);
+        }
+        menu.Items.Add(jumpMenu);
+
+        menu.Items.Add(new Separator());
+
+        var restoreAll = new MenuItem { Header = "Restore All Workspace Windows (Ctrl+Alt+Shift+W)" };
+        restoreAll.Click += (_, _) => _workspaces.RestoreAllWindows();
+        menu.Items.Add(restoreAll);
+
+        return menu;
+    }
+
     public void Dispose()
     {
-        _pollTimer?.Stop();
+        _workspaces.WorkspaceChanged -= OnWorkspaceChanged;
     }
 }

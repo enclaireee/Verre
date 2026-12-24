@@ -84,7 +84,12 @@
         "replaceWindowsTaskbar": {
           "type": "boolean",
           "default": true,
-          "description": "Cleanly hides the native Windows taskbar while Verre is running (always restored on exit, crash, tray menu, or Ctrl+Alt+Shift+T)."
+          "description": "Cleanly hides the native Windows taskbar while Verre is running (always restorable via tray menu or Ctrl+Alt+Shift+T)."
+        },
+        "restoreTaskbarOnExitOrKill": {
+          "type": "boolean",
+          "default": true,
+          "description": "Optional crash/kill watchdog: automatically unhides the native Windows taskbar whenever Verre is closed OR force-killed in Task Manager."
         },
         "visibilityMode": {
           "type": "string",
@@ -156,6 +161,111 @@
           "default": true,
           "description": "When enabled, honors Windows' Reduce Motion / Animation Effects preference and replaces springs with clean fades."
         }
+      }
+    },
+    "workspaces": {
+      "type": "object",
+      "description": "Linux/Hyprland-style instant DWM-cloaked workspaces (Alt+1..9), keyboard snapping (Win+Alt+Arrows), and opt-in BSP auto-tiling.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "maxWorkspaces": { "type": "integer", "minimum": 1, "maximum": 9, "default": 9 },
+        "dockFilterCurrentWorkspace": { "type": "boolean", "default": true },
+        "followMovedWindow": { "type": "boolean", "default": true },
+        "defaultAutoTile": { "type": "boolean", "default": false },
+        "gapOuterPx": { "type": "integer", "minimum": 0, "maximum": 48, "default": 8 },
+        "gapInnerPx": { "type": "integer", "minimum": 0, "maximum": 48, "default": 8 },
+        "customNames": { "type": "object", "additionalProperties": { "type": "string" } },
+        "appRules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["processName", "workspaceIndex"],
+            "properties": {
+              "processName": { "type": "string" },
+              "workspaceIndex": { "type": "integer", "minimum": 1, "maximum": 9 }
+            }
+          }
+        }
+      }
+    },
+    "altTab": {
+      "type": "object",
+      "description": "Fluid Tahoe Glass Alt+Tab switcher with hardware-accelerated DWM live thumbnails.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "currentWorkspaceOnlyDefault": { "type": "boolean", "default": true },
+        "showLiveThumbnails": { "type": "boolean", "default": true },
+        "enableSameAppCycle": { "type": "boolean", "default": true }
+      }
+    },
+    "spotlight": {
+      "type": "object",
+      "description": "Pre-warmed Tahoe Glass Spotlight launcher (Alt+Space) with direct Everything IPC, inline tools, and Ctrl+K Action Panel.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "maxResults": { "type": "integer", "minimum": 4, "maximum": 14, "default": 8 },
+        "enableEverythingIpc": { "type": "boolean", "default": true },
+        "enablePreviewPane": { "type": "boolean", "default": true },
+        "enableFrecency": { "type": "boolean", "default": true },
+        "enableBookmarks": { "type": "boolean", "default": true },
+        "webBangs": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "clipboard": {
+      "type": "object",
+      "description": "Local Clipboard History Manager (Alt+V) with SHA-256 deduplication and password-manager exclusions.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "maxItems": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 250 },
+        "captureImages": { "type": "boolean", "default": true },
+        "ignoredProcesses": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "osd": {
+      "type": "object",
+      "description": "Unified Living Center Notch OSD for Volume, Brightness, Workspace switches, and CapsLock.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "showVolume": { "type": "boolean", "default": true },
+        "showBrightness": { "type": "boolean", "default": true },
+        "showWorkspaceSwitch": { "type": "boolean", "default": true },
+        "showCapsLock": { "type": "boolean", "default": true },
+        "durationMs": { "type": "integer", "minimum": 500, "maximum": 4000, "default": 1200 }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "description": "Quick Screen Capture Suite (WinRT OCR, Loupe Color Picker, Region + Pin-to-Screen).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "defaultColorFormat": { "type": "string", "enum": ["Hex", "RGB", "HSL"], "default": "Hex" },
+        "saveDirectory": { "type": "string", "default": "" }
+      }
+    },
+    "scratchpad": {
+      "type": "object",
+      "description": "Quick Floating Scratchpad (Alt+N) synced to %APPDATA%\\Verre\\scratchpad.md.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "useMonospace": { "type": "boolean", "default": false },
+        "pinOnTop": { "type": "boolean", "default": false }
+      }
+    },
+    "hotkeys": {
+      "type": "object",
+      "description": "Global low-level keyboard hook settings, fullscreen bypass, ignored apps, and customizable chord map.",
+      "properties": {
+        "bypassInFullscreen": { "type": "boolean", "default": true },
+        "ignoredProcesses": { "type": "array", "items": { "type": "string" } },
+        "bindings": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "startup": {
+      "type": "object",
+      "description": "Windows login autostart and multi-monitor top bar preferences.",
+      "properties": {
+        "launchOnWindowsLogin": { "type": "boolean", "default": false },
+        "multiMonitorTopBar": { "type": "boolean", "default": true }
       }
     },
     "enabledWidgets": {

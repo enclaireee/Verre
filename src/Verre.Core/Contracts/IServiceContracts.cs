@@ -134,7 +134,9 @@ public sealed record DockAppInfo(
     bool IsPinned,
     bool IsRunning,
     bool IsFocused,
-    IReadOnlyList<nint> WindowHandles);
+    IReadOnlyList<nint> WindowHandles,
+    bool IsRunningOnOtherWorkspace = false,
+    int? OtherWorkspaceIndex = null);
 
 public interface IRunningAppsService : IDisposable
 {

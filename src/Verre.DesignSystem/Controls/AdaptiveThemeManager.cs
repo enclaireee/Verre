@@ -47,7 +47,12 @@ public static class AdaptiveThemeManager
             SetBrush(resources, "TextMutedBrush", Color.FromRgb(106, 116, 134));
             SetBrush(resources, "HoverPillFill", Color.FromArgb(24, 15, 20, 30));
             SetBrush(resources, "PressedPillFill", Color.FromArgb(40, 15, 20, 30));
-            SetBrush(resources, "SubtleControlFill", Color.FromArgb(22, 15, 20, 30));
+            SetBrush(resources, "SubtleControlFill", Color.FromArgb(20, 15, 20, 30));
+            SetBrush(resources, "GlassCardFill", Color.FromArgb(14, 15, 20, 30));
+            SetBrush(resources, "KeycapFill", Color.FromArgb(18, 15, 20, 30));
+            SetBrush(resources, "KeycapBorderBrush", Color.FromArgb(34, 15, 20, 30));
+            SetBrush(resources, "ScrollThumbBrush", Color.FromArgb(48, 20, 26, 36));
+            SetBrush(resources, "ScrollThumbHoverBrush", Color.FromArgb(88, 20, 26, 36));
             SetBrush(resources, "DividerBrush", Color.FromArgb(26, 15, 20, 30));
             SetBrush(resources, "SpecularBottomLineBrush", Color.FromArgb(38, 15, 20, 30));
 
@@ -73,6 +78,11 @@ public static class AdaptiveThemeManager
             SetBrush(resources, "HoverPillFill", Color.FromArgb(30, 255, 255, 255));
             SetBrush(resources, "PressedPillFill", Color.FromArgb(48, 255, 255, 255));
             SetBrush(resources, "SubtleControlFill", Color.FromArgb(22, 255, 255, 255));
+            SetBrush(resources, "GlassCardFill", Color.FromArgb(14, 255, 255, 255));
+            SetBrush(resources, "KeycapFill", Color.FromArgb(22, 255, 255, 255));
+            SetBrush(resources, "KeycapBorderBrush", Color.FromArgb(42, 255, 255, 255));
+            SetBrush(resources, "ScrollThumbBrush", Color.FromArgb(48, 255, 255, 255));
+            SetBrush(resources, "ScrollThumbHoverBrush", Color.FromArgb(86, 255, 255, 255));
             SetBrush(resources, "DividerBrush", Color.FromArgb(24, 255, 255, 255));
             SetBrush(resources, "SpecularBottomLineBrush", Color.FromArgb(32, 255, 255, 255));
 
@@ -93,6 +103,7 @@ public static class AdaptiveThemeManager
 
         SetBrush(resources, "AccentBrush", accentColor);
         SetBrush(resources, "AccentSoftFill", Color.FromArgb(48, accentColor.R, accentColor.G, accentColor.B));
+        SetBrush(resources, "AccentBorderBrush", Color.FromArgb(115, accentColor.R, accentColor.G, accentColor.B));
     }
 
     private static void SetBrush(ResourceDictionary resources, string key, Color color)

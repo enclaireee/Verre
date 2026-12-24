@@ -35,7 +35,8 @@ Verre can be configured in two synchronized ways:
 | Key | Type | Default | Allowed Values / Notes |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `boolean` | `true` | Turns the floating bottom dock on or off. |
-| `replaceWindowsTaskbar` | `boolean` | `true` | Cleanly hides the native Windows taskbar while Verre runs. Always restored on Quit, crash, tray menu, or **`Ctrl+Alt+Shift+T`**. |
+| `replaceWindowsTaskbar` | `boolean` | `true` | Cleanly hides the native Windows taskbar while Verre runs (emergency hotkey **`Ctrl+Alt+Shift+T`**). |
+| `restoreTaskbarOnExitOrKill` | `boolean` | `true` | Optional zero-CPU crash/kill watchdog: automatically unhides the native Windows taskbar whenever Verre is closed OR force-killed via Task Manager. |
 | `visibilityMode` | `enum` | `"SmartDodge"` | `"SmartDodge"` (visible on desktop, glides away when any window maximizes/overlaps it, pops back on bottom-edge hover), `"AlwaysVisible"`, or `"AlwaysAutoHide"`. |
 | `iconSizePx` | `integer` | `36` | `28`–`52`. Icon size inside the floating dock capsule. |
 | `bottomMarginPx` | `integer` | `8` | `0`–`32`. Gap in pixels above the bottom screen edge. |
@@ -117,7 +118,44 @@ You can either click **Verre Settings → Bottom Dock → + Add App (.exe)**, ri
 
 ---
 
+### `workspaces` — Linux-Style Instant Cloak Workspaces & Snapping
+| Key | Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `boolean` | `true` | Enables instant `<5ms` `WCA_CLOAK` workspaces (`Alt+1..9`, `Alt+Shift+1..9`, `Ctrl+Alt+Left/Right`). |
+| `dockFilterCurrentWorkspace` | `boolean` | `true` | Filters Bottom Dock running apps strictly to the active workspace (+ pinned apps). |
+| `followMovedWindow` | `boolean` | `true` | Follows a window to its destination workspace on `Alt+Shift+1..9`. |
+| `defaultAutoTile` | `boolean` | `false` | Starts workspaces in BSP auto-tiling mode (always toggleable per workspace with `Alt+T`). |
+| `gapOuterPx` / `gapInnerPx` | `integer` | `8` | Pixel gaps for `Win+Alt+Arrows` snapping and BSP auto-tiling. |
+| `appRules` | `array` | `[]` | Auto-route new windows by process name, e.g. `{ "processName": "Code", "workspaceIndex": 2 }`. |
+
+### `altTab` — Fluid Tahoe Glass Switcher
+| Key | Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `boolean` | `true` | Replaces native Windows `Alt+Tab` with hardware-accelerated live DWM thumbnail strip. |
+| `currentWorkspaceOnlyDefault` | `boolean` | `true` | Shows current workspace by default; press `Space` while holding `Alt` to toggle all workspaces. |
+| `showLiveThumbnails` | `boolean` | `true` | Uses GPU-composited `DwmRegisterThumbnail` previews (`W` closes, `M` minimizes, `1–9` moves). |
+| `enableSameAppCycle` | `boolean` | `true` | Enables ``Alt+` `` to cycle windows of the active application. |
+
+### `spotlight` — Pre-Warmed Tahoe Spotlight (`Alt+Space`)
+| Key | Type | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `maxResults` | `integer` | `8` | Maximum displayed result rows (`4`–`14`). |
+| `enableEverythingIpc` | `boolean` | `true` | Direct zero-DLL `WM_COPYDATA` search against running Voidtools Everything (`<2ms`). |
+| `enablePreviewPane` | `boolean` | `true` | Automatically expands right-hand preview for files, images, colors, math, and clips. |
+| `enableFrecency` | `boolean` | `true` | Learns from your picks (`%APPDATA%\Verre\frecency.json`) and promotes top targets to #1. |
+| `webBangs` | `object` | `!g`, `!yt`, `!gh`, … | Custom web search templates using `{q}` placeholder. |
+
+### `clipboard`, `osd`, `capture`, `scratchpad`, `hotkeys`, `startup`
+- **`clipboard`:** `Alt+V` history (`maxItems`, `captureImages`, `ignoredProcesses` password-manager guard).
+- **`osd`:** Unified Living Center Notch OSD (`showVolume`, `showBrightness`, `showWorkspaceSwitch`, `showCapsLock`, `durationMs`).
+- **`capture`:** `Alt+Shift+O` (WinRT offline OCR), `Alt+Shift+C` (120Hz Loupe Color Picker), `Alt+Shift+S` (Region Capture + Pin-to-Screen).
+- **`hotkeys`:** `bypassInFullscreen`, `ignoredProcesses`, and customizable `bindings` map.
+- **`startup`:** `launchOnWindowsLogin` (clean HKCU `Run` entry) and `multiMonitorTopBar`.
+
+---
+
 ## Safety & Recovery
 - **Emergency Taskbar Toggle:** Press **`Ctrl + Alt + Shift + T`** at any time.
+- **Emergency Workspace Uncloak:** Press **`Ctrl + Alt + Shift + W`** to restore every background workspace window immediately.
 - **Invalid JSON Protection:** If you save a typo in `settings.json`, Verre safely falls back to defaults instead of crashing.
 - **Logs:** Diagnostic logs are written to `%APPDATA%\Verre\verre.log`.

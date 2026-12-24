@@ -7,44 +7,65 @@
     <FontFamily x:Key="FontIcons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
 
     <!-- Adaptive Glass Palette (dynamically updated by AdaptiveThemeManager) -->
-    <SolidColorBrush x:Key="GlassTopBarFill" Color="#9E111318" />
-    <SolidColorBrush x:Key="GlassCapsuleFill" Color="#CC14171F" />
-    <SolidColorBrush x:Key="GlassFlyoutFill" Color="#E014171F" />
-    <SolidColorBrush x:Key="GlassNotchFill" Color="#EC0D1016" />
+    <SolidColorBrush x:Key="GlassTopBarFill" Color="#AA0E1117" />
+    <SolidColorBrush x:Key="GlassCapsuleFill" Color="#D4121620" />
+    <SolidColorBrush x:Key="GlassFlyoutFill" Color="#EA121620" />
+    <SolidColorBrush x:Key="GlassNotchFill" Color="#F20B0E14" />
+    <SolidColorBrush x:Key="GlassCardFill" Color="#10FFFFFF" />
+
+    <!-- Subtle optical top-down glass sheen -->
+    <LinearGradientBrush x:Key="TopBarSheenBrush" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#16FFFFFF" Offset="0.0" />
+        <GradientStop Color="#04FFFFFF" Offset="0.55" />
+        <GradientStop Color="#00000000" Offset="1.0" />
+    </LinearGradientBrush>
+
+    <LinearGradientBrush x:Key="OverlaySheenBrush" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#14FFFFFF" Offset="0.0" />
+        <GradientStop Color="#03FFFFFF" Offset="0.24" />
+        <GradientStop Color="#00000000" Offset="1.0" />
+    </LinearGradientBrush>
 
     <LinearGradientBrush x:Key="SpecularRimBrush" StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="#4CFFFFFF" Offset="0.0" />
-        <GradientStop Color="#1AFFFFFF" Offset="0.48" />
-        <GradientStop Color="#14FFFFFF" Offset="1.0" />
+        <GradientStop Color="#56FFFFFF" Offset="0.0" />
+        <GradientStop Color="#1EFFFFFF" Offset="0.45" />
+        <GradientStop Color="#16FFFFFF" Offset="1.0" />
     </LinearGradientBrush>
 
     <LinearGradientBrush x:Key="SpecularTopCatchBrush" StartPoint="0,0" EndPoint="1,0">
         <GradientStop Color="#00FFFFFF" Offset="0.0" />
-        <GradientStop Color="#44FFFFFF" Offset="0.3" />
-        <GradientStop Color="#58FFFFFF" Offset="0.5" />
-        <GradientStop Color="#44FFFFFF" Offset="0.7" />
+        <GradientStop Color="#50FFFFFF" Offset="0.25" />
+        <GradientStop Color="#6EFFFFFF" Offset="0.5" />
+        <GradientStop Color="#50FFFFFF" Offset="0.75" />
         <GradientStop Color="#00FFFFFF" Offset="1.0" />
     </LinearGradientBrush>
 
-    <SolidColorBrush x:Key="SpecularBottomLineBrush" Color="#1EFFFFFF" />
-    <SolidColorBrush x:Key="HoverPillFill" Color="#1EFFFFFF" />
-    <SolidColorBrush x:Key="PressedPillFill" Color="#2EFFFFFF" />
-    <SolidColorBrush x:Key="SubtleControlFill" Color="#14FFFFFF" />
-    <SolidColorBrush x:Key="DividerBrush" Color="#18FFFFFF" />
+    <SolidColorBrush x:Key="SpecularBottomLineBrush" Color="#24FFFFFF" />
+    <SolidColorBrush x:Key="HoverPillFill" Color="#22FFFFFF" />
+    <SolidColorBrush x:Key="PressedPillFill" Color="#34FFFFFF" />
+    <SolidColorBrush x:Key="SubtleControlFill" Color="#15FFFFFF" />
+    <SolidColorBrush x:Key="DividerBrush" Color="#1AFFFFFF" />
+
+    <!-- Keycap & Scrollbar tokens -->
+    <SolidColorBrush x:Key="KeycapFill" Color="#18FFFFFF" />
+    <SolidColorBrush x:Key="KeycapBorderBrush" Color="#2CFFFFFF" />
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#2EFFFFFF" />
+    <SolidColorBrush x:Key="ScrollThumbHoverBrush" Color="#52FFFFFF" />
 
     <!-- Foreground Ink (high contrast >= 4.5:1) -->
     <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F5F7FA" />
-    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#B8C2D1" />
-    <SolidColorBrush x:Key="TextMutedBrush" Color="#8490A3" />
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#BEC8D8" />
+    <SolidColorBrush x:Key="TextMutedBrush" Color="#8895AA" />
 
     <!-- Semantic State Colors -->
     <SolidColorBrush x:Key="AccentBrush" Color="#5BA4FF" />
-    <SolidColorBrush x:Key="AccentSoftFill" Color="#2A5BA4FF" />
+    <SolidColorBrush x:Key="AccentSoftFill" Color="#2E5BA4FF" />
+    <SolidColorBrush x:Key="AccentBorderBrush" Color="#6E5BA4FF" />
     <SolidColorBrush x:Key="StateDangerBrush" Color="#FF6464" />
     <SolidColorBrush x:Key="StateSuccessBrush" Color="#34D399" />
     <SolidColorBrush x:Key="StateFocusBrush" Color="#9381FF" />
 
-    <!-- Minimal Bar Button (hover never shifts neighbors) -->
+    <!-- Fluid Animated Bar Button (smooth 130ms opacity fade, zero neighbor shift) -->
     <Style x:Key="LiquidBarButtonStyle" TargetType="Button">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
@@ -57,22 +78,47 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Pill"
-                            Background="{TemplateBinding Background}"
-                            CornerRadius="8"
-                            Padding="{TemplateBinding Padding}"
-                            SnapsToDevicePixels="True">
-                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
+                    <Grid>
+                        <Border x:Name="BaseBg"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="8"
+                                SnapsToDevicePixels="True" />
+                        <Border x:Name="HoverOverlay"
+                                Background="{DynamicResource HoverPillFill}"
+                                CornerRadius="8"
+                                Opacity="0"
+                                IsHitTestVisible="False"
+                                SnapsToDevicePixels="True" />
+                        <Border Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="Pill" Property="Background" Value="{DynamicResource HoverPillFill}" />
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.13">
+                                            <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="HoverOverlay" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="Pill" Property="Background" Value="{DynamicResource PressedPillFill}" />
+                            <Setter TargetName="HoverOverlay" Property="Background" Value="{DynamicResource PressedPillFill}" />
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
-                            <Setter Property="Opacity" Value="0.4" />
+                            <Setter Property="Opacity" Value="0.38" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -80,7 +126,7 @@
         </Setter>
     </Style>
 
-    <!-- Flyout Action Row Button -->
+    <!-- Fluid Animated Flyout / Sidebar Row Button -->
     <Style x:Key="LiquidRowButtonStyle" TargetType="Button">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
@@ -93,22 +139,48 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                    <Border x:Name="Row"
-                            Background="{TemplateBinding Background}"
-                            CornerRadius="10"
-                            Padding="{TemplateBinding Padding}">
-                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                          VerticalAlignment="Center" />
-                    </Border>
+                    <Grid>
+                        <Border x:Name="RowBase"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="10"
+                                SnapsToDevicePixels="True" />
+                        <Border x:Name="RowHover"
+                                Background="{DynamicResource HoverPillFill}"
+                                CornerRadius="10"
+                                Opacity="0"
+                                IsHitTestVisible="False"
+                                SnapsToDevicePixels="True" />
+                        <Border Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="Center" />
+                        </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="Row" Property="Background" Value="{DynamicResource HoverPillFill}" />
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="RowHover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12">
+                                            <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="RowHover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="Row" Property="Background" Value="{DynamicResource PressedPillFill}" />
+                            <Setter TargetName="RowHover" Property="Background" Value="{DynamicResource PressedPillFill}" />
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
-                            <Setter Property="Opacity" Value="0.4" />
+                            <Setter Property="Opacity" Value="0.38" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -116,7 +188,7 @@
         </Setter>
     </Style>
 
-    <!-- Minimal Tahoe Liquid Slider -->
+    <!-- Tactile Tahoe Liquid Slider -->
     <Style x:Key="LiquidSliderStyle" TargetType="Slider">
         <Setter Property="Height" Value="22" />
         <Setter Property="IsMoveToPointEnabled" Value="True" />
@@ -125,13 +197,13 @@
             <Setter.Value>
                 <ControlTemplate TargetType="Slider">
                     <Grid VerticalAlignment="Center" Background="Transparent" Height="22">
-                        <Border Height="5" CornerRadius="2.5" Background="{DynamicResource SubtleControlFill}" VerticalAlignment="Center" />
+                        <Border Height="6" CornerRadius="3" Background="{DynamicResource SubtleControlFill}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0.5" VerticalAlignment="Center" />
                         <Track x:Name="PART_Track" VerticalAlignment="Center">
                             <Track.DecreaseRepeatButton>
                                 <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
                                     <RepeatButton.Template>
                                         <ControlTemplate TargetType="RepeatButton">
-                                            <Border Height="5" CornerRadius="2.5,0,0,2.5" Background="{DynamicResource AccentBrush}" />
+                                            <Border Height="6" CornerRadius="3,0,0,3" Background="{DynamicResource AccentBrush}" />
                                         </ControlTemplate>
                                     </RepeatButton.Template>
                                 </RepeatButton>
@@ -140,30 +212,51 @@
                                 <RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
                                     <RepeatButton.Template>
                                         <ControlTemplate TargetType="RepeatButton">
-                                            <Border Height="5" Background="Transparent" />
+                                            <Border Height="6" Background="Transparent" />
                                         </ControlTemplate>
                                     </RepeatButton.Template>
                                 </RepeatButton>
                             </Track.IncreaseRepeatButton>
                             <Track.Thumb>
-                                <Thumb Width="13" Height="13">
+                                <Thumb Width="14" Height="14">
                                     <Thumb.Template>
                                         <ControlTemplate TargetType="Thumb">
                                             <Border x:Name="Knob"
-                                                    Width="13" Height="13"
-                                                    CornerRadius="6.5"
+                                                    Width="14" Height="14"
+                                                    CornerRadius="7"
                                                     Background="#FFFFFFFF"
-                                                    BorderBrush="#33000000"
-                                                    BorderThickness="0.5">
+                                                    BorderBrush="#2E000000"
+                                                    BorderThickness="0.5"
+                                                    RenderTransformOrigin="0.5,0.5">
+                                                <Border.RenderTransform>
+                                                    <ScaleTransform x:Name="KnobScale" ScaleX="1" ScaleY="1" />
+                                                </Border.RenderTransform>
                                                 <Border.Effect>
-                                                    <DropShadowEffect ShadowDepth="1" BlurRadius="4" Opacity="0.35" Color="#000000" />
+                                                    <DropShadowEffect ShadowDepth="1" BlurRadius="5" Opacity="0.38" Color="#000000" />
                                                 </Border.Effect>
                                             </Border>
                                             <ControlTemplate.Triggers>
                                                 <Trigger Property="IsMouseOver" Value="True">
-                                                    <Setter TargetName="Knob" Property="Width" Value="15" />
-                                                    <Setter TargetName="Knob" Property="Height" Value="15" />
-                                                    <Setter TargetName="Knob" Property="CornerRadius" Value="7.5" />
+                                                    <Trigger.EnterActions>
+                                                        <BeginStoryboard>
+                                                            <Storyboard>
+                                                                <DoubleAnimation Storyboard.TargetName="KnobScale" Storyboard.TargetProperty="ScaleX" To="1.18" Duration="0:0:0.12">
+                                                                    <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                                                </DoubleAnimation>
+                                                                <DoubleAnimation Storyboard.TargetName="KnobScale" Storyboard.TargetProperty="ScaleY" To="1.18" Duration="0:0:0.12">
+                                                                    <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                                                </DoubleAnimation>
+                                                            </Storyboard>
+                                                        </BeginStoryboard>
+                                                    </Trigger.EnterActions>
+                                                    <Trigger.ExitActions>
+                                                        <BeginStoryboard>
+                                                            <Storyboard>
+                                                                <DoubleAnimation Storyboard.TargetName="KnobScale" Storyboard.TargetProperty="ScaleX" To="1.0" Duration="0:0:0.14" />
+                                                                <DoubleAnimation Storyboard.TargetName="KnobScale" Storyboard.TargetProperty="ScaleY" To="1.0" Duration="0:0:0.14" />
+                                                            </Storyboard>
+                                                        </BeginStoryboard>
+                                                    </Trigger.ExitActions>
                                                 </Trigger>
                                             </ControlTemplate.Triggers>
                                         </ControlTemplate>
@@ -182,38 +275,63 @@
         </Setter>
     </Style>
 
-    <!-- Minimal Tahoe Pill Toggle Switch -->
+    <!-- Silky Animated macOS Tahoe Pill Toggle Switch -->
     <Style x:Key="LiquidToggleSwitchStyle" TargetType="CheckBox">
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="VerticalAlignment" Value="Center" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
-                    <Border x:Name="Track"
-                            Width="38" Height="22"
-                            CornerRadius="11"
-                            Background="{DynamicResource SubtleControlFill}"
-                            BorderBrush="{DynamicResource DividerBrush}"
-                            BorderThickness="1"
-                            Padding="2">
+                    <Grid Width="40" Height="22">
+                        <Border x:Name="TrackOff"
+                                CornerRadius="11"
+                                Background="{DynamicResource SubtleControlFill}"
+                                BorderBrush="{DynamicResource DividerBrush}"
+                                BorderThickness="1" />
+                        <Border x:Name="TrackOn"
+                                CornerRadius="11"
+                                Background="{DynamicResource AccentBrush}"
+                                Opacity="0" />
                         <Border x:Name="Thumb"
                                 Width="16" Height="16"
+                                Margin="3,0,0,0"
                                 CornerRadius="8"
                                 HorizontalAlignment="Left"
+                                VerticalAlignment="Center"
                                 Background="#FFFFFFFF">
+                            <Border.RenderTransform>
+                                <TranslateTransform x:Name="ThumbSlide" X="0" />
+                            </Border.RenderTransform>
                             <Border.Effect>
-                                <DropShadowEffect ShadowDepth="1" BlurRadius="3" Opacity="0.3" Color="#000000" />
+                                <DropShadowEffect ShadowDepth="1" BlurRadius="4" Opacity="0.32" Color="#000000" />
                             </Border.Effect>
                         </Border>
-                    </Border>
+                    </Grid>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="Track" Property="Background" Value="{DynamicResource AccentBrush}" />
-                            <Setter TargetName="Track" Property="BorderBrush" Value="Transparent" />
-                            <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right" />
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="ThumbSlide" Storyboard.TargetProperty="X" To="18" Duration="0:0:0.19">
+                                            <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                        <DoubleAnimation Storyboard.TargetName="TrackOn" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.16" />
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="ThumbSlide" Storyboard.TargetProperty="X" To="0" Duration="0:0:0.17">
+                                            <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut" /></DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                        <DoubleAnimation Storyboard.TargetName="TrackOn" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14" />
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
-                            <Setter Property="Opacity" Value="0.4" />
+                            <Setter Property="Opacity" Value="0.38" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -221,10 +339,62 @@
         </Setter>
     </Style>
 
-    <!-- Minimal Thin ScrollBar -->
+    <!-- Sleek Translucent Pill ScrollBar (replaces clunky native Windows scrollbars everywhere!) -->
+    <Style x:Key="LiquidScrollBarStyle" TargetType="ScrollBar">
+        <Setter Property="Width" Value="7" />
+        <Setter Property="MinWidth" Value="7" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ScrollBar">
+                    <Grid Background="Transparent" Margin="1,4,1,4">
+                        <Track x:Name="PART_Track" IsDirectionReversed="True">
+                            <Track.Thumb>
+                                <Thumb>
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType="Thumb">
+                                            <Border x:Name="Pill"
+                                                    Background="{DynamicResource ScrollThumbBrush}"
+                                                    CornerRadius="3"
+                                                    Margin="0.5,0,0.5,0" />
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="Pill" Property="Background" Value="{DynamicResource ScrollThumbHoverBrush}" />
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                            </Track.Thumb>
+                        </Track>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Custom Thin Glass ScrollViewer -->
     <Style x:Key="LiquidThinScrollViewer" TargetType="ScrollViewer">
         <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
         <Setter Property="HorizontalScrollBarVisibility" Value="Disabled" />
         <Setter Property="PanningMode" Value="VerticalOnly" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ScrollViewer">
+                    <Grid>
+                        <ScrollContentPresenter CanContentScroll="{TemplateBinding CanContentScroll}" />
+                        <ScrollBar x:Name="PART_VerticalScrollBar"
+                                   HorizontalAlignment="Right"
+                                   Orientation="Vertical"
+                                   Style="{StaticResource LiquidScrollBarStyle}"
+                                   Value="{TemplateBinding VerticalOffset}"
+                                   Maximum="{TemplateBinding ScrollableHeight}"
+                                   ViewportSize="{TemplateBinding ViewportHeight}"
+                                   Visibility="{TemplateBinding ComputedVerticalScrollBarVisibility}" />
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
     </Style>
+
 </ResourceDictionary>

@@ -100,7 +100,14 @@ public sealed class TopBarWindow : Window
         };
         _bottomSpecularLine.SetResourceReference(Border.BackgroundProperty, "SpecularBottomLineBrush");
 
+        var topSheen = new Border
+        {
+            IsHitTestVisible = false
+        };
+        topSheen.SetResourceReference(Border.BackgroundProperty, "TopBarSheenBrush");
+
         var rootGrid = new Grid();
+        rootGrid.Children.Add(topSheen);
         rootGrid.Children.Add(layoutGrid);
         rootGrid.Children.Add(_bottomSpecularLine);
 

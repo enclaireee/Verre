@@ -26,13 +26,20 @@ public sealed class DockWindow : Window, IShellModule
     private readonly SpringHost _springHost = new();
     private readonly DampedSpring _visibilitySpring = new(1.0, SpringConfig.DockSlide);
     private readonly TranslateTransform _dockSlideTransform = new(0, 0);
+    private readonly ScaleTransform _dockSlideScale = new(1.0, 1.0);
     private readonly StackPanel _iconStrip;
     private readonly GlassSurface _dockCapsule;
+    private readonly Border _hoverPill;
+    private readonly TextBlock _hoverPillText;
+    private readonly TranslateTransform _hoverPillTransform = new(0, 6);
+    private readonly DampedSpring _hoverPillSpring = new(0.0, SpringConfig.FlyoutOpen);
+    private readonly List<DockTileAnimState> _tileStates = new();
     private readonly DispatcherTimer _dodgeTimer;
 
     private bool _isFullscreenHidden;
     private bool _isDodgedHidden;
     private bool _isPointerOverDock;
+    private int _hoveredTileIndex = -1;
     private IReadOnlyList<DockAppInfo> _currentItems = Array.Empty<DockAppInfo>();
     private string _lastRenderSignature = string.Empty;
 
@@ -64,18 +71,51 @@ public sealed class DockWindow : Window, IShellModule
             VerticalAlignment = VerticalAlignment.Center
         };
 
+        var dockTransform = new TransformGroup();
+        dockTransform.Children.Add(_dockSlideScale);
+        dockTransform.Children.Add(_dockSlideTransform);
+
         _dockCapsule = new GlassSurface
         {
             CornerRadius = new CornerRadius(18),
-            Padding = new Thickness(8, 6, 8, 5),
-            Margin = new Thickness(20, 14, 20, 14),
+            Padding = new Thickness(9, 7, 9, 5),
+            Margin = new Thickness(22, 34, 22, 14), // Top breathing room for wave lift + floating glass label
             Content = _iconStrip,
-            RenderTransform = _dockSlideTransform
+            RenderTransform = dockTransform,
+            RenderTransformOrigin = new Point(0.5, 1.0)
         };
         _dockCapsule.SetResourceReference(GlassSurface.SurfaceBrushProperty, "GlassCapsuleFill");
 
-        // Transparent outer hit-container so hovered magnified icons never clip
-        Content = _dockCapsule;
+        // Floating frosted glass hover tooltip pill (replaces default Win32 tooltip!)
+        _hoverPillText = new TextBlock
+        {
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        _hoverPillText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        _hoverPillText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+
+        _hoverPill = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 6, 0, 0),
+            Padding = new Thickness(10, 4, 10, 4),
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            IsHitTestVisible = false,
+            Opacity = 0,
+            RenderTransform = _hoverPillTransform,
+            Child = _hoverPillText
+        };
+        _hoverPill.SetResourceReference(Border.BackgroundProperty, "GlassFlyoutFill");
+        _hoverPill.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+
+        var rootHost = new Grid();
+        rootHost.Children.Add(_dockCapsule);
+        rootHost.Children.Add(_hoverPill);
+        Content = rootHost;
 
         MouseEnter += (_, _) =>
         {
@@ -85,6 +125,7 @@ public sealed class DockWindow : Window, IShellModule
         MouseLeave += (_, _) =>
         {
             _isPointerOverDock = false;
+            ApplyWaveMagnification(-1, null);
         };
 
         _dodgeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(160) };
@@ -163,17 +204,20 @@ public sealed class DockWindow : Window, IShellModule
         var dockSettings = _settingsStore.Current.Dock;
         var items = _runningApps.GetDockItems(dockSettings.PinnedApps);
 
-        string sig = string.Join("|", items.Select(i => $"{i.Id}:{i.IsPinned}:{i.IsRunning}:{i.IsFocused}"));
+        string sig = string.Join("|", items.Select(i => $"{i.Id}:{i.IsPinned}:{i.IsRunning}:{i.IsFocused}:{i.IsRunningOnOtherWorkspace}:{i.OtherWorkspaceIndex}"));
         if (!force && string.Equals(sig, _lastRenderSignature, StringComparison.Ordinal))
             return;
 
         _lastRenderSignature = sig;
         _currentItems = items;
         _iconStrip.Children.Clear();
+        _tileStates.Clear();
+        _hoveredTileIndex = -1;
 
         int iconSize = Math.Clamp(dockSettings.IconSizePx, 28, 52);
         bool addedSeparator = false;
         bool hasPinned = items.Any(i => i.IsPinned);
+        int tileIndex = 0;
 
         foreach (var app in items)
         {
@@ -191,23 +235,26 @@ public sealed class DockWindow : Window, IShellModule
                 _iconStrip.Children.Add(sep);
             }
 
-            _iconStrip.Children.Add(CreateDockTile(app, iconSize, dockSettings.EnableHoverMagnification));
+            _iconStrip.Children.Add(CreateDockTile(app, iconSize, dockSettings.EnableHoverMagnification, tileIndex++));
         }
 
         UpdateLayout();
         RepositionCentered();
     }
 
-    private UIElement CreateDockTile(DockAppInfo app, int iconSize, bool enableMagnify)
+    private UIElement CreateDockTile(DockAppInfo app, int iconSize, bool enableMagnify, int tileIndex)
     {
         // Fixed-width outer hitbox so hover NEVER shifts adjacent dock icons
+        string label = app.IsRunningOnOtherWorkspace && app.OtherWorkspaceIndex is int otherWs
+            ? $"{app.Name} · Workspace {otherWs}"
+            : app.Name;
+
         var outer = new Grid
         {
-            Width = iconSize + 10,
+            Width = iconSize + 12,
             Height = iconSize + 12,
             Background = Brushes.Transparent,
-            Cursor = Cursors.Hand,
-            ToolTip = app.Name
+            Cursor = Cursors.Hand
         };
 
         var scale = new ScaleTransform(1.0, 1.0);
@@ -259,50 +306,57 @@ public sealed class DockWindow : Window, IShellModule
             iconContainer.Child = letter;
         }
 
-        // Minimal rounded active indicator beneath running apps (pill when focused, 4px dot when running)
+        // Minimal rounded active indicator beneath running apps:
+        // Solid accent pill when focused, solid dot when running on current workspace,
+        // subtle hollow ring when a pinned app is running on another workspace.
         var dot = new Border
         {
-            Width = app.IsFocused ? 14 : 4,
-            Height = 3.5,
-            CornerRadius = new CornerRadius(1.75),
+            Width = app.IsFocused ? 14 : app.IsRunningOnOtherWorkspace ? 5 : 4,
+            Height = app.IsRunningOnOtherWorkspace ? 5 : 3.5,
+            CornerRadius = new CornerRadius(app.IsRunningOnOtherWorkspace ? 2.5 : 1.75),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(0, 0, 0, 1),
-            Opacity = app.IsRunning ? 1.0 : 0.0
+            BorderThickness = new Thickness(app.IsRunningOnOtherWorkspace ? 1 : 0),
+            Opacity = app.IsRunning ? 1.0 : app.IsRunningOnOtherWorkspace ? 0.62 : 0.0
         };
-        dot.SetResourceReference(Border.BackgroundProperty, app.IsFocused ? "AccentBrush" : "TextSecondaryBrush");
+        if (app.IsRunningOnOtherWorkspace)
+        {
+            dot.Background = Brushes.Transparent;
+            dot.SetResourceReference(Border.BorderBrushProperty, "TextSecondaryBrush");
+        }
+        else
+        {
+            dot.SetResourceReference(Border.BackgroundProperty, app.IsFocused ? "AccentBrush" : "TextSecondaryBrush");
+        }
 
         outer.Children.Add(iconContainer);
         outer.Children.Add(dot);
 
-        var liftSpring = new DampedSpring(0.0, SpringConfig.DockLift);
+        var tileState = new DockTileAnimState(tileIndex, outer, scale, translate, new DampedSpring(0.0, SpringConfig.DockLift), label);
+        _tileStates.Add(tileState);
+
         outer.MouseEnter += (_, _) =>
         {
-            if (!enableMagnify) return;
-            _springHost.Animate(liftSpring, 1.0, p =>
-            {
-                double s = 1.0 + (0.14 * p);
-                scale.ScaleX = s;
-                scale.ScaleY = s;
-                translate.Y = -5.0 * p;
-            }, SpringConfig.DockLift);
-        };
-        outer.MouseLeave += (_, _) =>
-        {
-            if (!enableMagnify) return;
-            _springHost.Animate(liftSpring, 0.0, p =>
-            {
-                double s = 1.0 + (0.14 * p);
-                scale.ScaleX = s;
-                scale.ScaleY = s;
-                translate.Y = -5.0 * p;
-            }, SpringConfig.DockLift);
+            ApplyWaveMagnification(enableMagnify ? tileIndex : -2, tileState);
         };
 
         outer.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
-            _runningApps.ActivateOrLaunch(app);
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+                _runningApps.LaunchNewInstance(app);
+            else
+                _runningApps.ActivateOrLaunch(app);
+        };
+
+        outer.MouseDown += (_, e) =>
+        {
+            if (e.ChangedButton == MouseButton.Middle)
+            {
+                e.Handled = true;
+                _runningApps.LaunchNewInstance(app);
+            }
         };
 
         outer.ContextMenu = BuildContextMenu(app);
@@ -381,6 +435,54 @@ public sealed class DockWindow : Window, IShellModule
     private bool IsCursorAtBottomTriggerEdge() =>
         _runningApps.IsCursorAtBottomEdge(thresholdPx: 6);
 
+    private void ApplyWaveMagnification(int activeIndex, DockTileAnimState? activeTile)
+    {
+        _hoveredTileIndex = activeIndex;
+        foreach (var tile in _tileStates)
+        {
+            double targetWeight = 0.0;
+            if (activeIndex >= 0)
+            {
+                int dist = Math.Abs(tile.Index - activeIndex);
+                targetWeight = dist switch
+                {
+                    0 => 1.0,
+                    1 => 0.42,
+                    2 => 0.14,
+                    _ => 0.0
+                };
+            }
+
+            var t = tile;
+            _springHost.Animate(t.Spring, targetWeight, p =>
+            {
+                double s = 1.0 + (0.24 * p);
+                t.Scale.ScaleX = s;
+                t.Scale.ScaleY = s;
+                t.Translate.Y = -7.0 * p;
+            }, SpringConfig.DockLift);
+        }
+
+        // Animate floating Tahoe glass label pill directly above hovered icon
+        if (activeTile is not null)
+        {
+            _hoverPillText.Text = activeTile.Label;
+            _springHost.Animate(_hoverPillSpring, 1.0, p =>
+            {
+                _hoverPill.Opacity = Math.Clamp(p, 0, 1);
+                _hoverPillTransform.Y = 6.0 * (1.0 - p);
+            }, SpringConfig.FlyoutOpen);
+        }
+        else
+        {
+            _springHost.Animate(_hoverPillSpring, 0.0, p =>
+            {
+                _hoverPill.Opacity = Math.Clamp(p, 0, 1);
+                _hoverPillTransform.Y = 6.0 * (1.0 - p);
+            }, SpringConfig.FlyoutClose);
+        }
+    }
+
     private void UpdateDockSlide(bool show)
     {
         bool shouldHide = !show;
@@ -388,18 +490,30 @@ public sealed class DockWindow : Window, IShellModule
             return;
 
         _isDodgedHidden = shouldHide;
-        double hideOffset = Math.Max(78, ActualHeight + 12);
+        double hideOffset = Math.Max(82, ActualHeight + 12);
 
         _springHost.Animate(
             _visibilitySpring,
             target: show ? 1.0 : 0.0,
             onUpdate: p =>
             {
-                _dockSlideTransform.Y = (1.0 - p) * hideOffset;
-                _dockCapsule.Opacity = Math.Clamp(0.25 + (0.75 * p), 0.0, 1.0);
+                double clamped = Math.Clamp(p, 0.0, 1.04);
+                _dockSlideTransform.Y = (1.0 - clamped) * hideOffset;
+                double s = 0.94 + (0.06 * clamped);
+                _dockSlideScale.ScaleX = s;
+                _dockSlideScale.ScaleY = s;
+                _dockCapsule.Opacity = Math.Clamp(0.15 + (0.85 * clamped), 0.0, 1.0);
             },
             config: SpringConfig.DockSlide);
     }
+
+    private sealed record DockTileAnimState(
+        int Index,
+        Grid Host,
+        ScaleTransform Scale,
+        TranslateTransform Translate,
+        DampedSpring Spring,
+        string Label);
 
     public void RepositionCentered()
     {

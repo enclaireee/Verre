@@ -1,7 +1,11 @@
+using Verre.Core.Clipboard;
 using Verre.Core.Config;
 using Verre.Core.Contracts;
+using Verre.Core.Focus;
 using Verre.Core.Lyrics;
 using Verre.Core.Physics;
+using Verre.Core.Spotlight;
+using Verre.Core.Workspaces;
 using Xunit;
 
 namespace Verre.Core.Tests;
@@ -124,5 +128,244 @@ public sealed class SettingsAndThemeTests
 
         Assert.True(dark.RelativeLuminance < 0.05);
         Assert.True(light.RelativeLuminance > 0.85);
+    }
+}
+
+public sealed class Phase1WorkspaceAndInputTests
+{
+    [Fact]
+    public void HotkeyChord_ParsesAndFormatsCommonShortcuts()
+    {
+        Assert.True(HotkeyChord.TryParse("Alt+Space", out var spotlight));
+        Assert.Equal(KeyModifiers.Alt, spotlight.Modifiers);
+        Assert.Equal(0x20u, spotlight.VirtualKey);
+        Assert.Equal("Alt+Space", spotlight.ToDisplayString());
+
+        Assert.True(HotkeyChord.TryParse("Win+Alt+Left", out var snap));
+        Assert.Equal(KeyModifiers.Win | KeyModifiers.Alt, snap.Modifiers);
+        Assert.Equal(0x25u, snap.VirtualKey);
+
+        Assert.True(HotkeyChord.TryParse("Alt+Shift+O", out var ocr));
+        Assert.Equal(KeyModifiers.Alt | KeyModifiers.Shift, ocr.Modifiers);
+        Assert.Equal((uint)'O', ocr.VirtualKey);
+
+        Assert.False(HotkeyChord.TryParse("Alt+", out _));
+        Assert.False(HotkeyChord.TryParse("", out _));
+    }
+
+    [Fact]
+    public void WorkspaceStateMachine_SwitchesCloaksMovesAndRespectsSticky()
+    {
+        var sm = new WorkspaceStateMachine(maxWorkspaces: 9);
+        var rules = new List<AppWorkspaceRule> { new("Code", 2) };
+
+        Assert.Equal(1, sm.RegisterWindow(101, "chrome", rules));
+        Assert.Equal(2, sm.RegisterWindow(202, "Code.exe", rules));
+        Assert.Equal(1, sm.RegisterWindow(303, "notepad", rules));
+
+        // Pin 303 as sticky across all workspaces
+        Assert.True(sm.ToggleSticky(303));
+
+        var plan = sm.SwitchTo(2);
+        Assert.Equal(1, plan.PreviousWorkspace);
+        Assert.Equal(2, plan.TargetWorkspace);
+        Assert.Contains((nint)202, plan.WindowsToShow);
+        Assert.Contains((nint)303, plan.WindowsToShow);
+        Assert.Contains((nint)101, plan.WindowsToCloak);
+        Assert.Equal((nint)202, plan.FocusCandidate);
+
+        // Move window 202 to workspace 4
+        var (oldWs, newWs) = sm.MoveWindow(202, 4);
+        Assert.Equal(2, oldWs);
+        Assert.Equal(4, newWs);
+        Assert.Equal(4, sm.GetWorkspace(202));
+    }
+
+    [Fact]
+    public void SnapGeometryCalculator_CyclesHalvesThirdsWithGaps()
+    {
+        var calc = new SnapGeometryCalculator();
+        var workArea = new ScreenRect(0, 32, 1920, 1080);
+
+        var r1 = calc.ComputeSnapRect(1, WindowSnapDirection.Left, workArea, gapOuterPx: 8, gapInnerPx: 8, nowTickMs: 1000);
+        var r2 = calc.ComputeSnapRect(1, WindowSnapDirection.Left, workArea, gapOuterPx: 8, gapInnerPx: 8, nowTickMs: 1500);
+        var r3 = calc.ComputeSnapRect(1, WindowSnapDirection.Left, workArea, gapOuterPx: 8, gapInnerPx: 8, nowTickMs: 2000);
+
+        Assert.Equal(8, r1.Left);
+        Assert.Equal(40, r1.Top);
+        Assert.True(r2.Width > r1.Width); // 2/3 > 1/2
+        Assert.True(r3.Width < r1.Width); // 1/3 < 1/2
+    }
+
+    [Fact]
+    public void BspTilingEngine_ProducesNonOverlappingTilesWithExactGaps()
+    {
+        var workArea = new ScreenRect(0, 32, 1920, 1080);
+        var tiles = BspTilingEngine.ComputeLayout([(nint)1, (nint)2, (nint)3], workArea, gapOuterPx: 10, gapInnerPx: 8);
+
+        Assert.Equal(3, tiles.Count);
+        Assert.Equal(10, tiles[0].Bounds.Left);
+        Assert.Equal(42, tiles[0].Bounds.Top);
+        Assert.Equal(1070, tiles[0].Bounds.Bottom);
+
+        // Exact 8px horizontal gap between tile 0 and tiles 1/2
+        Assert.Equal(tiles[0].Bounds.Right + 8, tiles[1].Bounds.Left);
+        Assert.Equal(tiles[0].Bounds.Right + 8, tiles[2].Bounds.Left);
+
+        // Exact 8px vertical gap between tile 1 and tile 2
+        Assert.Equal(tiles[1].Bounds.Bottom + 8, tiles[2].Bounds.Top);
+        Assert.Equal(1910, tiles[1].Bounds.Right);
+        Assert.Equal(1070, tiles[2].Bounds.Bottom);
+    }
+}
+
+public sealed class Phase2SpotlightAndSnippetTests
+{
+    [Fact]
+    public void FuzzyMatcher_RanksPrefixAndAcronymMatchesAccurately()
+    {
+        var exact = FuzzyMatcher.Match("Chrome", "Chrome");
+        var prefix = FuzzyMatcher.Match("Chr", "Chrome");
+        var acronym = FuzzyMatcher.Match("vsc", "Visual Studio Code");
+        var miss = FuzzyMatcher.Match("xyz", "Visual Studio Code");
+
+        Assert.True(exact.IsMatch);
+        Assert.True(prefix.IsMatch);
+        Assert.True(acronym.IsMatch);
+        Assert.False(miss.IsMatch);
+        Assert.True(exact.Score > prefix.Score);
+        Assert.Equal([0, 7, 14], acronym.MatchedIndices);
+    }
+
+    [Fact]
+    public void FrecencyStore_BoostsRecentFrequentSelectionsAndDecaysOverTime()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), $"verre-frec-{Guid.NewGuid():N}.json");
+        try
+        {
+            var t0 = new DateTimeOffset(2026, 12, 1, 10, 0, 0, TimeSpan.Zero);
+            using var store = new FrecencyStore(temp);
+            store.RecordUse("app:chrome", "ch", t0);
+            store.RecordUse("app:chrome", "ch", t0.AddMinutes(5));
+
+            int immediate = store.GetBoost("app:chrome", "ch", t0.AddMinutes(10));
+            int twoWeeksLater = store.GetBoost("app:chrome", "ch", t0.AddDays(14));
+
+            Assert.True(immediate > 250);
+            Assert.True(twoWeeksLater < immediate);
+            Assert.InRange(twoWeeksLater, immediate * 0.42, immediate * 0.58);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    [Fact]
+    public void InlineToolEvaluator_ComputesMathUnitsCurrencyColorsAndDevTools()
+    {
+        var math = InlineToolEvaluator.TryEvaluate("(12 + 8) * 3 - sqrt(16)");
+        Assert.NotNull(math);
+        Assert.Equal("56", math!.CopyText);
+
+        var pct = InlineToolEvaluator.TryEvaluate("20% of 450");
+        Assert.NotNull(pct);
+        Assert.Equal("90", pct!.CopyText);
+
+        var hex = InlineToolEvaluator.TryEvaluate("0xFF + 1");
+        Assert.NotNull(hex);
+        Assert.Equal("256", hex!.CopyText);
+
+        var css = InlineToolEvaluator.TryEvaluate("128px to rem");
+        Assert.NotNull(css);
+        Assert.Equal("8", css!.CopyText);
+
+        var temp = InlineToolEvaluator.TryEvaluate("212f to c");
+        Assert.NotNull(temp);
+        Assert.Equal("100", temp!.CopyText);
+
+        var color = InlineToolEvaluator.TryEvaluate("#5ba4ff");
+        Assert.NotNull(color);
+        Assert.Equal("#5BA4FF", color!.ColorHex);
+
+        var b64 = InlineToolEvaluator.TryEvaluate("b64 verre");
+        Assert.NotNull(b64);
+        Assert.Equal("dmVycmU=", b64!.CopyText);
+
+        var unb64 = InlineToolEvaluator.TryEvaluate("unb64 dmVycmU=");
+        Assert.NotNull(unb64);
+        Assert.Equal("verre", unb64!.CopyText);
+    }
+
+    [Fact]
+    public void SnippetStore_ExpandsTokensAndPersists()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), $"verre-snip-{Guid.NewGuid():N}.json");
+        try
+        {
+            var store = new SnippetStore(temp);
+            store.Upsert(new SnippetItem("sig", ";sig", "Signature", "Best — {clipboard} ({date})"));
+            string expanded = store.ExpandTokens("Best — {clipboard} ({date})", "Verre");
+            Assert.Contains("Verre", expanded);
+            Assert.Contains(DateTime.Now.ToString("yyyy-MM-dd"), expanded);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    [Fact]
+    public void FocusTimerEngine_TransitionsFocusToBreakAndCountsSessions()
+    {
+        var timer = new FocusTimerEngine();
+        timer.SetPreset(focusMinutes: 1, breakMinutes: 1);
+        FocusPhase? finished = null;
+        timer.PhaseCompleted += (_, p) => finished = p;
+
+        timer.StartFocus();
+        timer.Tick(TimeSpan.FromSeconds(30));
+        Assert.Equal("00:30", timer.Snapshot.FormattedRemaining);
+        Assert.Equal(0.5, timer.Snapshot.Progress01, precision: 2);
+
+        timer.Tick(TimeSpan.FromSeconds(30));
+        Assert.Equal(FocusPhase.Focus, finished);
+        Assert.Equal(1, timer.CompletedSessions);
+        Assert.Equal(FocusPhase.Break, timer.Phase);
+        Assert.False(timer.IsRunning);
+    }
+
+    [Fact]
+    public void SettingsV2_MigratesLegacyJsonCleanlyWithSuperUtilityDefaults()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), $"verre-v2-mig-{Guid.NewGuid():N}.json");
+        try
+        {
+            // Write legacy v0.1 JSON missing all v2 sections
+            File.WriteAllText(temp, """{ "topBar": { "heightPx": 34 } }""");
+            using var store = new JsonSettingsStore(temp);
+
+            Assert.Equal(34, store.Current.TopBar.HeightPx);
+            Assert.True(store.Current.Workspaces.Enabled);
+            Assert.True(store.Current.Workspaces.DockFilterCurrentWorkspace);
+            Assert.True(store.Current.AltTab.ShowLiveThumbnails);
+            Assert.True(store.Current.Spotlight.EnableEverythingIpc);
+            Assert.True(store.Current.Clipboard.Enabled);
+            Assert.True(store.Current.Osd.Enabled);
+            Assert.Equal("Alt+Space", store.Current.Hotkeys.Bindings["spotlight"]);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    [Fact]
+    public void ColorConversion_RgbToHslProducesAccurateValues()
+    {
+        var (h, s, l) = InlineToolEvaluator.RgbToHsl(91, 164, 255);
+        Assert.InRange(h, 212, 215);
+        Assert.InRange(s, 0.95, 1.0);
+        Assert.InRange(l, 0.66, 0.70);
     }
 }

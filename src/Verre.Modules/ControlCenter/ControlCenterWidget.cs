@@ -1,7 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
-using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Verre.Core.Config;
@@ -12,18 +11,24 @@ namespace Verre.Modules.ControlCenter;
 
 /// <summary>
 /// Minimal monochrome status cluster on the Right zone (Wi-Fi, scroll-to-volume speaker,
-/// laptop battery, tabular clock) that opens Verre's concentric Control Center flyout
-/// with WASAPI per-app audio mixer, display brightness, and quick system toggles.
+/// laptop battery, tabular clock) opening Verre's concentric Control Center flyout:
+/// Wi-Fi / Bluetooth / Caffeine (Keep Awake) / Night Light, Display Brightness,
+/// Master Sound + One-Click Audio Output Switcher, WASAPI Per-App Mixer, and on-demand CPU/RAM/Net telemetry.
 /// </summary>
 public sealed class ControlCenterWidget : ITopBarWidget
 {
     private readonly IAudioMixerService _audio;
+    private readonly IAudioOutputDeviceService _audioDevices;
     private readonly IBrightnessService _brightness;
     private readonly ISystemStatusService _systemStatus;
+    private readonly ICaffeineService _caffeine;
+    private readonly ISystemTelemetryService _telemetry;
+    private readonly IOsdBus _osd;
     private readonly IIconProvider _icons;
     private readonly ISettingsStore _settingsStore;
 
     private readonly StackPanel _rightCluster;
+    private readonly TextBlock _caffeineDot;
     private readonly TextBlock _wifiGlyph;
     private readonly TextBlock _volumeGlyph;
     private readonly StackPanel _batteryPanel;
@@ -42,16 +47,30 @@ public sealed class ControlCenterWidget : ITopBarWidget
 
     public ControlCenterWidget(
         IAudioMixerService audio,
+        IAudioOutputDeviceService audioDevices,
         IBrightnessService brightness,
         ISystemStatusService systemStatus,
+        ICaffeineService caffeine,
+        ISystemTelemetryService telemetry,
+        IOsdBus osd,
         IIconProvider icons,
         ISettingsStore settingsStore)
     {
         _audio = audio;
+        _audioDevices = audioDevices;
         _brightness = brightness;
         _systemStatus = systemStatus;
+        _caffeine = caffeine;
+        _telemetry = telemetry;
+        _osd = osd;
         _icons = icons;
         _settingsStore = settingsStore;
+
+        _caffeineDot = MakeIcon("\uEC32", 11.5);
+        _caffeineDot.Margin = new Thickness(0, 0, 9, 0);
+        _caffeineDot.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+        _caffeineDot.Visibility = Visibility.Collapsed;
+        _caffeineDot.ToolTip = "Keep Awake active";
 
         _wifiGlyph = MakeIcon("\uE701", 12.5);
         _wifiGlyph.Margin = new Thickness(0, 0, 10, 0);
@@ -109,6 +128,7 @@ public sealed class ControlCenterWidget : ITopBarWidget
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center
         };
+        _rightCluster.Children.Add(_caffeineDot);
         _rightCluster.Children.Add(_wifiGlyph);
         _rightCluster.Children.Add(volumeWrapper);
         _rightCluster.Children.Add(_batteryPanel);
@@ -133,6 +153,7 @@ public sealed class ControlCenterWidget : ITopBarWidget
     {
         _audio.AudioStateChanged += OnAudioChanged;
         _systemStatus.StatusChanged += OnSystemStatusChanged;
+        _caffeine.StateChanged += OnCaffeineChanged;
         _settingsStore.SettingsChanged += OnSettingsChanged;
 
         await _systemStatus.RefreshAsync();
@@ -142,6 +163,7 @@ public sealed class ControlCenterWidget : ITopBarWidget
             UpdateClock();
             UpdateVolumeGlyph();
             UpdateSystemIcons(_systemStatus.Current);
+            UpdateCaffeineIcon();
             _clockTimer.Start();
         });
     }
@@ -164,10 +186,17 @@ public sealed class ControlCenterWidget : ITopBarWidget
         });
     }
 
-    private void OnSettingsChanged(object? sender, ShellSettings settings)
+    private void OnCaffeineChanged(object? sender, EventArgs e)
     {
-        _triggerButton.Dispatcher.BeginInvoke(UpdateClock);
+        _triggerButton.Dispatcher.BeginInvoke(() =>
+        {
+            UpdateCaffeineIcon();
+            _flyout?.RefreshCaffeine();
+        });
     }
+
+    private void OnSettingsChanged(object? sender, ShellSettings settings) =>
+        _triggerButton.Dispatcher.BeginInvoke(UpdateClock);
 
     private void UpdateClock()
     {
@@ -186,6 +215,12 @@ public sealed class ControlCenterWidget : ITopBarWidget
             : _audio.MasterVolume < 0.67f ? "\uE994"
             : "\uE767";
         _volumeGlyph.SetResourceReference(TextBlock.ForegroundProperty, muted ? "StateDangerBrush" : "TextPrimaryBrush");
+    }
+
+    private void UpdateCaffeineIcon()
+    {
+        _caffeineDot.Visibility = _caffeine.IsActive ? Visibility.Visible : Visibility.Collapsed;
+        _caffeineDot.ToolTip = $"Keep Awake: {_caffeine.StatusLabel}";
     }
 
     private void UpdateSystemIcons(SystemToggleSnapshot snap)
@@ -216,14 +251,14 @@ public sealed class ControlCenterWidget : ITopBarWidget
 
         _flyout?.Close();
         _brightness.Refresh();
-        _flyout = new ControlCenterFlyout(_audio, _brightness, _systemStatus, _icons);
+        _flyout = new ControlCenterFlyout(_audio, _audioDevices, _brightness, _systemStatus, _caffeine, _telemetry, _osd, _settingsStore, _icons);
 
         var screenPt = _triggerButton.PointToScreen(new Point(_triggerButton.ActualWidth, _triggerButton.ActualHeight));
         var source = PresentationSource.FromVisual(_triggerButton);
         double dpiX = source?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
         double dpiY = source?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
 
-        _flyout.ShowAnchoredBelow((screenPt.X * dpiX) - 160, (screenPt.Y * dpiY) + 4);
+        _flyout.ShowAnchoredBelow((screenPt.X * dpiX) - 166, (screenPt.Y * dpiY) + 4);
     }
 
     private static TextBlock MakeIcon(string glyph, double size)
@@ -244,6 +279,7 @@ public sealed class ControlCenterWidget : ITopBarWidget
         _clockTimer.Stop();
         _audio.AudioStateChanged -= OnAudioChanged;
         _systemStatus.StatusChanged -= OnSystemStatusChanged;
+        _caffeine.StateChanged -= OnCaffeineChanged;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
         _flyout?.Dispatcher.Invoke(() => _flyout?.Close());
     }
@@ -251,48 +287,73 @@ public sealed class ControlCenterWidget : ITopBarWidget
     private sealed class ControlCenterFlyout : FluidFlyoutWindow
     {
         private readonly IAudioMixerService _audio;
+        private readonly IAudioOutputDeviceService _audioDevices;
         private readonly IBrightnessService _brightness;
         private readonly ISystemStatusService _systemStatus;
+        private readonly ICaffeineService _caffeine;
+        private readonly ISystemTelemetryService _telemetry;
+        private readonly IOsdBus _osd;
+        private readonly ISettingsStore _settingsStore;
         private readonly IIconProvider _icons;
 
         private readonly Button _wifiBtn;
         private readonly Button _btBtn;
+        private readonly Button _caffeineBtn;
+        private readonly TextBlock _caffeineLabel;
         private readonly Slider _masterSlider;
         private readonly TextBlock _masterPct;
         private readonly TextBlock _masterMuteGlyph;
+        private readonly StackPanel _outputDeviceList;
         private readonly StackPanel _mixerList;
+        private readonly TextBlock _telemetryText;
+        private readonly DispatcherTimer _telemetryTimer;
         private bool _updatingSliders;
 
         public ControlCenterFlyout(
             IAudioMixerService audio,
+            IAudioOutputDeviceService audioDevices,
             IBrightnessService brightness,
             ISystemStatusService systemStatus,
+            ICaffeineService caffeine,
+            ISystemTelemetryService telemetry,
+            IOsdBus osd,
+            ISettingsStore settingsStore,
             IIconProvider icons)
         {
             _audio = audio;
+            _audioDevices = audioDevices;
             _brightness = brightness;
             _systemStatus = systemStatus;
+            _caffeine = caffeine;
+            _telemetry = telemetry;
+            _osd = osd;
+            _settingsStore = settingsStore;
             _icons = icons;
 
-            var root = new StackPanel { Width = 304 };
+            var root = new StackPanel { Width = 318 };
 
-            // 1. Quick Toggles Row (Wi-Fi, Bluetooth, Night Light)
-            var togglesGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
-            togglesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            togglesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-            togglesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            togglesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
-            togglesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            // 1. Quick Toggles Row (Wi-Fi, Bluetooth, Keep Awake, Night Light)
+            var togglesGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            for (int c = 0; c < 4; c++)
+            {
+                if (c > 0) togglesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(5) });
+                togglesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            }
 
-            _wifiBtn = MakeToggleTile("\uE701", "Wi-Fi", () => _ = _systemStatus.ToggleWifiAsync());
-            _btBtn = MakeToggleTile("\uE702", "Bluetooth", () => _ = _systemStatus.ToggleBluetoothAsync());
-            var displayBtn = MakeToggleTile("\uE708", "Night Light", () => _systemStatus.OpenWindowsDisplaySettings());
+            _wifiBtn = MakeToggleTile("\uE701", "Wi-Fi", () => _ = _systemStatus.ToggleWifiAsync(), out _);
+            _btBtn = MakeToggleTile("\uE702", "Bluetooth", () => _ = _systemStatus.ToggleBluetoothAsync(), out _);
+            _caffeineBtn = MakeToggleTile("\uEC32", "Awake", () => _caffeine.Toggle(), out _caffeineLabel);
+            _caffeineBtn.ToolTip = "Click to toggle Keep Awake · Right-click for timed duration";
+            _caffeineBtn.ContextMenu = BuildCaffeineMenu();
+            var displayBtn = MakeToggleTile("\uE708", "Night", () => _systemStatus.OpenWindowsDisplaySettings(), out _);
 
             Grid.SetColumn(_wifiBtn, 0);
             Grid.SetColumn(_btBtn, 2);
-            Grid.SetColumn(displayBtn, 4);
+            Grid.SetColumn(_caffeineBtn, 4);
+            Grid.SetColumn(displayBtn, 6);
             togglesGrid.Children.Add(_wifiBtn);
             togglesGrid.Children.Add(_btBtn);
+            togglesGrid.Children.Add(_caffeineBtn);
             togglesGrid.Children.Add(displayBtn);
             root.Children.Add(togglesGrid);
 
@@ -302,8 +363,7 @@ public sealed class ControlCenterWidget : ITopBarWidget
             root.Children.Add(MakeSectionHeader("Display", _brightness.IsSupported ? $"{_brightness.CurrentPercent}%" : "Unavailable", out var briPctText));
             var briSlider = new Slider
             {
-                Minimum = 0,
-                Maximum = 100,
+                Minimum = 0, Maximum = 100,
                 Value = _brightness.CurrentPercent,
                 IsEnabled = _brightness.IsSupported,
                 ToolTip = _brightness.StatusNote,
@@ -316,6 +376,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
                 int val = (int)Math.Round(e.NewValue);
                 briPctText.Text = $"{val}%";
                 _brightness.SetBrightness(val);
+                if (_settingsStore.Current.Osd.Enabled && _settingsStore.Current.Osd.ShowBrightness)
+                    _osd.Publish(new OsdNotification(OsdKind.Brightness, "\uE706", $"{val}%", Progress01: val / 100.0, DurationMs: 900));
             };
             root.Children.Add(briSlider);
 
@@ -361,30 +423,148 @@ public sealed class ControlCenterWidget : ITopBarWidget
             root.Children.Add(MakeSectionHeader("Sound", string.Empty, out _));
             root.Children.Add(masterRow);
 
+            // 4. One-Click Audio Output Device Switcher
+            _outputDeviceList = new StackPanel { Margin = new Thickness(0, 6, 0, 2) };
+            root.Children.Add(_outputDeviceList);
+
             root.Children.Add(MakeDivider());
 
-            // 4. Per-App Audio Mixer (WASAPI)
+            // 5. Per-App Audio Mixer (WASAPI)
             root.Children.Add(MakeSectionHeader("App Mixer", string.Empty, out _));
-
             _mixerList = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
-            var scroller = new ScrollViewer
-            {
-                MaxHeight = 190,
-                Content = _mixerList
-            };
+            var scroller = new ScrollViewer { MaxHeight = 160, Content = _mixerList };
             scroller.SetResourceReference(FrameworkElement.StyleProperty, "LiquidThinScrollViewer");
             root.Children.Add(scroller);
 
+            root.Children.Add(MakeDivider());
+
+            // 6. On-Demand Compact System Telemetry Strip (0% CPU when closed!)
+            _telemetryText = new TextBlock
+            {
+                Text = "CPU — · RAM — · NET —",
+                FontSize = 10.5,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(2, 0, 2, 0)
+            };
+            _telemetryText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            Typography.SetNumeralAlignment(_telemetryText, FontNumeralAlignment.Tabular);
+            root.Children.Add(_telemetryText);
+
             SetFlyoutContent(root, new CornerRadius(16), new Thickness(14));
 
+            _telemetryTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.2) };
+            _telemetryTimer.Tick += (_, _) => RefreshTelemetry();
+            IsVisibleChanged += (_, _) =>
+            {
+                if (IsVisible)
+                {
+                    RefreshTelemetry();
+                    _telemetryTimer.Start();
+                }
+                else
+                {
+                    _telemetryTimer.Stop();
+                }
+            };
+
             RefreshToggles(_systemStatus.Current);
+            RefreshCaffeine();
+            RefreshOutputDevices();
             RefreshAudio();
+        }
+
+        private ContextMenu BuildCaffeineMenu()
+        {
+            var menu = new ContextMenu();
+            void AddDur(string label, TimeSpan? dur)
+            {
+                var mi = new MenuItem { Header = label };
+                mi.Click += (_, _) => { if (dur == TimeSpan.Zero) _caffeine.Disable(); else _caffeine.SetDuration(dur); };
+                menu.Items.Add(mi);
+            }
+            AddDur("Keep Awake Indefinitely", null);
+            AddDur("Keep Awake for 30 min", TimeSpan.FromMinutes(30));
+            AddDur("Keep Awake for 1 hour", TimeSpan.FromHours(1));
+            AddDur("Keep Awake for 2 hours", TimeSpan.FromHours(2));
+            menu.Items.Add(new Separator());
+            AddDur("Turn Off", TimeSpan.Zero);
+            return menu;
         }
 
         public void RefreshToggles(SystemToggleSnapshot snap)
         {
             ApplyToggleVisual(_wifiBtn, snap.WifiAvailable && snap.WifiEnabled);
             ApplyToggleVisual(_btBtn, snap.BluetoothAvailable && snap.BluetoothEnabled);
+        }
+
+        public void RefreshCaffeine()
+        {
+            ApplyToggleVisual(_caffeineBtn, _caffeine.IsActive);
+            _caffeineLabel.Text = _caffeine.IsActive ? _caffeine.StatusLabel : "Awake";
+        }
+
+        private void RefreshOutputDevices()
+        {
+            _outputDeviceList.Children.Clear();
+            var devices = _audioDevices.GetOutputDevices();
+            if (devices.Count <= 1) return;
+
+            foreach (var dev in devices.Take(4))
+            {
+                string devId = dev.Id;
+                var row = new Grid();
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                var ico = new TextBlock
+                {
+                    Text = dev.IsDefault ? "\uE73E" : "\uE7F5",
+                    FontSize = 11,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                ico.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
+                ico.SetResourceReference(TextBlock.ForegroundProperty, dev.IsDefault ? "AccentBrush" : "TextMutedBrush");
+
+                var lbl = new TextBlock
+                {
+                    Text = dev.FriendlyName,
+                    FontSize = 11.5,
+                    FontWeight = dev.IsDefault ? FontWeights.SemiBold : FontWeights.Normal,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                lbl.SetResourceReference(TextBlock.ForegroundProperty, dev.IsDefault ? "TextPrimaryBrush" : "TextSecondaryBrush");
+                Grid.SetColumn(lbl, 1);
+
+                row.Children.Add(ico);
+                row.Children.Add(lbl);
+
+                var btn = new Button
+                {
+                    Content = row,
+                    Padding = new Thickness(7, 4, 7, 4),
+                    Margin = new Thickness(0, 1, 0, 1)
+                };
+                btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
+                if (dev.IsDefault) btn.SetResourceReference(Control.BackgroundProperty, "AccentSoftFill");
+                btn.Click += (_, _) =>
+                {
+                    if (_audioDevices.SetDefaultOutputDevice(devId))
+                    {
+                        RefreshOutputDevices();
+                        _osd.Publish(new OsdNotification(OsdKind.Volume, "\uE7F5", dev.FriendlyName, DurationMs: 1200));
+                    }
+                };
+                _outputDeviceList.Children.Add(btn);
+            }
+        }
+
+        private void RefreshTelemetry()
+        {
+            var snap = _telemetry.Sample();
+            string down = snap.DownloadKbps >= 1024 ? $"{snap.DownloadKbps / 1024.0:0.0} MB/s" : $"{snap.DownloadKbps:0} KB/s";
+            string up = snap.UploadKbps >= 1024 ? $"{snap.UploadKbps / 1024.0:0.0} MB/s" : $"{snap.UploadKbps:0} KB/s";
+            _telemetryText.Text = $"CPU {snap.CpuPercent}%  ·  RAM {snap.RamUsedGb:0.0}/{snap.RamTotalGb:0.0} GB  ·  ↓{down} ↑{up}";
         }
 
         public void RefreshAudio()
@@ -412,12 +592,7 @@ public sealed class ControlCenterWidget : ITopBarWidget
             var sessions = _audio.GetSessions();
             if (sessions.Count == 0)
             {
-                var empty = new TextBlock
-                {
-                    Text = "No active app audio streams",
-                    FontSize = 11.5,
-                    Margin = new Thickness(4, 4, 4, 4)
-                };
+                var empty = new TextBlock { Text = "No active app audio streams", FontSize = 11.5, Margin = new Thickness(4) };
                 empty.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
                 _mixerList.Children.Add(empty);
                 return;
@@ -427,7 +602,7 @@ public sealed class ControlCenterWidget : ITopBarWidget
             {
                 var row = new Grid { Margin = new Thickness(0, 3, 0, 3) };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(88) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(90) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
 
@@ -452,24 +627,12 @@ public sealed class ControlCenterWidget : ITopBarWidget
                 };
                 nameLbl.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
 
-                var slider = new Slider
-                {
-                    Minimum = 0,
-                    Maximum = 100,
-                    Value = session.Volume * 100.0,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
+                var slider = new Slider { Minimum = 0, Maximum = 100, Value = session.Volume * 100.0, VerticalAlignment = VerticalAlignment.Center };
                 slider.SetResourceReference(FrameworkElement.StyleProperty, "LiquidSliderStyle");
                 string sid = session.SessionId;
                 slider.ValueChanged += (_, e) => _audio.SetSessionVolume(sid, (float)(e.NewValue / 100.0));
 
-                var muteIcon = new TextBlock
-                {
-                    Text = session.IsMuted ? "\uE74F" : "\uE767",
-                    FontSize = 11.5,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
+                var muteIcon = new TextBlock { Text = session.IsMuted ? "\uE74F" : "\uE767", FontSize = 11.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
                 muteIcon.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
                 muteIcon.SetResourceReference(TextBlock.ForegroundProperty, session.IsMuted ? "StateDangerBrush" : "TextSecondaryBrush");
 
@@ -484,28 +647,27 @@ public sealed class ControlCenterWidget : ITopBarWidget
                 row.Children.Add(nameLbl);
                 row.Children.Add(slider);
                 row.Children.Add(muteBtn);
-
                 _mixerList.Children.Add(row);
             }
         }
 
-        private static Button MakeToggleTile(string glyph, string label, Action onClick)
+        private static Button MakeToggleTile(string glyph, string label, Action onClick, out TextBlock labelBlock)
         {
             var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 4, 0, 4) };
-            var icon = new TextBlock { Text = glyph, FontSize = 15, HorizontalAlignment = HorizontalAlignment.Center };
+            var icon = new TextBlock { Text = glyph, FontSize = 14.5, HorizontalAlignment = HorizontalAlignment.Center };
             icon.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
             icon.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
 
-            var lbl = new TextBlock { Text = label, FontSize = 11, Margin = new Thickness(0, 4, 0, 0), HorizontalAlignment = HorizontalAlignment.Center };
-            lbl.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            labelBlock = new TextBlock { Text = label, FontSize = 10.5, Margin = new Thickness(0, 4, 0, 0), HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            labelBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
 
             stack.Children.Add(icon);
-            stack.Children.Add(lbl);
+            stack.Children.Add(labelBlock);
 
             var btn = new Button
             {
                 Content = stack,
-                Padding = new Thickness(6, 6, 6, 6),
+                Padding = new Thickness(4, 6, 4, 6),
                 HorizontalContentAlignment = HorizontalAlignment.Center
             };
             btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
@@ -514,14 +676,12 @@ public sealed class ControlCenterWidget : ITopBarWidget
             return btn;
         }
 
-        private static void ApplyToggleVisual(Button btn, bool active)
-        {
+        private static void ApplyToggleVisual(Button btn, bool active) =>
             btn.SetResourceReference(Control.BackgroundProperty, active ? "AccentSoftFill" : "SubtleControlFill");
-        }
 
         private static Grid MakeSectionHeader(string title, string rightValue, out TextBlock valueText)
         {
-            var g = new Grid { Margin = new Thickness(2, 2, 2, 2) };
+            var g = new Grid { Margin = new Thickness(2) };
             var lbl = new TextBlock { Text = title, FontSize = 11.5, FontWeight = FontWeights.SemiBold };
             lbl.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
 
@@ -536,7 +696,7 @@ public sealed class ControlCenterWidget : ITopBarWidget
 
         private static Border MakeDivider()
         {
-            var b = new Border { Height = 1, Margin = new Thickness(2, 8, 2, 8) };
+            var b = new Border { Height = 1, Margin = new Thickness(2, 7, 2, 7) };
             b.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
             return b;
         }

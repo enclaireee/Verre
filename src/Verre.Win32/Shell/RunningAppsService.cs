@@ -7,8 +7,8 @@ using Verre.Win32.Native;
 namespace Verre.Win32.Shell;
 
 /// <summary>
-/// Tracks open desktop applications for the minimal floating Bottom Dock and evaluates
-/// Smart Dodge overlap against the bottom screen edge.
+/// Tracks open desktop applications for the minimal floating Bottom Dock (strictly filtered
+/// to the active workspace when Linux-style workspaces are enabled) and evaluates Smart Dodge.
 /// </summary>
 public sealed class RunningAppsService : IRunningAppsService
 {
@@ -19,15 +19,24 @@ public sealed class RunningAppsService : IRunningAppsService
     };
 
     private readonly int _ownProcessId = Environment.ProcessId;
+    private readonly IWorkspaceService _workspaces;
+    private readonly ISettingsStore _settingsStore;
     private readonly IShellLogger _logger;
     private readonly Timer _pollTimer;
     private string _lastSignature = string.Empty;
 
     public event EventHandler? AppsChanged;
 
-    public RunningAppsService(IShellLogger logger)
+    public RunningAppsService(
+        IWorkspaceService workspaces,
+        ISettingsStore settingsStore,
+        IShellLogger logger)
     {
+        _workspaces = workspaces;
+        _settingsStore = settingsStore;
         _logger = logger;
+
+        _workspaces.WorkspaceChanged += (_, _) => AppsChanged?.Invoke(this, EventArgs.Empty);
         _pollTimer = new Timer(_ => PollWindows(), null, TimeSpan.FromMilliseconds(500), TimeSpan.FromMilliseconds(750));
     }
 
@@ -35,9 +44,9 @@ public sealed class RunningAppsService : IRunningAppsService
     {
         try
         {
-            var running = EnumerateTopLevelApps();
+            var running = EnumerateTopLevelApps(includeOtherWorkspaces: false);
             nint fg = Win32Interop.GetForegroundWindow();
-            string sig = $"{fg}|" + string.Join(";", running.Select(r => $"{r.Key}:{r.Handles.Count}"));
+            string sig = $"{_workspaces.ActiveWorkspace}|{fg}|" + string.Join(";", running.Select(r => $"{r.Key}:{r.Handles.Count}"));
             if (!string.Equals(sig, _lastSignature, StringComparison.Ordinal))
             {
                 _lastSignature = sig;
@@ -52,7 +61,14 @@ public sealed class RunningAppsService : IRunningAppsService
 
     public IReadOnlyList<DockAppInfo> GetDockItems(IReadOnlyList<PinnedAppEntry> pinnedApps)
     {
-        var running = EnumerateTopLevelApps();
+        bool filterWorkspace = _settingsStore.Current.Workspaces.Enabled &&
+                               _settingsStore.Current.Workspaces.DockFilterCurrentWorkspace;
+
+        var activeRunning = EnumerateTopLevelApps(includeOtherWorkspaces: !filterWorkspace);
+        var allWorkspaceWindows = filterWorkspace
+            ? _workspaces.GetSnapshot().AllWindows
+            : Array.Empty<WorkspaceWindowInfo>();
+
         nint fg = Win32Interop.GetForegroundWindow();
         var consumedRunning = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var result = new List<DockAppInfo>();
@@ -60,7 +76,7 @@ public sealed class RunningAppsService : IRunningAppsService
         foreach (var pin in pinnedApps)
         {
             string pinExeName = NormalizeExeKey(pin.ExecutablePath);
-            var match = running.FirstOrDefault(r =>
+            var match = activeRunning.FirstOrDefault(r =>
                 string.Equals(r.ExeNameKey, pinExeName, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(r.Key, pin.ExecutablePath, StringComparison.OrdinalIgnoreCase));
 
@@ -79,19 +95,45 @@ public sealed class RunningAppsService : IRunningAppsService
             }
             else
             {
-                result.Add(new DockAppInfo(
-                    pin.Id,
-                    pin.Name,
-                    pin.ExecutablePath,
-                    pin.Arguments,
-                    IsPinned: true,
-                    IsRunning: false,
-                    IsFocused: false,
-                    WindowHandles: Array.Empty<nint>()));
+                // Check if this pinned app is running on another workspace so the Dock can indicate & jump to it
+                var otherWsWins = filterWorkspace
+                    ? allWorkspaceWindows
+                        .Where(w => !string.IsNullOrWhiteSpace(w.ExecutablePath) &&
+                                    (string.Equals(NormalizeExeKey(w.ExecutablePath), pinExeName, StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(w.ExecutablePath, pin.ExecutablePath, StringComparison.OrdinalIgnoreCase)))
+                        .ToList()
+                    : new List<WorkspaceWindowInfo>();
+
+                if (otherWsWins.Count > 0)
+                {
+                    result.Add(new DockAppInfo(
+                        pin.Id,
+                        pin.Name,
+                        otherWsWins[0].ExecutablePath ?? pin.ExecutablePath,
+                        pin.Arguments,
+                        IsPinned: true,
+                        IsRunning: false,
+                        IsFocused: false,
+                        WindowHandles: otherWsWins.Select(w => w.Handle).ToList(),
+                        IsRunningOnOtherWorkspace: true,
+                        OtherWorkspaceIndex: otherWsWins[0].WorkspaceIndex));
+                }
+                else
+                {
+                    result.Add(new DockAppInfo(
+                        pin.Id,
+                        pin.Name,
+                        pin.ExecutablePath,
+                        pin.Arguments,
+                        IsPinned: true,
+                        IsRunning: false,
+                        IsFocused: false,
+                        WindowHandles: Array.Empty<nint>()));
+                }
             }
         }
 
-        foreach (var run in running)
+        foreach (var run in activeRunning)
         {
             if (consumedRunning.Contains(run.Key))
                 continue;
@@ -112,6 +154,12 @@ public sealed class RunningAppsService : IRunningAppsService
 
     public void ActivateOrLaunch(DockAppInfo app)
     {
+        if (app.IsRunningOnOtherWorkspace && app.WindowHandles.Count > 0)
+        {
+            _workspaces.ActivateWindow(app.WindowHandles[0]);
+            return;
+        }
+
         if (app.IsRunning && app.WindowHandles.Count > 0)
         {
             nint target = app.WindowHandles[0];
@@ -122,9 +170,7 @@ public sealed class RunningAppsService : IRunningAppsService
             }
             else
             {
-                if (Win32Interop.IsIconic(target))
-                    Win32Interop.ShowWindow(target, Win32Interop.SW_RESTORE);
-                Win32Interop.SetForegroundWindow(target);
+                _workspaces.ActivateWindow(target);
             }
             return;
         }
@@ -153,9 +199,7 @@ public sealed class RunningAppsService : IRunningAppsService
     public void CloseAllWindows(DockAppInfo app)
     {
         foreach (nint hwnd in app.WindowHandles)
-        {
-            Win32Interop.PostMessage(hwnd, Win32Interop.WM_CLOSE, 0, 0);
-        }
+            _workspaces.CloseWindow(hwnd);
     }
 
     public bool IsActiveWindowOverlappingBottomZone(int dockZoneHeightPx)
@@ -202,13 +246,19 @@ public sealed class RunningAppsService : IRunningAppsService
                pt.Y >= info.rcMonitor.Bottom - thresholdPx;
     }
 
-    private List<RunningGroup> EnumerateTopLevelApps()
+    private List<RunningGroup> EnumerateTopLevelApps(bool includeOtherWorkspaces)
     {
         var groups = new Dictionary<string, RunningGroup>(StringComparer.OrdinalIgnoreCase);
 
         Win32Interop.EnumWindows((hwnd, _) =>
         {
             if (!IsTaskbarEligibleWindow(hwnd))
+                return true;
+
+            if (!includeOtherWorkspaces &&
+                _settingsStore.Current.Workspaces.Enabled &&
+                _workspaces.GetWorkspaceForWindow(hwnd) is not null &&
+                !_workspaces.IsWindowOnActiveWorkspace(hwnd))
                 return true;
 
             Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
@@ -222,7 +272,6 @@ public sealed class RunningAppsService : IRunningAppsService
             string key = exePath;
             string exeNameKey = NormalizeExeKey(exePath);
 
-            // Skip Windows host containers that shouldn't appear as standalone dock apps
             if (exeNameKey is "textinputhost" or "searchhost" or "startmenuexperiencehost" or "shellexperiencehost" or "lockapp")
                 return true;
 
@@ -251,8 +300,7 @@ public sealed class RunningAppsService : IRunningAppsService
         if ((exStyle & Win32Interop.WS_EX_TOOLWINDOW) != 0)
             return false;
 
-        // Owned windows only show if they explicitly opt into WS_EX_APPWINDOW
-        nint owner = Win32Interop.GetWindow(hwnd, 4); // GW_OWNER
+        nint owner = Win32Interop.GetWindow(hwnd, 4);
         if (owner != 0 && (exStyle & Win32Interop.WS_EX_APPWINDOW) == 0)
             return false;
 
@@ -277,11 +325,8 @@ public sealed class RunningAppsService : IRunningAppsService
         }
     }
 
-    private static string NormalizeExeKey(string path)
-    {
-        string file = Path.GetFileNameWithoutExtension(path);
-        return file.Trim().ToLowerInvariant();
-    }
+    private static string NormalizeExeKey(string path) =>
+        Path.GetFileNameWithoutExtension(path).Trim().ToLowerInvariant();
 
     private static string GetFriendlyName(string exePath, nint hwnd)
     {

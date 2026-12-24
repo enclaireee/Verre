@@ -9,20 +9,29 @@ using System.Windows.Shapes;
 using Microsoft.Win32;
 using Verre.Core.Config;
 using Verre.Core.Contracts;
+using Verre.Core.Physics;
 using Verre.DesignSystem.Controls;
+using Verre.DesignSystem.Motion;
 
 namespace Verre.Modules.Settings;
 
 /// <summary>
-/// Live-updating Tahoe Liquid Rim Settings UI for Verre.
-/// Every control reads from and writes directly to ISettingsStore (settings.json) with instant preview.
+/// Live-updating Tahoe Liquid Rim Settings UI for Verre powered by frosted Windows 11 Acrylic glass
+/// and 120Hz damped-spring transitions. Every control syncs directly to settings.json.
 /// </summary>
-public sealed class SettingsWindow : Window
+public sealed class SettingsWindow : AcrylicGlassWindow
 {
     private readonly ISettingsStore _settingsStore;
     private readonly ITaskbarGuard _taskbarGuard;
+    private readonly IWorkspaceService _workspaceService;
+    private readonly IStartupService _startupService;
     private readonly IIconProvider _iconProvider;
     private readonly IReadOnlyList<ITopBarWidget> _widgets;
+
+    private readonly SpringHost _springHost = new();
+    private readonly DampedSpring _openSpring = new(0, SpringConfig.SpotlightOpen);
+    private readonly DampedSpring _sectionSpring = new(1, SpringConfig.FlyoutOpen);
+    private readonly TranslateTransform _sectionSlide = new(0, 0);
 
     private readonly StackPanel _navPanel;
     private readonly StackPanel _contentHost;
@@ -32,27 +41,31 @@ public sealed class SettingsWindow : Window
     public SettingsWindow(
         ISettingsStore settingsStore,
         ITaskbarGuard taskbarGuard,
+        IWorkspaceService workspaceService,
+        IStartupService startupService,
         IIconProvider iconProvider,
         IEnumerable<ITopBarWidget> widgets)
     {
         _settingsStore = settingsStore;
         _taskbarGuard = taskbarGuard;
+        _workspaceService = workspaceService;
+        _startupService = startupService;
         _iconProvider = iconProvider;
         _widgets = widgets.OrderBy(w => w.Zone).ThenBy(w => w.Order).ToList();
 
         Title = "Verre Settings";
-        Width = 760;
-        Height = 560;
-        MinWidth = 680;
-        MinHeight = 480;
+        Width = 840;
+        Height = 620;
+        Topmost = false;
+        ShowInTaskbar = true;
+        HideFromTaskSwitcher = false;
+        DarkAcrylicAlpha = 228;
+        LightAcrylicAlpha = 238;
+        GlassCornerRadius = new CornerRadius(8);
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        WindowStyle = WindowStyle.None;
-        AllowsTransparency = true;
-        Background = Brushes.Transparent;
-        ResizeMode = ResizeMode.CanResizeWithGrip;
 
         var shellGrid = new Grid();
-        shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(46) });
+        shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(48) });
         shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });
         shellGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
@@ -67,17 +80,21 @@ public sealed class SettingsWindow : Window
 
         // Two-column Operate body: Left navigation rail + Right detail pane
         var bodyGrid = new Grid();
-        bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(192) });
+        bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(206) });
         bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1) });
         bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         Grid.SetRow(bodyGrid, 2);
 
         _navPanel = new StackPanel { Margin = new Thickness(10, 12, 10, 12) };
         AddNavItem("top-bar", "\uE737", "Top Bar");
-        AddNavItem("notch", "\uE8D6", "Living Notch");
+        AddNavItem("workspaces", "\uE7F4", "Workspaces & Alt+Tab");
+        AddNavItem("spotlight", "\uE721", "Spotlight Search");
+        AddNavItem("utilities", "\uE77F", "Super Utilities");
+        AddNavItem("notch", "\uE8D6", "Living Notch & OSD");
         AddNavItem("dock", "\uE90C", "Bottom Dock");
         AddNavItem("appearance", "\uE771", "Appearance");
         AddNavItem("widgets", "\uE74C", "Widgets");
+        AddNavItem("hotkeys", "\uE765", "Hotkeys & Startup");
         AddNavItem("config", "\uE943", "Config & Safety");
         bodyGrid.Children.Add(_navPanel);
 
@@ -86,31 +103,35 @@ public sealed class SettingsWindow : Window
         Grid.SetColumn(railDivider, 1);
         bodyGrid.Children.Add(railDivider);
 
-        _contentHost = new StackPanel { Margin = new Thickness(24, 18, 24, 24) };
+        _contentHost = new StackPanel
+        {
+            Margin = new Thickness(26, 20, 26, 24),
+            RenderTransform = _sectionSlide
+        };
         var scroller = new ScrollViewer { Content = _contentHost };
         scroller.SetResourceReference(FrameworkElement.StyleProperty, "LiquidThinScrollViewer");
         Grid.SetColumn(scroller, 2);
         bodyGrid.Children.Add(scroller);
 
         shellGrid.Children.Add(bodyGrid);
-
-        var glass = new GlassSurface
-        {
-            CornerRadius = new CornerRadius(18),
-            Padding = new Thickness(0),
-            Margin = new Thickness(16),
-            Content = shellGrid
-        };
-        glass.SetResourceReference(GlassSurface.SurfaceBrushProperty, "GlassFlyoutFill");
-
-        Content = glass;
+        SetGlassContent(shellGrid, new Thickness(0));
 
         KeyDown += (_, e) =>
         {
             if (e.Key == Key.Escape) Close();
         };
 
-        SelectSection("top-bar");
+        Loaded += (_, _) =>
+        {
+            _springHost.RespectReduceMotion = _settingsStore.Current.Theme.RespectReduceMotion;
+            _openSpring.SnapTo(0);
+            ApplySpringPresence(0, slideDistanceDip: -10, minScale: 0.972);
+            _springHost.Animate(_openSpring, 1.0, p => ApplySpringPresence(p, slideDistanceDip: -10, minScale: 0.972), SpringConfig.SpotlightOpen);
+        };
+
+        Closed += (_, _) => _springHost.Dispose();
+
+        SelectSection("top-bar", animate: false);
     }
 
     private UIElement BuildTitleBar()
@@ -208,7 +229,7 @@ public sealed class SettingsWindow : Window
         _navPanel.Children.Add(btn);
     }
 
-    private void SelectSection(string sectionId)
+    private void SelectSection(string sectionId, bool animate = true)
     {
         _activeSection = sectionId;
         foreach (var kv in _navButtons)
@@ -223,11 +244,32 @@ public sealed class SettingsWindow : Window
         switch (sectionId)
         {
             case "top-bar": RenderTopBarSection(); break;
+            case "workspaces": RenderWorkspacesSection(); break;
+            case "spotlight": RenderSpotlightSection(); break;
+            case "utilities": RenderUtilitiesSection(); break;
             case "notch": RenderNotchSection(); break;
             case "dock": RenderDockSection(); break;
             case "appearance": RenderAppearanceSection(); break;
             case "widgets": RenderWidgetsSection(); break;
+            case "hotkeys": RenderHotkeysAndStartupSection(); break;
             case "config": RenderConfigSection(); break;
+        }
+
+        if (animate)
+        {
+            _sectionSpring.SnapTo(0);
+            _contentHost.Opacity = 0;
+            _sectionSlide.Y = 8;
+            _springHost.Animate(_sectionSpring, 1.0, p =>
+            {
+                _contentHost.Opacity = Math.Clamp(p, 0, 1);
+                _sectionSlide.Y = 8.0 * (1.0 - Math.Clamp(p, 0, 1.02));
+            }, SpringConfig.FlyoutOpen);
+        }
+        else
+        {
+            _contentHost.Opacity = 1;
+            _sectionSlide.Y = 0;
         }
     }
 
@@ -286,6 +328,149 @@ public sealed class SettingsWindow : Window
         AddRow("Hover Expand Delay", "Prevents accidental opens when sweeping across the top edge.",
             MakeSliderWithReadout(50, 600, s.HoverExpandDelayMs, v => $"{(int)Math.Round(v)} ms",
                 v => Mutate(c => c.Notch.HoverExpandDelayMs = (int)Math.Round(v))));
+
+        var osd = _settingsStore.Current.Osd;
+        AddRow("Unified Notch OSD", "Morph Volume, Brightness, Workspace switches, and CapsLock cleanly inside the Center Notch.",
+            MakeToggle(osd.Enabled, v => Mutate(c => c.Osd.Enabled = v)));
+        AddRow("Show Volume & Brightness OSD", "Display liquid progress bar inside the notch when volume or brightness changes.",
+            MakeToggle(osd.ShowVolume, v => Mutate(c => { c.Osd.ShowVolume = v; c.Osd.ShowBrightness = v; })));
+        AddRow("Show Workspace & CapsLock OSD", "Confirm Alt+1..9 switches and CapsLock toggles briefly in the notch.",
+            MakeToggle(osd.ShowWorkspaceSwitch, v => Mutate(c => { c.Osd.ShowWorkspaceSwitch = v; c.Osd.ShowCapsLock = v; })));
+    }
+
+    private void RenderWorkspacesSection()
+    {
+        var ws = _settingsStore.Current.Workspaces;
+        var at = _settingsStore.Current.AltTab;
+        AddHeading("Linux-Style Workspaces & Fluid Alt+Tab", "Instant DWM-cloaked workspaces (Alt+1..9), keyboard snapping (Win+Alt+Arrows), and 120Hz live DWM Alt+Tab.");
+
+        AddRow("Enable Cloak Workspaces", "Switch workspaces in <5ms with Alt+1..9 and move windows with Alt+Shift+1..9.",
+            MakeToggle(ws.Enabled, v => Mutate(c => c.Workspaces.Enabled = v)));
+
+        AddRow("Strict Workspace Dock Filtering", "Show only active workspace's running apps (+ pinned apps) in the Bottom Dock.",
+            MakeToggle(ws.DockFilterCurrentWorkspace, v => Mutate(c => c.Workspaces.DockFilterCurrentWorkspace = v)));
+
+        AddRow("Follow Moved Window", "Automatically switch to the destination workspace when pressing Alt+Shift+1..9.",
+            MakeToggle(ws.FollowMovedWindow, v => Mutate(c => c.Workspaces.FollowMovedWindow = v)));
+
+        AddRow("Default Auto-Tiling (BSP)", "Start new workspaces in Hyprland-style BSP tiling mode (or toggle per workspace with Alt+T).",
+            MakeToggle(ws.DefaultAutoTile, v => Mutate(c => c.Workspaces.DefaultAutoTile = v)));
+
+        AddRow("Window Gaps (Outer / Inner)", "Uniform pixel spacing used by Win+Alt+Arrows snapping and BSP auto-tiling.",
+            MakeSliderWithReadout(0, 24, ws.GapOuterPx, v => $"{(int)Math.Round(v)} px",
+                v => Mutate(c => { int g = (int)Math.Round(v); c.Workspaces.GapOuterPx = g; c.Workspaces.GapInnerPx = g; })));
+
+        AddRow("Fluid Tahoe Alt+Tab Switcher", "Replace native Windows Alt+Tab with live DWM preview strip (Space toggles all workspaces, W closes, 1–9 moves).",
+            MakeToggle(at.Enabled, v => Mutate(c => c.AltTab.Enabled = v)));
+
+        AddRow("Alt+Tab Current Workspace Default", "Start Alt+Tab filtered to active workspace (press Space while holding Alt to show all).",
+            MakeToggle(at.CurrentWorkspaceOnlyDefault, v => Mutate(c => c.AltTab.CurrentWorkspaceOnlyDefault = v)));
+
+        AddRow("Hardware DWM Live Thumbnails", "Render live 60/120Hz GPU window previews inside Alt+Tab cards.",
+            MakeToggle(at.ShowLiveThumbnails, v => Mutate(c => c.AltTab.ShowLiveThumbnails = v)));
+
+        AddRow("Same-App Cycling (Alt+`)", "Cycle between windows of the focused application like macOS Cmd+`.",
+            MakeToggle(at.EnableSameAppCycle, v => Mutate(c => c.AltTab.EnableSameAppCycle = v)));
+
+        AddRow("Emergency Workspace Recovery", "Immediately uncloak every background window across all workspaces (Ctrl+Alt+Shift+W).",
+            MakeActionChip("Restore All Windows Now", () => _workspaceService.RestoreAllWindows()));
+    }
+
+    private void RenderSpotlightSection()
+    {
+        var sp = _settingsStore.Current.Spotlight;
+        AddHeading("Verre Spotlight (Alt+Space)", "Pre-warmed Tahoe Glass launcher with native Everything IPC, inline tools, and Ctrl+K Action Panel.");
+
+        AddRow("Enable Spotlight", "Open Verre Spotlight instantly with Alt+Space.",
+            MakeToggle(sp.Enabled, v => Mutate(c => c.Spotlight.Enabled = v)));
+
+        AddRow("Voidtools Everything IPC", "Query running Everything.exe via zero-DLL WM_COPYDATA for <2ms full-drive file search.",
+            MakeToggle(sp.EnableEverythingIpc, v => Mutate(c => c.Spotlight.EnableEverythingIpc = v)));
+
+        AddRow("Contextual Right-Hand Preview Pane", "Automatically expand preview pane for files, images, colors, math, and clipboard clips.",
+            MakeToggle(sp.EnablePreviewPane, v => Mutate(c => c.Spotlight.EnablePreviewPane = v)));
+
+        AddRow("Frecency Smart Ranking", "Learn from your launches and promote frequent picks straight to #1.",
+            MakeToggle(sp.EnableFrecency, v => Mutate(c => c.Spotlight.EnableFrecency = v)));
+
+        AddRow("Browser Bookmarks Search", "Search Chrome, Edge, Brave, and Vivaldi bookmarks inline or with prefix 'b '.",
+            MakeToggle(sp.EnableBookmarks, v => Mutate(c => c.Spotlight.EnableBookmarks = v)));
+
+        AddRow("Maximum Results", "Number of rows shown in Spotlight list (default 8).",
+            MakeSliderWithReadout(4, 14, sp.MaxResults, v => $"{(int)Math.Round(v)}",
+                v => Mutate(c => c.Spotlight.MaxResults = (int)Math.Round(v))));
+    }
+
+    private void RenderUtilitiesSection()
+    {
+        var cb = _settingsStore.Current.Clipboard;
+        var cap = _settingsStore.Current.Capture;
+        AddHeading("Super Utilities", "Clipboard History (Alt+V), Quick Screen Capture Suite, and Floating Scratchpad (Alt+N).");
+
+        AddRow("Clipboard History Capture", "Track text, code, URLs, files, and images locally with password-manager exclusion.",
+            MakeToggle(cb.Enabled, v => Mutate(c => c.Clipboard.Enabled = v)));
+
+        AddRow("Capture Images in Clipboard", "Save PNG image thumbnails to local clipboard history.",
+            MakeToggle(cb.CaptureImages, v => Mutate(c => c.Clipboard.CaptureImages = v)));
+
+        AddRow("Max Clipboard History", "Maximum unpinned entries kept locally.",
+            MakeSliderWithReadout(50, 500, cb.MaxItems, v => $"{(int)Math.Round(v)}",
+                v => Mutate(c => c.Clipboard.MaxItems = (int)Math.Round(v))));
+
+        AddRow("Quick Capture Suite (OCR / Loupe / Pin)", "Enable Alt+Shift+O (WinRT OCR), Alt+Shift+C (Color Picker), and Alt+Shift+S (Region + Pin).",
+            MakeToggle(cap.Enabled, v => Mutate(c => c.Capture.Enabled = v)));
+
+        AddRow("Default Color Picker Format", "Format copied on left-click in the Loupe Color Picker (right-click cycles live).",
+            MakeSegmented(
+                [("HEX", "Hex"), ("RGB", "RGB"), ("HSL", "HSL")],
+                cap.DefaultColorFormat,
+                v => Mutate(c => c.Capture.DefaultColorFormat = v)));
+    }
+
+    private void RenderHotkeysAndStartupSection()
+    {
+        var hk = _settingsStore.Current.Hotkeys;
+        var st = _settingsStore.Current.Startup;
+        AddHeading("Hotkeys & Startup", "System startup, multi-monitor top bar, fullscreen game bypass, and shortcut reference.");
+
+        AddRow("Start Verre on Windows Login", "Registers a clean HKCU Run startup entry for the current user.",
+            MakeToggle(_startupService.IsLaunchOnLoginEnabled, v =>
+            {
+                _startupService.SetLaunchOnLogin(v);
+                Mutate(c => c.Startup.LaunchOnWindowsLogin = v);
+            }));
+
+        AddRow("Multi-Monitor Mirror Top Bar", "Display a lightweight workspace + clock top bar on secondary monitors.",
+            MakeToggle(st.MultiMonitorTopBar, v => Mutate(c => c.Startup.MultiMonitorTopBar = v)));
+
+        AddRow("Bypass Hotkeys in Fullscreen Games", "Pass all Verre shortcuts through untouched while fullscreen apps/games are active.",
+            MakeToggle(hk.BypassInFullscreen, v => Mutate(c => c.Hotkeys.BypassInFullscreen = v)));
+
+        var shortcuts = new (string Action, string Keys)[]
+        {
+            ("Verre Spotlight", hk.Bindings.GetValueOrDefault("spotlight", "Alt+Space")),
+            ("Fluid Alt+Tab / Same App", "Alt+Tab  ·  Alt+`"),
+            ("Switch / Move Workspace", "Alt+1..9  ·  Alt+Shift+1..9  ·  Ctrl+Alt+←/→"),
+            ("Smart Window Snap", "Win+Alt+← / → / ↑ / ↓"),
+            ("Auto-Tile / Float / Sticky", "Alt+T  ·  Alt+F  ·  Alt+P"),
+            ("Clipboard History", hk.Bindings.GetValueOrDefault("clipboard", "Alt+V")),
+            ("Quick Floating Scratchpad", hk.Bindings.GetValueOrDefault("scratchpad", "Alt+N")),
+            ("Screen OCR / Color / Region", "Alt+Shift+O  ·  Alt+Shift+C  ·  Alt+Shift+S"),
+            ("Emergency Restore Taskbar / WS", "Ctrl+Alt+Shift+T  ·  Ctrl+Alt+Shift+W")
+        };
+
+        foreach (var (action, keys) in shortcuts)
+        {
+            var badge = new TextBlock
+            {
+                Text = keys,
+                FontFamily = new FontFamily("Cascadia Code, Consolas"),
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            badge.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+            AddRow(action, "Customizable in settings.json under hotkeys.bindings", badge);
+        }
     }
 
     private void RenderDockSection()
@@ -296,8 +481,11 @@ public sealed class SettingsWindow : Window
         AddRow("Enable Bottom Dock", "Show Verre's floating app dock at the bottom of your screen.",
             MakeToggle(s.Enabled, v => Mutate(c => c.Dock.Enabled = v)));
 
-        AddRow("Replace Windows Taskbar", "Hides the native taskbar while Verre runs (always restored on exit or Ctrl+Alt+Shift+T).",
+        AddRow("Replace Windows Taskbar", "Hides the native taskbar while Verre runs (emergency toggle: Ctrl+Alt+Shift+T).",
             MakeToggle(s.ReplaceWindowsTaskbar, v => Mutate(c => c.Dock.ReplaceWindowsTaskbar = v)));
+
+        AddRow("Auto-Restore Taskbar on Close or Kill", "Automatically unhides the Windows taskbar even if Verre is force-killed via Task Manager.",
+            MakeToggle(s.RestoreTaskbarOnExitOrKill, v => Mutate(c => c.Dock.RestoreTaskbarOnExitOrKill = v)));
 
         AddRow("Visibility Mode", "Smart Dodge hides gracefully when any window maximizes or overlaps the dock.",
             MakeSegmented(
@@ -495,11 +683,14 @@ public sealed class SettingsWindow : Window
         }));
         _contentHost.Children.Add(actionsRow);
 
-        AddRow("Native Windows Taskbar", "Emergency hotkey: Ctrl + Alt + Shift + T (also always restored on Quit).",
+        AddRow("Auto-Restore Taskbar on Close or Kill", "Out-of-process watchdog automatically unhides the Windows taskbar even on Task Manager force-kill.",
+            MakeToggle(_settingsStore.Current.Dock.RestoreTaskbarOnExitOrKill, v => Mutate(c => c.Dock.RestoreTaskbarOnExitOrKill = v)));
+
+        AddRow("Native Windows Taskbar", "Emergency hotkey: Ctrl + Alt + Shift + T.",
             MakeActionChip(_taskbarGuard.IsNativeTaskbarHidden ? "Restore Taskbar Now" : "Hide Taskbar", () =>
             {
                 _taskbarGuard.ToggleNativeTaskbar();
-                SelectSection("config");
+                SelectSection("config", animate: false);
             }));
 
         AddRow("Reset Configuration", "Restore all Verre settings back to clean defaults.",

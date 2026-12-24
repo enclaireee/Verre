@@ -1,14 +1,17 @@
 # Verre
 
-A free, local, ultra-minimal **macOS Tahoe–inspired** top bar, living media/lyrics notch, Control Center, and floating bottom dock for **Windows 11**, built with **C# / WPF (.NET 8)**.
+A free, local, ultra-minimal **macOS Tahoe–inspired Windows 11 Super Utility Shell**, built with **C# / WPF (.NET 8)** with zero `explorer.exe` patching and zero WinForms overhead.
 
 ## Features
-- **Minimal Top Bar (32px):** Supports both `FrostedRail` (wallpaper-adaptive glass + 1px bottom specular rim) and `BareTransparent` modes, with optional Windows `AppBar` space reservation so maximized windows never hide under the bar.
-- **Living Center Notch:** Whisper-quiet when idle, expands smoothly via a 120Hz interruptible damped spring into universal Windows SMTC media controls, album art, seek scrubber, and live synced lyrics (via LRCLIB).
-- **Left Context Zone:** Minimal Verre prism menu, active app quick actions (*Pin Always on Top*, *Mute App*, *Minimize*, *Close*), and Windows 11 Virtual Desktop dots (click or scroll to switch).
-- **Right Control Center:** Minimal monochrome status tray (scroll directly over the volume icon to adjust master volume) + concentric Control Center flyout with **per-app WASAPI audio mixer**, display brightness (WMI + DDC/CI), and Wi-Fi / Bluetooth / Night Light toggles.
-- **Minimal Bottom Dock Replacement:** Floating concentric glass capsule with pinned + running apps, tiny 4px active dots, hover lift without neighbor jitter, and **Smart Dodge** (glides down when a window maximizes/overlaps, pops up on bottom-edge hover).
-- **Triple-Safe Taskbar Guard:** Never patches `explorer.exe` or the registry. Automatically restores the native Windows taskbar on exit or crash, via the system tray menu, or immediately via **`Ctrl+Alt+Shift+T`**.
+- **Minimal Top Bar (32px, Multi-Monitor):** `FrostedRail` (native Acrylic blur + adaptive tint + 1px bottom specular rim) or `BareTransparent`, AppBar space reservation, and mirror top bars on secondary monitors.
+- **Linux-Style Instant Cloak Workspaces (`Alt+1..9`):** `<5ms` DWM-cloaked workspace switching (`WCA_CLOAK`), `Alt+Shift+1..9` move window, `Ctrl+Alt+←/→` cycle, `Alt+P` sticky windows, `Win+Alt+Arrows` smart snapping (halves/thirds/center/maximize with gaps), opt-in `Alt+T` BSP auto-tiling (`Alt+F` float), dynamic Hyprland Top Bar pills, and triple-safe `WorkspaceGuard` (`Ctrl+Alt+Shift+W`).
+- **Fluid Tahoe Glass `Alt+Tab` & ``Alt+` `` Switcher:** Hardware-accelerated `AcrylicGlassWindow` with 120Hz live `DwmRegisterThumbnail` previews, spring-gliding selection halo, current-workspace default (`Space` toggles All Workspaces), `W` close, `M` minimize, and `1–9` toss-to-workspace.
+- **Verre Spotlight (`Alt+Space`):** Pre-warmed `<15ms` Tahoe Glass launcher with direct zero-DLL Voidtools **Everything IPC**, Start Menu + UWP apps, Frecency ranking, live Math/Units/Currency/Color/UUID/Base64 inline tools, Shell `>`, `kill` process killer, browser bookmarks, web bangs (`!g`, `!yt`, `!gh`), Contextual Right-Hand Preview Pane, and Raycast-style `Ctrl+K` Action Panel.
+- **Clipboard History & Snippets (`Alt+V`):** Local text, code, URL, file, and image history with SHA-256 deduplication, password-manager exclusion, pins, fuzzy search, and instant paste-back.
+- **Living Center Notch (Media · Unified OSD · Drop Shelf · Focus Timer):** SMTC media & synced LRCLIB lyrics, unified glass OSD for Volume/Brightness/Workspaces/CapsLock, drag-and-drop cross-workspace File Drop Shelf, and built-in Pomodoro Focus timer.
+- **Quick Screen Capture Suite:** Zero-dependency offline WinRT Screen OCR (`Alt+Shift+O`), 120Hz Loupe Color Picker (`Alt+Shift+C`), and Region Capture + Pin-to-Screen floating clips (`Alt+Shift+S`).
+- **Control Center Power-Ups & Floating Scratchpad (`Alt+N`):** One-click Audio Output Device Switcher (`IPolicyConfig`), WASAPI per-app mixer, WMI/DDC brightness, Caffeine Keep-Awake, on-demand CPU/RAM/Net telemetry, and auto-saved Markdown Scratchpad.
+- **Workspace-Filtered Floating Bottom Dock & Quadruple-Safe Watchdog Guard:** Strictly shows active workspace apps + pinned apps with macOS cosine-wave hover magnification, floating glass labels, Smart Dodge, and an optional zero-WPF `--watchdog` guard that restores the native Windows taskbar and all background workspace windows even if Verre is force-killed in Task Manager (`Ctrl+Alt+Shift+T` taskbar, `Ctrl+Alt+Shift+W` workspaces).
 
 ## Quick Start
 
