@@ -50,7 +50,10 @@ public sealed record SpotlightResult(
     Action ExecutePrimary,
     Func<IReadOnlyList<SpotlightAction>>? BuildActions = null,
     SpotlightPreview? Preview = null,
-    string? AccentHex = null);
+    string? AccentHex = null,
+    Func<SpotlightPreview?>? LoadPreview = null,
+    bool AutoOpenPreview = false,
+    string? QuickCopyText = null);
 
 public interface ISpotlightProvider
 {

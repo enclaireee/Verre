@@ -107,7 +107,7 @@ public sealed record DisplayMonitorInfo(
 
 public interface IWindowEffectsService
 {
-    void ApplyToolWindowStyle(nint hwnd, bool noActivate = false);
+    void ApplyToolWindowStyle(nint hwnd, bool noActivate = false, bool clickThrough = false);
     void SetRoundedCorners(nint hwnd, bool round = true);
     void EnableAcrylicBlur(nint hwnd, byte alpha, byte r, byte g, byte b);
     void DisableBlur(nint hwnd);
@@ -116,7 +116,7 @@ public interface IWindowEffectsService
     DisplayMonitorInfo GetMonitorForCursor();
     IReadOnlyList<DisplayMonitorInfo> GetAllMonitors();
     nint RegisterDwmThumbnail(nint destinationHwnd, nint sourceHwnd);
-    bool UpdateDwmThumbnail(nint thumbnailHandle, ScreenRect destinationRectPx, byte opacity = 255);
+    bool UpdateDwmThumbnail(nint thumbnailHandle, ScreenRect destinationRectPx, byte opacity = 255, ScreenRect? sourceRectPx = null);
     bool TryQueryDwmThumbnailSourceSize(nint thumbnailHandle, out int width, out int height);
     void UnregisterDwmThumbnail(nint thumbnailHandle);
     byte[]? CaptureWindowThumbnailPng(nint sourceHwnd, int maxWidth = 360);

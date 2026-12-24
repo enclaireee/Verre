@@ -89,6 +89,19 @@ public sealed class FrecencyStore : IDisposable
         }
     }
 
+    public bool Remove(string itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId)) return false;
+
+        lock (_sync)
+        {
+            if (!_records.Remove(itemId))
+                return false;
+            ScheduleSave();
+            return true;
+        }
+    }
+
     public void Flush()
     {
         lock (_sync)

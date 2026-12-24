@@ -7,26 +7,30 @@ namespace Verre.Win32.Search;
 
 /// <summary>
 /// Zero-DLL native Win32 WM_COPYDATA IPC client talking directly to Voidtools Everything
-/// (EVERYTHING_IPC_WNDCLASS) via EVERYTHING_IPC_COPYDATAQUERYW for &lt;2ms full-drive file search.
-/// Uses a dedicated message-only HWND thread so queries never block the WPF UI thread.
+/// via EVERYTHING_IPC_COPYDATAQUERYW for &lt;5ms full-drive file search.
+/// Uses SendMessageTimeout + per-query sequence tags on a dedicated message-only HWND thread
+/// so IPC queries can never deadlock or leak stale replies across rapid keystrokes.
 /// </summary>
 public sealed class EverythingIpcService : IEverythingSearchService
 {
     private const uint EVERYTHING_IPC_COPYDATAQUERYW = 2;
     private const uint EVERYTHING_IPC_FOLDER = 0x00000001;
-    private const uint ReplyCopyDataTag = 0x56455252; // 'VERR'
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
+    private const uint ReplyTagMask = 0x56450000; // 'VE' + 16-bit sequence
 
     private static readonly nint HWND_MESSAGE = new(-3);
 
     private readonly IShellLogger _logger;
     private readonly SemaphoreSlim _queryGate = new(1, 1);
     private readonly ManualResetEventSlim _windowReady = new(false);
+    private readonly object _pendingSync = new();
 
     private Thread? _msgThread;
     private uint _msgThreadId;
     private nint _listenerHwnd;
     private WndProcDelegate? _wndProc;
-    private TaskCompletionSource<IReadOnlyList<EverythingFileHit>>? _pendingTcs;
+    private PendingReply? _pending;
+    private int _querySeq;
     private bool _disposed;
 
     public bool IsAvailable => FindEverythingWindow() != 0;
@@ -41,37 +45,63 @@ public sealed class EverythingIpcService : IEverythingSearchService
     {
         nint hwnd = Win32Interop.FindWindow("EVERYTHING_TASKBAR_NOTIFICATION", null);
         if (hwnd != 0) return hwnd;
-        return Win32Interop.FindWindow("EVERYTHING_IPC_WNDCLASS", null);
+        hwnd = Win32Interop.FindWindow("EVERYTHING_IPC_WNDCLASS", null);
+        if (hwnd != 0) return hwnd;
+        return Win32Interop.FindWindow("EVERYTHING_TASKBAR_NOTIFICATION_(1.5a)", null);
     }
 
     public async Task<IReadOnlyList<EverythingFileHit>> SearchAsync(string query, int maxResults, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(query) || _disposed)
+        if (string.IsNullOrWhiteSpace(query) || _disposed || ct.IsCancellationRequested)
             return Array.Empty<EverythingFileHit>();
 
         nint everythingHwnd = FindEverythingWindow();
         if (everythingHwnd == 0)
             return Array.Empty<EverythingFileHit>();
 
-        if (!_windowReady.Wait(500, ct) || _listenerHwnd == 0)
-            return Array.Empty<EverythingFileHit>();
-
-        await _queryGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (!_windowReady.Wait(300, ct) || _listenerHwnd == 0)
+                return Array.Empty<EverythingFileHit>();
+        }
+        catch (OperationCanceledException) { return Array.Empty<EverythingFileHit>(); }
+        catch (ObjectDisposedException) { return Array.Empty<EverythingFileHit>(); }
+
+        bool acquired = false;
+        try
+        {
+            // Never wait indefinitely if a prior query is draining
+            acquired = await _queryGate.WaitAsync(160, ct).ConfigureAwait(false);
+            if (!acquired || ct.IsCancellationRequested)
+                return Array.Empty<EverythingFileHit>();
+
+            uint seqTag = ReplyTagMask | (uint)(Interlocked.Increment(ref _querySeq) & 0xFFFF);
             var tcs = new TaskCompletionSource<IReadOnlyList<EverythingFileHit>>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _pendingTcs = tcs;
+
+            lock (_pendingSync)
+                _pending = new PendingReply(seqTag, tcs);
 
             using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
 
-            bool sent = SendQueryW(everythingHwnd, _listenerHwnd, query.Trim(), (uint)Math.Clamp(maxResults, 1, 50));
+            bool sent = SendQueryW(everythingHwnd, _listenerHwnd, seqTag, query.Trim(), (uint)Math.Clamp(maxResults, 1, 50));
             if (!sent)
                 return Array.Empty<EverythingFileHit>();
 
-            var completed = await Task.WhenAny(tcs.Task, Task.Delay(350, ct)).ConfigureAwait(false);
-            return completed == tcs.Task ? await tcs.Task.ConfigureAwait(false) : Array.Empty<EverythingFileHit>();
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(260);
+
+            var delayTask = Task.Delay(Timeout.Infinite, timeoutCts.Token);
+            var completed = await Task.WhenAny(tcs.Task, delayTask).ConfigureAwait(false);
+            if (completed == tcs.Task && tcs.Task.IsCompletedSuccessfully)
+                return tcs.Task.Result;
+
+            return Array.Empty<EverythingFileHit>();
         }
         catch (OperationCanceledException)
+        {
+            return Array.Empty<EverythingFileHit>();
+        }
+        catch (ObjectDisposedException)
         {
             return Array.Empty<EverythingFileHit>();
         }
@@ -82,12 +112,16 @@ public sealed class EverythingIpcService : IEverythingSearchService
         }
         finally
         {
-            _pendingTcs = null;
-            _queryGate.Release();
+            if (acquired)
+            {
+                lock (_pendingSync)
+                    _pending = null;
+                _queryGate.Release();
+            }
         }
     }
 
-    private static bool SendQueryW(nint everythingHwnd, nint replyHwnd, string searchString, uint maxResults)
+    private static bool SendQueryW(nint everythingHwnd, nint replyHwnd, uint replyTag, string searchString, uint maxResults)
     {
         // EVERYTHING_IPC_QUERYW: 5 DWORDs (20 bytes) + null-terminated UTF-16 string
         byte[] strBytes = Encoding.Unicode.GetBytes(searchString + "\0");
@@ -96,7 +130,7 @@ public sealed class EverythingIpcService : IEverythingSearchService
         try
         {
             Marshal.WriteInt32(buffer, 0, unchecked((int)(uint)replyHwnd));     // reply_hwnd
-            Marshal.WriteInt32(buffer, 4, unchecked((int)ReplyCopyDataTag));    // reply_copydata_message
+            Marshal.WriteInt32(buffer, 4, unchecked((int)replyTag));            // reply_copydata_message
             Marshal.WriteInt32(buffer, 8, 0);                                   // search_flags
             Marshal.WriteInt32(buffer, 12, 0);                                  // offset
             Marshal.WriteInt32(buffer, 16, unchecked((int)maxResults));         // max_results
@@ -109,8 +143,17 @@ public sealed class EverythingIpcService : IEverythingSearchService
                 lpData = buffer
             };
 
-            nint res = Win32Interop.SendMessage(everythingHwnd, Win32Interop.WM_COPYDATA, replyHwnd, ref cds);
-            return res != 0;
+            // Bounded timeout guarantees Everything can never hang Verre's search pipeline
+            nint ok = SendMessageTimeout(
+                everythingHwnd,
+                Win32Interop.WM_COPYDATA,
+                replyHwnd,
+                ref cds,
+                SMTO_ABORTIFHUNG,
+                220,
+                out nint result);
+
+            return ok != 0 && result != 0;
         }
         finally
         {
@@ -166,16 +209,27 @@ public sealed class EverythingIpcService : IEverythingSearchService
             try
             {
                 var cds = Marshal.PtrToStructure<Win32Interop.COPYDATASTRUCT>(lParam);
-                if ((uint)cds.dwData == ReplyCopyDataTag && cds.lpData != 0 && cds.cbData >= 28)
+                uint tag = unchecked((uint)cds.dwData);
+
+                PendingReply? active;
+                lock (_pendingSync)
+                    active = _pending;
+
+                if (active is not null && active.Tag == tag && cds.lpData != 0 && cds.cbData >= 28)
                 {
                     var parsed = ParseListW(cds.lpData, cds.cbData);
-                    _pendingTcs?.TrySetResult(parsed);
+                    active.Tcs.TrySetResult(parsed);
                     return 1;
                 }
+
+                // Acknowledge stale replies cleanly so Everything never stalls
+                if ((tag & 0xFFFF0000) == ReplyTagMask)
+                    return 1;
             }
             catch
             {
-                _pendingTcs?.TrySetResult(Array.Empty<EverythingFileHit>());
+                lock (_pendingSync)
+                    _pending?.Tcs.TrySetResult(Array.Empty<EverythingFileHit>());
             }
         }
 
@@ -229,6 +283,8 @@ public sealed class EverythingIpcService : IEverythingSearchService
         _windowReady.Dispose();
     }
 
+    private sealed record PendingReply(uint Tag, TaskCompletionSource<IReadOnlyList<EverythingFileHit>> Tcs);
+
     private delegate nint WndProcDelegate(nint hwnd, uint msg, nint wParam, nint lParam);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -261,4 +317,14 @@ public sealed class EverythingIpcService : IEverythingSearchService
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern nint DefWindowProc(nint hWnd, uint uMsg, nint wParam, nint lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern nint SendMessageTimeout(
+        nint hWnd,
+        uint Msg,
+        nint wParam,
+        ref Win32Interop.COPYDATASTRUCT lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out nint lpdwResult);
 }

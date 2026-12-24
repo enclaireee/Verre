@@ -6,7 +6,8 @@ public sealed record InstalledAppEntry(
     string LaunchTarget,
     string? IconPath,
     string? WorkingDirectory,
-    bool IsUwpApp);
+    bool IsUwpApp,
+    string? Keywords = null);
 
 public interface IInstalledAppsService : IDisposable
 {

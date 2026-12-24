@@ -1,9 +1,11 @@
+using System.Collections.Concurrent;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Verre.Core.Config;
 using Verre.Core.Contracts;
 using Verre.Core.Physics;
@@ -13,18 +15,17 @@ using Verre.DesignSystem.Motion;
 namespace Verre.Modules.AltTab;
 
 /// <summary>
-/// Fluid Tahoe Glass Alt+Tab & Alt+` window switcher powered by hardware-accelerated
-/// AcrylicGlassWindow, live 120Hz DwmRegisterThumbnail previews, and SpringHost selection gliding.
-/// Current workspace by default; press Space to toggle All Workspaces, W to close, M to minimize,
-/// or 1..9 to toss the highlighted window to another workspace.
+/// Minimalist, fluid Tahoe Glass Alt+Tab &amp; Alt+` window switcher powered by hardware-accelerated
+/// Acrylic glass, spring-synced live DwmRegisterThumbnail previews (zero pop-in or edge bleed),
+/// 120Hz horizontal spring scrolling, and cached icons.
 /// </summary>
 public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 {
-    private const double CardWidth = 224;
-    private const double CardHeight = 178;
+    private const double CardWidth = 212;
+    private const double CardHeight = 152;
     private const double CardGap = 10;
-    private const double PreviewWidth = 204;
-    private const double PreviewHeight = 122;
+    private const double PreviewWidth = 196;
+    private const double PreviewHeight = 110;
 
     private readonly IWorkspaceService _workspaces;
     private readonly IWindowEffectsService _effects;
@@ -32,19 +33,23 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     private readonly ISettingsStore _settingsStore;
     private readonly IGlobalInputService _input;
 
-    private readonly SpringHost _springHost = new();
-    private readonly DampedSpring _haloXSpring = new(0, SpringConfig.SelectionGlide);
-    private readonly DampedSpring _haloOpacitySpring = new(0, SpringConfig.SwitcherOpen);
+    private readonly ConcurrentDictionary<string, BitmapSource?> _iconCache = new(StringComparer.OrdinalIgnoreCase);
 
-    private readonly TextBlock _scopeTitle;
-    private readonly TextBlock _scopeBadge;
+    private readonly SpringHost _springHost = new();
+    private readonly DampedSpring _presenceSpring = new(0, SpringConfig.SwitcherOpen);
+    private readonly DampedSpring _haloXSpring = new(0, SpringConfig.SelectionGlide);
+    private readonly DampedSpring _scrollXSpring = new(0, SpringConfig.SelectionGlide);
+
+    private readonly TextBlock _scopePillText;
+    private readonly TextBlock _countText;
+    private readonly TextBlock _selectedTitleText;
     private readonly ScrollViewer _scroller;
     private readonly Canvas _cardsCanvas;
     private readonly Border _selectionHalo;
     private readonly TextBlock _emptyState;
 
     private readonly List<CardSlot> _cards = new();
-    private readonly List<(nint ThumbHandle, Border Host, nint SourceHwnd)> _activeThumbs = new();
+    private readonly List<DwmThumbBinding> _activeThumbs = new();
 
     private IReadOnlyList<WorkspaceWindowInfo> _windows = Array.Empty<WorkspaceWindowInfo>();
     private int _selectedIndex;
@@ -52,6 +57,9 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     private string? _sameAppFilterExe;
     private bool _isOpen;
     private bool _prewarmed;
+    private double _currentPresence01;
+    private Point _lastMousePos = new(-1, -1);
+    private bool _mouseMovedSinceOpen;
 
     public AltTabSwitcherWindow(
         IWorkspaceService workspaces,
@@ -67,55 +75,83 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         _input = input;
 
         ApplyNoActivateStyle = true;
-        DarkAcrylicAlpha = 210;
-        LightAcrylicAlpha = 224;
+        DarkAcrylicAlpha = 232;
+        LightAcrylicAlpha = 240;
+        DarkVeilAlpha = 108;
+        LightVeilAlpha = 92;
         GlassCornerRadius = new CornerRadius(8);
         Opacity = 0;
 
         var root = new Grid();
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // clean header
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // card strip
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // subtle footer
 
-        // Header: Active Workspace / Scope indicator + window count
+        // 1. Minimalist Header: Scope pill (left) + Selected window full title (right)
         var header = new Grid { Margin = new Thickness(6, 2, 6, 10) };
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        _scopeTitle = new TextBlock
+        var scopeGroup = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+        _scopePillText = new TextBlock
         {
             Text = "Workspace 1",
-            FontSize = 13,
+            FontSize = 11,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
         };
-        _scopeTitle.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
-        _scopeTitle.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+        _scopePillText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        _scopePillText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
 
-        _scopeBadge = new TextBlock
+        var scopePill = new Border
         {
-            Text = "Space: All Workspaces",
-            FontSize = 11,
-            VerticalAlignment = VerticalAlignment.Center
+            Padding = new Thickness(8, 2.5, 8, 2.5),
+            CornerRadius = new CornerRadius(6),
+            Child = _scopePillText
         };
-        _scopeBadge.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        _scopeBadge.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-        Typography.SetNumeralAlignment(_scopeBadge, FontNumeralAlignment.Tabular);
-        Grid.SetColumn(_scopeBadge, 1);
+        scopePill.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
 
-        header.Children.Add(_scopeTitle);
-        header.Children.Add(_scopeBadge);
+        _countText = new TextBlock
+        {
+            FontSize = 11,
+            Margin = new Thickness(7, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Opacity = 0.72
+        };
+        _countText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        _countText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        Typography.SetNumeralAlignment(_countText, FontNumeralAlignment.Tabular);
+
+        scopeGroup.Children.Add(scopePill);
+        scopeGroup.Children.Add(_countText);
+        header.Children.Add(scopeGroup);
+
+        _selectedTitleText = new TextBlock
+        {
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(16, 0, 0, 0)
+        };
+        _selectedTitleText.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
+        _selectedTitleText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+        Grid.SetColumn(_selectedTitleText, 1);
+        header.Children.Add(_selectedTitleText);
+
         root.Children.Add(header);
 
-        // Middle: horizontal card strip with spring-gliding Tahoe selection halo
+        // 2. Horizontal Card Strip with 120Hz gliding Tahoe selection halo
         _cardsCanvas = new Canvas { Height = CardHeight + 8 };
 
         _selectionHalo = new Border
         {
             Width = CardWidth,
             Height = CardHeight,
-            CornerRadius = new CornerRadius(12),
-            BorderThickness = new Thickness(1.5),
+            CornerRadius = new CornerRadius(11),
+            BorderThickness = new Thickness(1.25),
             IsHitTestVisible = false,
             Opacity = 0
         };
@@ -135,14 +171,15 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
         _emptyState = new TextBlock
         {
-            Text = "No open windows in this workspace · Press Space for all workspaces",
+            Text = "No open windows · Press Space for all workspaces",
             FontSize = 12.5,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(24, 48, 24, 48),
+            Margin = new Thickness(24, 44, 24, 44),
             Visibility = Visibility.Collapsed
         };
-        _emptyState.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        _emptyState.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        _emptyState.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
 
         var middleHost = new Grid();
         middleHost.Children.Add(_scroller);
@@ -150,24 +187,51 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         Grid.SetRow(middleHost, 1);
         root.Children.Add(middleHost);
 
-        // Footer: crisp Tahoe glass keycap legend
-        var footer = VerreUiChrome.MakeKeycapLegend(
-            ("Tab", "Next"),
-            ("Space", "Scope"),
-            ("W", "Close"),
-            ("M", "Minimize"),
-            ("1–9", "Move WS"),
-            ("Esc", "Cancel"));
-        footer.HorizontalAlignment = HorizontalAlignment.Center;
-        footer.Margin = new Thickness(6, 10, 6, 2);
-        Grid.SetRow(footer, 2);
-        root.Children.Add(footer);
+        // 3. Whisper-minimal single-line hint footer (zero keycap clutter)
+        var footerText = new TextBlock
+        {
+            FontSize = 10.5,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(6, 9, 6, 1),
+            Opacity = 0.65
+        };
+        footerText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        footerText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        AppendHintPair(footerText, "Space", "Scope", first: true);
+        AppendHintPair(footerText, "W", "Close");
+        AppendHintPair(footerText, "M", "Minimize");
+        AppendHintPair(footerText, "1–9", "Move");
+        AppendHintPair(footerText, "Esc", "Cancel");
 
-        SetGlassContent(root, new Thickness(14, 12, 14, 10));
+        Grid.SetRow(footerText, 2);
+        root.Children.Add(footerText);
+
+        SetGlassContent(root, new Thickness(14, 11, 14, 9));
+
+        PreviewMouseMove += (_, e) =>
+        {
+            Point pos = e.GetPosition(this);
+            if (_lastMousePos.X >= 0 &&
+                (Math.Abs(pos.X - _lastMousePos.X) > 2 || Math.Abs(pos.Y - _lastMousePos.Y) > 2))
+            {
+                _mouseMovedSinceOpen = true;
+            }
+            _lastMousePos = pos;
+        };
 
         _input.SwitcherInput += OnSwitcherInput;
         _settingsStore.SettingsChanged += (_, s) =>
             Dispatcher.BeginInvoke(() => _springHost.RespectReduceMotion = s.Theme.RespectReduceMotion);
+    }
+
+    private static void AppendHintPair(TextBlock tb, string key, string label, bool first = false)
+    {
+        if (!first)
+            tb.Inlines.Add(new Run("   ·   "));
+        var kRun = new Run(key) { FontWeight = FontWeights.SemiBold };
+        kRun.SetResourceReference(TextElement.ForegroundProperty, "TextSecondaryBrush");
+        tb.Inlines.Add(kRun);
+        tb.Inlines.Add(new Run($" {label}"));
     }
 
     public void Prewarm()
@@ -176,11 +240,10 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         _prewarmed = true;
         _springHost.RespectReduceMotion = _settingsStore.Current.Theme.RespectReduceMotion;
 
-        // Pre-create HWND offscreen so first Alt+Tab opens in <12ms
         Left = -10000;
         Top = -10000;
         Width = 640;
-        Height = 260;
+        Height = 230;
         Opacity = 0;
         Show();
         Hide();
@@ -265,12 +328,15 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     private void OpenSwitcher(int stepDelta)
     {
         _isOpen = true;
+        _mouseMovedSinceOpen = false;
+        _lastMousePos = new Point(-1, -1);
+        _currentPresence01 = 0;
+
         RefreshAcrylicBackdrop();
 
         _windows = _workspaces.GetSwitcherWindows(_showAllWorkspaces, _sameAppFilterExe);
         if (_windows.Count == 0 && !_showAllWorkspaces)
         {
-            // Smart fallback: if current workspace is empty, automatically show all workspaces!
             _showAllWorkspaces = true;
             _sameAppFilterExe = null;
             _windows = _workspaces.GetSwitcherWindows(allWorkspaces: true);
@@ -287,11 +353,15 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         UpdateLayout();
         RegisterDwmThumbnails();
 
-        _haloOpacitySpring.SnapTo(0);
-        ApplySpringPresence(0, slideDistanceDip: 10, minScale: 0.968);
-        _springHost.Animate(_haloOpacitySpring, 1.0, p =>
+        _presenceSpring.SnapTo(0);
+        ApplySpringPresence(0, slideDistanceDip: 8, minScale: 0.974);
+        UpdateAllDwmThumbnailRects();
+
+        _springHost.Animate(_presenceSpring, 1.0, p =>
         {
-            ApplySpringPresence(p, slideDistanceDip: 10, minScale: 0.968);
+            _currentPresence01 = Math.Clamp(p, 0.0, 1.0);
+            ApplySpringPresence(p, slideDistanceDip: 8, minScale: 0.974);
+            UpdateAllDwmThumbnailRects();
         }, SpringConfig.SwitcherOpen);
     }
 
@@ -332,7 +402,6 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         UnregisterAllDwmThumbnails();
         _cards.Clear();
 
-        // Keep selection halo as child 0 in Canvas
         while (_cardsCanvas.Children.Count > 1)
             _cardsCanvas.Children.RemoveAt(1);
 
@@ -340,24 +409,24 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         if (!string.IsNullOrWhiteSpace(_sameAppFilterExe))
         {
             string appLabel = _windows.FirstOrDefault()?.AppName ?? "App";
-            _scopeTitle.Text = $"{appLabel} Windows";
-            _scopeBadge.Text = $"{_windows.Count} window(s) · Space: All";
+            _scopePillText.Text = appLabel;
         }
         else if (_showAllWorkspaces)
         {
-            _scopeTitle.Text = "All Workspaces";
-            _scopeBadge.Text = $"{_windows.Count} window(s) · Space: Workspace {activeWs}";
+            _scopePillText.Text = "All Workspaces";
         }
         else
         {
-            _scopeTitle.Text = $"Workspace {activeWs}";
-            _scopeBadge.Text = $"{_windows.Count} window(s) · Space: All Workspaces";
+            _scopePillText.Text = $"Workspace {activeWs}";
         }
+
+        _countText.Text = _windows.Count > 0 ? $"{_windows.Count}" : string.Empty;
 
         if (_windows.Count == 0)
         {
             _emptyState.Visibility = Visibility.Visible;
             _selectionHalo.Opacity = 0;
+            _selectedTitleText.Text = string.Empty;
             ResizeAndCenter(cardCount: 2);
             return;
         }
@@ -368,9 +437,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         double x = 4;
         for (int i = 0; i < _windows.Count; i++)
         {
-            int idx = i;
-            var win = _windows[i];
-            var slot = BuildCard(win, idx);
+            var slot = BuildCard(_windows[i], i);
             Canvas.SetLeft(slot.Root, x);
             Canvas.SetTop(slot.Root, 4);
             _cardsCanvas.Children.Add(slot.Root);
@@ -380,15 +447,15 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
         _cardsCanvas.Width = Math.Max(CardWidth + 8, x - CardGap + 4);
         ResizeAndCenter(_windows.Count);
-        MoveSelectionHalo(animate: animateSelection);
+        UpdateSelectedCardAppearance(animate: animateSelection);
     }
 
     private void ResizeAndCenter(int cardCount)
     {
         var mon = _effects.GetMonitorForCursor();
         double maxWinW = Math.Max(520, (mon.WorkAreaPx.Width / Math.Max(0.5, mon.DpiScale)) * 0.86);
-        double desiredW = Math.Clamp((Math.Max(1, cardCount) * (CardWidth + CardGap)) + 34, 420, maxWinW);
-        double desiredH = CardHeight + 92;
+        double desiredW = Math.Clamp((Math.Max(1, cardCount) * (CardWidth + CardGap)) + 34, 380, maxWinW);
+        double desiredH = CardHeight + 82;
 
         Width = desiredW;
         Height = desiredH;
@@ -401,31 +468,29 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         {
             Width = CardWidth,
             Height = CardHeight,
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(9, 8, 9, 8),
+            CornerRadius = new CornerRadius(11),
+            Padding = new Thickness(8, 8, 8, 7),
             Cursor = Cursors.Hand,
-            Background = Brushes.Transparent
+            Background = Brushes.Transparent,
+            Opacity = index == _selectedIndex ? 1.0 : 0.84
         };
 
         var stack = new Grid();
         stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(PreviewHeight) });
         stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-        // Thumbnail preview frame
+        // Clean frameless preview stage
         var previewBorder = new Border
         {
             Width = PreviewWidth,
             Height = PreviewHeight,
             CornerRadius = new CornerRadius(8),
-            ClipToBounds = true,
-            BorderThickness = new Thickness(1)
+            ClipToBounds = true
         };
-        previewBorder.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
-        previewBorder.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+        previewBorder.SetResourceReference(Border.BackgroundProperty, "GlassCardFill");
 
         var previewOverlay = new Grid();
 
-        // Fallback image (cached pre-cloak PNG or crisp centered app icon)
         bool canUseLiveDwm = _settingsStore.Current.AltTab.ShowLiveThumbnails && !win.IsCloaked && !win.IsMinimized;
         if (!canUseLiveDwm)
         {
@@ -439,14 +504,14 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             }
             else
             {
-                var bigIconBmp = BitmapHelper.FromBytes(_icons.GetAppIconPng(win.ExecutablePath, win.Handle), decodePixelWidth: 96);
+                var bigIconBmp = GetCachedIcon(win.ExecutablePath, win.Handle, decodePx: 88);
                 if (bigIconBmp is not null)
                 {
                     var bigIcon = new Image
                     {
                         Source = bigIconBmp,
-                        Width = 44,
-                        Height = 44,
+                        Width = 42,
+                        Height = 42,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center
                     };
@@ -456,47 +521,24 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             }
         }
 
-        // Workspace badge on top-right when viewing all workspaces or sticky windows
-        if (_showAllWorkspaces || win.IsSticky || win.IsMinimized)
-        {
-            string badgeText = win.IsSticky ? "PIN" : win.IsMinimized ? "MIN" : $"W{win.WorkspaceIndex}";
-            var badge = new Border
-            {
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, 5, 5, 0),
-                Padding = new Thickness(5, 1.5, 5, 1.5),
-                CornerRadius = new CornerRadius(5),
-                Background = new SolidColorBrush(Color.FromArgb(185, 14, 16, 22))
-            };
-            var badgeLbl = new TextBlock
-            {
-                Text = badgeText,
-                FontSize = 9.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = new SolidColorBrush(Color.FromRgb(236, 240, 248))
-            };
-            Typography.SetNumeralAlignment(badgeLbl, FontNumeralAlignment.Tabular);
-            badge.Child = badgeLbl;
-            previewOverlay.Children.Add(badge);
-        }
-
         previewBorder.Child = previewOverlay;
         stack.Children.Add(previewBorder);
 
-        // Footer row: app icon + app name + window title
+        // Minimal 1-line footer: icon + clean app/window name + subtle workspace tag / hover close button
+        // (Placed below the preview so live DWM thumbnails never paint over the close button!)
         var footerGrid = new Grid { Margin = new Thickness(2, 7, 2, 0) };
         footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
         footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var iconBmp = BitmapHelper.FromBytes(_icons.GetAppIconPng(win.ExecutablePath, win.Handle), decodePixelWidth: 40);
+        var iconBmp = GetCachedIcon(win.ExecutablePath, win.Handle, decodePx: 36);
         if (iconBmp is not null)
         {
             var iconImg = new Image
             {
                 Source = iconBmp,
-                Width = 17,
-                Height = 17,
+                Width = 16,
+                Height = 16,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Left
             };
@@ -504,31 +546,77 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             footerGrid.Children.Add(iconImg);
         }
 
-        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        string cardLabel = !string.IsNullOrWhiteSpace(_sameAppFilterExe)
+            ? (string.IsNullOrWhiteSpace(win.WindowTitle) ? win.AppName : win.WindowTitle)
+            : (string.IsNullOrWhiteSpace(win.AppName) ? win.WindowTitle : win.AppName);
+
         var titleBlock = new TextBlock
         {
-            Text = string.IsNullOrWhiteSpace(win.WindowTitle) ? win.AppName : win.WindowTitle,
-            FontSize = 11.5,
-            FontWeight = FontWeights.SemiBold,
+            Text = cardLabel,
+            FontSize = 12,
+            FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
         titleBlock.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
         titleBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+        Grid.SetColumn(titleBlock, 1);
+        footerGrid.Children.Add(titleBlock);
 
-        var appSub = new TextBlock
+        var rightSlot = new Grid { Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+
+        TextBlock? tagLbl = null;
+        if (_showAllWorkspaces || win.IsSticky || win.IsMinimized)
         {
-            Text = win.AppName,
-            FontSize = 10,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Margin = new Thickness(0, 1, 0, 0)
-        };
-        appSub.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        appSub.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            string tag = win.IsSticky ? "Pin" : win.IsMinimized ? "Min" : $"W{win.WorkspaceIndex}";
+            tagLbl = new TextBlock
+            {
+                Text = tag,
+                FontSize = 10,
+                FontWeight = FontWeights.Medium,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Opacity = 0.72
+            };
+            tagLbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+            tagLbl.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            Typography.SetNumeralAlignment(tagLbl, FontNumeralAlignment.Tabular);
+            rightSlot.Children.Add(tagLbl);
+        }
 
-        textStack.Children.Add(titleBlock);
-        textStack.Children.Add(appSub);
-        Grid.SetColumn(textStack, 1);
-        footerGrid.Children.Add(textStack);
+        var closeGlyph = new TextBlock
+        {
+            Text = "\uE8BB",
+            FontSize = 8.5,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        closeGlyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
+        closeGlyph.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+
+        var closeBtn = new Border
+        {
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(5),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = Cursors.Hand,
+            Visibility = Visibility.Collapsed,
+            ToolTip = "Close window (W)",
+            Child = closeGlyph
+        };
+        closeBtn.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+        closeBtn.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            _workspaces.CloseWindow(win.Handle);
+            RebuildCards(preserveHandle: 0, keepIndex: Math.Min(index, Math.Max(0, _windows.Count - 2)));
+        };
+        rightSlot.Children.Add(closeBtn);
+
+        Grid.SetColumn(rightSlot, 2);
+        footerGrid.Children.Add(rightSlot);
 
         Grid.SetRow(footerGrid, 1);
         stack.Children.Add(footerGrid);
@@ -537,11 +625,21 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
         root.MouseEnter += (_, _) =>
         {
-            if (_isOpen && _selectedIndex != index)
+            if (!_isOpen) return;
+            closeBtn.Visibility = Visibility.Visible;
+            if (tagLbl is not null) tagLbl.Visibility = Visibility.Collapsed;
+
+            if (_mouseMovedSinceOpen && _selectedIndex != index)
             {
                 _selectedIndex = index;
-                MoveSelectionHalo(animate: true);
+                UpdateSelectedCardAppearance(animate: true);
             }
+        };
+
+        root.MouseLeave += (_, _) =>
+        {
+            closeBtn.Visibility = Visibility.Collapsed;
+            if (tagLbl is not null) tagLbl.Visibility = Visibility.Visible;
         };
 
         root.MouseLeftButtonUp += (_, e) =>
@@ -555,31 +653,68 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         return new CardSlot(root, previewBorder, win, canUseLiveDwm);
     }
 
+    private BitmapSource? GetCachedIcon(string? exePath, nint hwnd, int decodePx)
+    {
+        string key = !string.IsNullOrWhiteSpace(exePath) ? $"{exePath}|{decodePx}" : $"hwnd:{hwnd}|{decodePx}";
+        if (_iconCache.TryGetValue(key, out var cached))
+            return cached;
+
+        BitmapSource? bmp = null;
+        try
+        {
+            byte[]? png = _icons.GetAppIconPng(exePath, hwnd);
+            if (png is { Length: > 0 })
+                bmp = BitmapHelper.FromBytes(png, decodePixelWidth: decodePx);
+        }
+        catch { }
+
+        _iconCache[key] = bmp;
+        return bmp;
+    }
+
     private void StepSelection(int delta)
     {
         if (_windows.Count == 0) return;
         _selectedIndex = (_selectedIndex + delta + _windows.Count) % _windows.Count;
-        MoveSelectionHalo(animate: true);
+        UpdateSelectedCardAppearance(animate: true);
     }
 
-    private void MoveSelectionHalo(bool animate)
+    private void UpdateSelectedCardAppearance(bool animate)
     {
         if (_selectedIndex < 0 || _selectedIndex >= _cards.Count)
             return;
 
+        // Update header with the selected window's full title
+        var selWin = _windows[_selectedIndex];
+        _selectedTitleText.Text = string.IsNullOrWhiteSpace(selWin.WindowTitle)
+            ? selWin.AppName
+            : selWin.WindowTitle;
+
+        for (int i = 0; i < _cards.Count; i++)
+            _cards[i].Root.Opacity = i == _selectedIndex ? 1.0 : 0.82;
+
         double targetX = 4 + (_selectedIndex * (CardWidth + CardGap));
 
-        // Keep selected card comfortably centered in ScrollViewer when >5 windows are open
-        double viewportW = _scroller.ViewportWidth > 0 ? _scroller.ViewportWidth : Width - 28;
-        double desiredScroll = Math.Max(0, targetX + (CardWidth / 2.0) - (viewportW / 2.0));
-        _scroller.ScrollToHorizontalOffset(desiredScroll);
+        // Smooth 120Hz horizontal spring scroll when >5 windows are open
+        double viewportW = _scroller.ViewportWidth > 0 ? _scroller.ViewportWidth : Math.Max(CardWidth, Width - 28);
+        double maxScroll = Math.Max(0, _cardsCanvas.Width - viewportW);
+        double desiredScroll = Math.Clamp(targetX + (CardWidth / 2.0) - (viewportW / 2.0), 0, maxScroll);
 
         if (!animate)
         {
+            _scrollXSpring.SnapTo(desiredScroll);
+            _scroller.ScrollToHorizontalOffset(desiredScroll);
             _haloXSpring.SnapTo(targetX);
             Canvas.SetLeft(_selectionHalo, targetX);
+            UpdateAllDwmThumbnailRects();
             return;
         }
+
+        _springHost.Animate(_scrollXSpring, desiredScroll, sx =>
+        {
+            _scroller.ScrollToHorizontalOffset(sx);
+            UpdateAllDwmThumbnailRects();
+        }, SpringConfig.SelectionGlide);
 
         _springHost.Animate(_haloXSpring, targetX, x => Canvas.SetLeft(_selectionHalo, x), SpringConfig.SelectionGlide);
     }
@@ -597,7 +732,10 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             if (!slot.UseLiveDwm) continue;
             nint thumbId = _effects.RegisterDwmThumbnail(destHwnd, slot.Window.Handle);
             if (thumbId != 0)
-                _activeThumbs.Add((thumbId, slot.PreviewHost, slot.Window.Handle));
+            {
+                _effects.TryQueryDwmThumbnailSourceSize(thumbId, out int srcW, out int srcH);
+                _activeThumbs.Add(new DwmThumbBinding(thumbId, slot.PreviewHost, srcW, srcH));
+            }
         }
 
         UpdateAllDwmThumbnailRects();
@@ -611,56 +749,82 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         double dpiX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
         double dpiY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
 
-        // Compute visible scroll viewport bounds inside the window so scrolled-out thumbnails stay clipped
+        byte syncedOpacity = (byte)Math.Round(Math.Clamp(_currentPresence01, 0.0, 1.0) * 255.0);
+
         var scrollerOrigin = _scroller.TransformToAncestor(this).Transform(new Point(0, 0));
         double clipLeftDip = scrollerOrigin.X;
         double clipRightDip = scrollerOrigin.X + (_scroller.ActualWidth > 0 ? _scroller.ActualWidth : Width);
 
-        foreach (var (thumbId, host, _) in _activeThumbs)
+        foreach (var binding in _activeThumbs)
         {
-            if (!host.IsLoaded || host.ActualWidth <= 0 || host.ActualHeight <= 0)
-                continue;
-
-            Point topLeftDip = host.TransformToAncestor(this).Transform(new Point(0, 0));
-            double rightDip = topLeftDip.X + host.ActualWidth;
-
-            // Hide thumbnails scrolled outside the visible strip
-            if (rightDip < clipLeftDip + 2 || topLeftDip.X > clipRightDip - 2)
+            var host = binding.Host;
+            if (!host.IsLoaded || host.ActualWidth <= 0 || host.ActualHeight <= 0 || syncedOpacity == 0)
             {
-                _effects.UpdateDwmThumbnail(thumbId, new ScreenRect(0, 0, 1, 1), opacity: 0);
+                _effects.UpdateDwmThumbnail(binding.ThumbHandle, new ScreenRect(0, 0, 1, 1), opacity: 0);
                 continue;
             }
 
-            // Preserve natural window aspect ratio inside the card preview frame
-            double slotW = host.ActualWidth - 4;
-            double slotH = host.ActualHeight - 4;
+            // TransformToAncestor includes AcrylicGlassWindow's live spring scale & slide transforms!
+            Point topLeftDip = host.TransformToAncestor(this).Transform(new Point(0, 0));
+            Point botRightDip = host.TransformToAncestor(this).Transform(new Point(host.ActualWidth, host.ActualHeight));
+
+            double slotLeft = topLeftDip.X + 2;
+            double slotTop = topLeftDip.Y + 2;
+            double slotW = Math.Max(1, (botRightDip.X - topLeftDip.X) - 4);
+            double slotH = Math.Max(1, (botRightDip.Y - topLeftDip.Y) - 4);
+
             double drawW = slotW;
             double drawH = slotH;
+            int srcW = binding.SourceWidth;
+            int srcH = binding.SourceHeight;
+            if (srcW <= 0 || srcH <= 0)
+                _effects.TryQueryDwmThumbnailSourceSize(binding.ThumbHandle, out srcW, out srcH);
 
-            if (_effects.TryQueryDwmThumbnailSourceSize(thumbId, out int srcW, out int srcH) && srcW > 0 && srcH > 0)
+            if (srcW > 0 && srcH > 0)
             {
-                double scale = Math.Min(slotW / srcW, slotH / srcH);
-                drawW = Math.Max(16, srcW * scale);
-                drawH = Math.Max(16, srcH * scale);
+                double aspectScale = Math.Min(slotW / srcW, slotH / srcH);
+                drawW = Math.Max(12, srcW * aspectScale);
+                drawH = Math.Max(12, srcH * aspectScale);
             }
 
-            double offsetX = topLeftDip.X + 2 + ((slotW - drawW) / 2.0);
-            double offsetY = topLeftDip.Y + 2 + ((slotH - drawH) / 2.0);
+            double drawLeft = slotLeft + ((slotW - drawW) / 2.0);
+            double drawTop = slotTop + ((slotH - drawH) / 2.0);
+            double drawRight = drawLeft + drawW;
+            double drawBottom = drawTop + drawH;
 
-            var rectPx = new ScreenRect(
-                (int)Math.Round(offsetX * dpiX),
-                (int)Math.Round(offsetY * dpiY),
-                (int)Math.Round((offsetX + drawW) * dpiX),
-                (int)Math.Round((offsetY + drawH) * dpiY));
+            // Clip cleanly against scroll viewport so thumbnails NEVER bleed outside the glass frame
+            double visLeft = Math.Max(drawLeft, clipLeftDip);
+            double visRight = Math.Min(drawRight, clipRightDip);
+            if (visRight - visLeft < 4)
+            {
+                _effects.UpdateDwmThumbnail(binding.ThumbHandle, new ScreenRect(0, 0, 1, 1), opacity: 0);
+                continue;
+            }
 
-            _effects.UpdateDwmThumbnail(thumbId, rectPx, opacity: 255);
+            ScreenRect? srcCrop = null;
+            if (srcW > 0 && srcH > 0 && (visLeft > drawLeft + 0.5 || visRight < drawRight - 0.5))
+            {
+                double fracLeft = Math.Clamp((visLeft - drawLeft) / drawW, 0.0, 1.0);
+                double fracRight = Math.Clamp((visRight - drawLeft) / drawW, 0.0, 1.0);
+                int sL = (int)Math.Round(fracLeft * srcW);
+                int sR = Math.Max(sL + 1, (int)Math.Round(fracRight * srcW));
+                srcCrop = new ScreenRect(sL, 0, sR, srcH);
+            }
+
+            var destPx = new ScreenRect(
+                (int)Math.Round(visLeft * dpiX),
+                (int)Math.Round(drawTop * dpiY),
+                (int)Math.Round(visRight * dpiX),
+                (int)Math.Round(drawBottom * dpiY));
+
+            _effects.UpdateDwmThumbnail(binding.ThumbHandle, destPx, opacity: syncedOpacity, sourceRectPx: srcCrop);
         }
     }
 
     private void UnregisterAllDwmThumbnails()
     {
-        foreach (var (thumbId, _, _) in _activeThumbs)
-            _effects.UnregisterDwmThumbnail(thumbId);
+        foreach (var binding in _activeThumbs)
+            _effects.UnregisterDwmThumbnail(binding.ThumbHandle);
         _activeThumbs.Clear();
     }
 
@@ -684,14 +848,19 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     {
         _isOpen = false;
         _input.IsSwitcherSessionActive = false;
-        UnregisterAllDwmThumbnails();
 
-        _springHost.Animate(_haloOpacitySpring, 0.0, p =>
+        _springHost.Animate(_presenceSpring, 0.0, p =>
         {
-            ApplySpringPresence(p, slideDistanceDip: 6, minScale: 0.975);
+            _currentPresence01 = Math.Clamp(p, 0.0, 1.0);
+            ApplySpringPresence(p, slideDistanceDip: 5, minScale: 0.98);
+            UpdateAllDwmThumbnailRects();
         }, SpringConfig.SwitcherClose, onCompleted: () =>
         {
-            if (!_isOpen) Hide();
+            if (!_isOpen)
+            {
+                UnregisterAllDwmThumbnails();
+                Hide();
+            }
         });
     }
 
@@ -707,4 +876,5 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     }
 
     private sealed record CardSlot(Border Root, Border PreviewHost, WorkspaceWindowInfo Window, bool UseLiveDwm);
+    private sealed record DwmThumbBinding(nint ThumbHandle, Border Host, int SourceWidth, int SourceHeight);
 }

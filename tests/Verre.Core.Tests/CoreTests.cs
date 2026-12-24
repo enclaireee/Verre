@@ -238,6 +238,42 @@ public sealed class Phase2SpotlightAndSnippetTests
     }
 
     [Fact]
+    public void FuzzyMatcher_SuppressesNoisyScatteredMatches_AndSupportsMultiWordQueries()
+    {
+        var antigravity = FuzzyMatcher.Match("ant", "Antigravity");
+        var paintNoise = FuzzyMatcher.Match("ant", "Paint");
+        var tapNoise = FuzzyMatcher.Match("ant", "Add a new TAP-Windows6 virtual network adapter");
+        var chromeWord = FuzzyMatcher.Match("chrome", "Google Chrome");
+        var multiWord = FuzzyMatcher.Match("power shell", "Windows PowerShell");
+
+        Assert.True(antigravity.IsMatch);
+        Assert.False(paintNoise.IsMatch);
+        Assert.False(tapNoise.IsMatch);
+        Assert.True(chromeWord.IsMatch);
+        Assert.True(multiWord.IsMatch);
+        Assert.True(antigravity.Score > 900);
+        Assert.True(chromeWord.Score > 900);
+    }
+
+    [Fact]
+    public void FrecencyStore_RemoveClearsForgottenItemBoost()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), $"verre-frec-rm-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var store = new FrecencyStore(temp);
+            store.RecordUse("app:administration", "chrome");
+            Assert.True(store.GetBoost("app:administration", "chrome") > 0);
+            Assert.True(store.Remove("app:administration"));
+            Assert.Equal(0, store.GetBoost("app:administration", "chrome"));
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    [Fact]
     public void FrecencyStore_BoostsRecentFrequentSelectionsAndDecaysOverTime()
     {
         string temp = Path.Combine(Path.GetTempPath(), $"verre-frec-{Guid.NewGuid():N}.json");

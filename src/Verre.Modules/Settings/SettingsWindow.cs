@@ -387,7 +387,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         AddRow("Voidtools Everything IPC", "Query running Everything.exe via zero-DLL WM_COPYDATA for <2ms full-drive file search.",
             MakeToggle(sp.EnableEverythingIpc, v => Mutate(c => c.Spotlight.EnableEverythingIpc = v)));
 
-        AddRow("Contextual Right-Hand Preview Pane", "Automatically expand preview pane for files, images, colors, math, and clipboard clips.",
+        AddRow("Smart On-Demand Preview Pane", "Auto-open preview for rich items (colors, images, clipboard clips); toggle anytime with Ctrl+P.",
             MakeToggle(sp.EnablePreviewPane, v => Mutate(c => c.Spotlight.EnablePreviewPane = v)));
 
         AddRow("Frecency Smart Ranking", "Learn from your launches and promote frequent picks straight to #1.",

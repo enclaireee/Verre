@@ -97,6 +97,7 @@ public static class Win32Interop
     public const ushort VK_NONAME = 0xFC;
 
     public const uint DWM_TNP_RECTDESTINATION = 0x00000001;
+    public const uint DWM_TNP_RECTSOURCE = 0x00000002;
     public const uint DWM_TNP_OPACITY = 0x00000004;
     public const uint DWM_TNP_VISIBLE = 0x00000008;
     public const uint DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
@@ -430,13 +431,15 @@ public static class Win32Interop
         }
     }
 
-    public static void ApplyToolWindowStyle(nint hwnd, bool noActivate = false)
+    public static void ApplyToolWindowStyle(nint hwnd, bool noActivate = false, bool clickThrough = false)
     {
         int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
         exStyle |= WS_EX_TOOLWINDOW;
         exStyle &= ~WS_EX_APPWINDOW;
         if (noActivate)
             exStyle |= WS_EX_NOACTIVATE;
+        if (clickThrough)
+            exStyle |= WS_EX_TRANSPARENT;
         SetWindowLong(hwnd, GWL_EXSTYLE, exStyle);
     }
 

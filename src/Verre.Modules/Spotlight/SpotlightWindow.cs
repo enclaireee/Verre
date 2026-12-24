@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Verre.Core.Config;
 using Verre.Core.Contracts;
 using Verre.Core.Physics;
@@ -12,22 +14,30 @@ using Verre.DesignSystem.Motion;
 namespace Verre.Modules.Spotlight;
 
 /// <summary>
-/// Pre-warmed (&lt;15ms open) Tahoe Liquid Rim Spotlight launcher replacing Flow Launcher.
-/// Compact 640px search bar that expands smoothly on keystroke, with automatic right-hand
-/// Contextual Preview Pane (color swatches, images, text excerpts, file metadata) and
-/// Raycast-style Action Panel (Ctrl+K / Tab).
+/// Minimalist, zero-latency (&lt;15ms open, &lt;2ms local search) Tahoe Liquid Rim Spotlight launcher.
+/// Opens as a pure 600px floating search bar, expands smoothly on keystroke with sleek single-line
+/// rows, two-phase non-blocking Everything IPC file merging, smart on-demand preview (auto for rich
+/// visual/text items or toggled via Ctrl+P), and a Raycast-style Action Panel (Ctrl+K / Tab).
 /// </summary>
 public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 {
-    private const double CompactWidth = 640;
-    private const double ExpandedWidth = 930;
+    private const double CompactWidth = 600;
+    private const double ExpandedWidth = 860;
+    private const double PreviewPaneWidth = 260;
     private const double SearchBarHeight = 56;
-    private const double RowHeight = 46;
-    private const double FooterHeight = 32;
+    private const double RowHeight = 40;
+    private const int MaxVisibleRows = 8;
+    private const double ResultsVerticalPadding = 12; // 6 top + 6 bottom
+    private const double FooterHeight = 30;
+    private const double WindowBorderAllowance = 2;
 
     private readonly SpotlightSearchCoordinator _coordinator;
     private readonly IIconProvider _icons;
     private readonly ISettingsStore _settingsStore;
+    private readonly IClipboardHistoryService _clipboard;
+    private readonly IOsdBus _osd;
+
+    private readonly ConcurrentDictionary<string, BitmapSource?> _iconCache = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly SpringHost _springHost = new();
     private readonly DampedSpring _openSpring = new(0, SpringConfig.SpotlightOpen);
@@ -35,8 +45,9 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     private readonly DampedSpring _selectionYSpring = new(0, SpringConfig.SelectionGlide);
     private readonly DampedSpring _actionPanelSpring = new(0, SpringConfig.FlyoutOpen);
     private readonly TranslateTransform _selectionPillTransform = new(0, 0);
-    private readonly TranslateTransform _actionPanelTransform = new(0, 10);
+    private readonly TranslateTransform _actionPanelTransform = new(0, 8);
 
+    private readonly TextBlock _searchIcon;
     private readonly TextBox _queryBox;
     private readonly TextBlock _placeholderText;
     private readonly TextBlock _scopePillText;
@@ -44,12 +55,15 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     private readonly Border _resultsDivider;
     private readonly Grid _bodyGrid;
     private readonly ColumnDefinition _previewColumn;
+    private readonly ScrollViewer _resultsScroller;
     private readonly Border _selectionPill;
     private readonly StackPanel _resultsPanel;
+    private readonly TextBlock _emptyStateText;
     private readonly Border _previewDivider;
     private readonly ScrollViewer _previewScroller;
     private readonly StackPanel _previewContent;
     private readonly Border _footerDivider;
+    private readonly Grid _footerBar;
     private readonly TextBlock _footerStatus;
     private readonly StackPanel _footerHints;
     private readonly Border _actionPanelOverlay;
@@ -57,60 +71,73 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
     private IReadOnlyList<SpotlightResult> _results = Array.Empty<SpotlightResult>();
     private IReadOnlyList<SpotlightAction> _activeActions = Array.Empty<SpotlightAction>();
+    private string _appliedQuery = string.Empty;
     private int _selectedIndex;
     private int _selectedActionIndex;
     private bool _isActionPanelOpen;
     private bool _isOpen;
     private bool _prewarmed;
-    private CancellationTokenSource? _queryCts;
+    private bool _isResettingQuery;
+    private bool _isPreviewOpen;
+    private bool? _manualPreviewOverride;
+    private long _searchGeneration;
+    private long _previewGeneration;
+    private CancellationTokenSource? _asyncSearchCts;
+    private Point _lastMousePos = new(-1, -1);
+    private bool _mouseMovedSinceRender;
 
     public SpotlightWindow(
         SpotlightSearchCoordinator coordinator,
         IIconProvider icons,
-        ISettingsStore settingsStore)
+        ISettingsStore settingsStore,
+        IClipboardHistoryService clipboard,
+        IOsdBus osd)
     {
         _coordinator = coordinator;
         _icons = icons;
         _settingsStore = settingsStore;
+        _clipboard = clipboard;
+        _osd = osd;
 
         ApplyNoActivateStyle = false;
-        DarkAcrylicAlpha = 220;
-        LightAcrylicAlpha = 234;
+        DarkAcrylicAlpha = 224;
+        LightAcrylicAlpha = 236;
         GlassCornerRadius = new CornerRadius(8);
         Opacity = 0;
 
         var rootGrid = new Grid();
         rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(SearchBarHeight) });
-        rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // divider
+        rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // top divider
         rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // results + preview
         rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // footer divider
         rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // footer
 
-        // 1. Search Input Row
-        var searchRow = new Grid { Margin = new Thickness(16, 0, 14, 0) };
+        // 1. Minimalist Search Bar
+        var searchRow = new Grid { Margin = new Thickness(18, 0, 16, 0) };
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var searchIcon = new TextBlock
+        _searchIcon = new TextBlock
         {
-            Text = "\uE721", // Search glyph
-            FontSize = 16,
+            Text = "\uE721",
+            FontSize = 15,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Left
         };
-        searchIcon.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        searchIcon.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+        _searchIcon.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
+        _searchIcon.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
 
         var inputHost = new Grid { VerticalAlignment = VerticalAlignment.Center };
 
         _placeholderText = new TextBlock
         {
-            Text = "Search apps, Everything files, math, > shell, kill, cb, !yt…",
-            FontSize = 16.5,
+            Text = "Search…",
+            FontSize = 17,
+            FontWeight = FontWeights.Normal,
             VerticalAlignment = VerticalAlignment.Center,
             IsHitTestVisible = false,
-            Opacity = 0.6
+            Opacity = 0.55
         };
         _placeholderText.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
         _placeholderText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -134,52 +161,54 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         inputHost.Children.Add(_queryBox);
         Grid.SetColumn(inputHost, 1);
 
+        // Minimal scope chip — hidden during normal search, appears only for explicit prefixes (f , >, cb, kill, etc.)
         _scopePillText = new TextBlock
         {
-            Text = "Spotlight",
+            Text = string.Empty,
             FontSize = 10.5,
-            FontWeight = FontWeights.SemiBold
+            FontWeight = FontWeights.Medium
         };
         _scopePillText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
 
         _scopePill = new Border
         {
-            Padding = new Thickness(8, 3, 8, 3),
-            CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(8, 2.5, 8, 2.5),
+            CornerRadius = new CornerRadius(6),
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(8, 0, 0, 0),
+            Visibility = Visibility.Collapsed,
             Child = _scopePillText
         };
         _scopePill.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
         Grid.SetColumn(_scopePill, 2);
 
-        searchRow.Children.Add(searchIcon);
+        searchRow.Children.Add(_searchIcon);
         searchRow.Children.Add(inputHost);
         searchRow.Children.Add(_scopePill);
         rootGrid.Children.Add(searchRow);
 
         // 2. Results Divider
-        _resultsDivider = new Border { Height = 1, Margin = new Thickness(12, 0, 12, 0), Visibility = Visibility.Collapsed };
+        _resultsDivider = new Border { Height = 1, Margin = new Thickness(14, 0, 14, 0), Visibility = Visibility.Collapsed };
         _resultsDivider.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
         Grid.SetRow(_resultsDivider, 1);
         rootGrid.Children.Add(_resultsDivider);
 
-        // 3. Body Grid: Results list (left) + Contextual Preview Pane (right)
+        // 3. Body Grid: Scrollable Results (left) + On-Demand Contextual Preview (right)
         _bodyGrid = new Grid { Visibility = Visibility.Collapsed };
         _bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         _bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _previewColumn = new ColumnDefinition { Width = new GridLength(0) };
         _bodyGrid.ColumnDefinitions.Add(_previewColumn);
 
-        // 120Hz gliding Tahoe Liquid Rim selection capsule behind result rows
+        // 120Hz gliding selection capsule inside the scroll content so it stays aligned while scrolling
         _selectionPill = new Border
         {
-            Height = RowHeight - 2,
-            CornerRadius = new CornerRadius(10),
-            BorderThickness = new Thickness(1),
+            Height = RowHeight - 4,
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(0.75),
             VerticalAlignment = VerticalAlignment.Top,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            Margin = new Thickness(8, 7, 8, 0),
+            Margin = new Thickness(8, 8, 8, 0),
             IsHitTestVisible = false,
             RenderTransform = _selectionPillTransform,
             Visibility = Visibility.Collapsed
@@ -188,10 +217,32 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         _selectionPill.SetResourceReference(Border.BorderBrushProperty, "AccentBorderBrush");
 
         _resultsPanel = new StackPanel { Margin = new Thickness(8, 6, 8, 6) };
+
+        _emptyStateText = new TextBlock
+        {
+            Text = "No matching results",
+            FontSize = 12.5,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 16, 0, 16),
+            Visibility = Visibility.Collapsed
+        };
+        _emptyStateText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        _emptyStateText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+
         var resultsLayer = new Grid();
         resultsLayer.Children.Add(_selectionPill);
         resultsLayer.Children.Add(_resultsPanel);
-        _bodyGrid.Children.Add(resultsLayer);
+        resultsLayer.Children.Add(_emptyStateText);
+
+        _resultsScroller = new ScrollViewer
+        {
+            Content = resultsLayer,
+            MaxHeight = (MaxVisibleRows * RowHeight) + ResultsVerticalPadding,
+            CanContentScroll = false
+        };
+        _resultsScroller.SetResourceReference(FrameworkElement.StyleProperty, "LiquidThinScrollViewer");
+        _bodyGrid.Children.Add(_resultsScroller);
 
         _previewDivider = new Border { Width = 1, Margin = new Thickness(0, 10, 0, 10), Visibility = Visibility.Collapsed };
         _previewDivider.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
@@ -203,21 +254,21 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         {
             Content = _previewContent,
             Visibility = Visibility.Collapsed,
-            MaxHeight = 390
+            MaxHeight = (MaxVisibleRows * RowHeight) + ResultsVerticalPadding
         };
         _previewScroller.SetResourceReference(FrameworkElement.StyleProperty, "LiquidThinScrollViewer");
         Grid.SetColumn(_previewScroller, 2);
         _bodyGrid.Children.Add(_previewScroller);
 
-        // Action Panel overlay floating at bottom-right inside body with spring reveal
-        _actionListPanel = new StackPanel { MinWidth = 244 };
+        // Action Panel overlay floating at bottom-right inside body
+        _actionListPanel = new StackPanel { MinWidth = 236 };
         _actionPanelOverlay = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 12, 8),
-            Padding = new Thickness(6),
-            CornerRadius = new CornerRadius(12),
+            Margin = new Thickness(0, 0, 10, 8),
+            Padding = new Thickness(5),
+            CornerRadius = new CornerRadius(10),
             BorderThickness = new Thickness(1),
             Visibility = Visibility.Collapsed,
             RenderTransform = _actionPanelTransform,
@@ -231,30 +282,46 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         Grid.SetRow(_bodyGrid, 2);
         rootGrid.Children.Add(_bodyGrid);
 
-        // 4. Footer with crisp Raycast-style glass keycap pills
-        _footerDivider = new Border { Height = 1, Margin = new Thickness(12, 0, 12, 0), Visibility = Visibility.Collapsed };
+        // 4. Ultra-minimal Footer (only visible when results are shown)
+        _footerDivider = new Border { Height = 1, Margin = new Thickness(14, 0, 14, 0), Visibility = Visibility.Collapsed };
         _footerDivider.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
         Grid.SetRow(_footerDivider, 3);
         rootGrid.Children.Add(_footerDivider);
 
-        var footerGrid = new Grid { Height = FooterHeight + 2, Margin = new Thickness(14, 0, 14, 0) };
-        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _footerBar = new Grid
+        {
+            Height = FooterHeight,
+            Margin = new Thickness(16, 0, 16, 0),
+            Visibility = Visibility.Collapsed
+        };
+        _footerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _footerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        _footerStatus = new TextBlock { FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+        _footerStatus = new TextBlock { FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Opacity = 0.78 };
+        _footerStatus.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
         _footerStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
 
-        _footerHints = VerreUiChrome.MakeKeycapLegend(("↵", "Open"), ("Ctrl+K", "Actions"), ("Esc", "Close"));
+        _footerHints = VerreUiChrome.MakeKeycapLegend(("↵", "Open"), ("Ctrl+K", "Actions"));
         Grid.SetColumn(_footerHints, 1);
 
-        footerGrid.Children.Add(_footerStatus);
-        footerGrid.Children.Add(_footerHints);
-        Grid.SetRow(footerGrid, 4);
-        rootGrid.Children.Add(footerGrid);
+        _footerBar.Children.Add(_footerStatus);
+        _footerBar.Children.Add(_footerHints);
+        Grid.SetRow(_footerBar, 4);
+        rootGrid.Children.Add(_footerBar);
 
         SetGlassContent(rootGrid, new Thickness(0));
 
         PreviewKeyDown += OnSpotlightKeyDown;
+        PreviewMouseMove += (_, e) =>
+        {
+            Point pos = e.GetPosition(this);
+            if (_lastMousePos.X >= 0 &&
+                (Math.Abs(pos.X - _lastMousePos.X) > 2 || Math.Abs(pos.Y - _lastMousePos.Y) > 2))
+            {
+                _mouseMovedSinceRender = true;
+            }
+            _lastMousePos = pos;
+        };
         Deactivated += (_, _) =>
         {
             if (_isOpen) HideSmoothly();
@@ -272,7 +339,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         Left = -10000;
         Top = -10000;
         Width = CompactWidth;
-        Height = SearchBarHeight + FooterHeight + 4;
+        Height = SearchBarHeight + WindowBorderAllowance;
         Opacity = 0;
         Show();
         Hide();
@@ -296,17 +363,35 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     {
         _isOpen = true;
         _isActionPanelOpen = false;
-        _actionPanelOverlay.Visibility = Visibility.Collapsed;
+        _manualPreviewOverride = null;
+        _isPreviewOpen = false;
+        _mouseMovedSinceRender = false;
+        _lastMousePos = new Point(-1, -1);
+
+        CancelAsyncSearch();
+        Interlocked.Increment(ref _searchGeneration);
+        Interlocked.Increment(ref _previewGeneration);
+
         RefreshAcrylicBackdrop();
 
+        // Reset query without triggering a redundant search pass
+        _isResettingQuery = true;
         _queryBox.Text = string.Empty;
+        _isResettingQuery = false;
+
+        _appliedQuery = string.Empty;
         _placeholderText.Visibility = Visibility.Visible;
-        _scopePillText.Text = _coordinator.IsEverythingConnected ? "Everything Ready" : "Spotlight";
+        _searchIcon.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        _scopePill.Visibility = Visibility.Collapsed;
+        _actionPanelOverlay.Visibility = Visibility.Collapsed;
+
+        // Immediately clear any previous results so stale items can NEVER linger or execute
+        ClearResultsToMinimalBar();
 
         _widthSpring.SnapTo(CompactWidth);
         Width = CompactWidth;
-        Height = SearchBarHeight + FooterHeight + 6;
-        PositionOnCursorMonitor(CompactWidth, 420, verticalBias: 0.24);
+        Height = SearchBarHeight + WindowBorderAllowance;
+        PositionOnCursorMonitor(CompactWidth, 420, verticalBias: 0.22);
 
         Opacity = 0;
         Show();
@@ -315,10 +400,8 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         Keyboard.Focus(_queryBox);
 
         _openSpring.SnapTo(0);
-        ApplySpringPresence(0, slideDistanceDip: -12, minScale: 0.968);
-        _springHost.Animate(_openSpring, 1.0, p => ApplySpringPresence(p, slideDistanceDip: -12, minScale: 0.968), SpringConfig.SpotlightOpen);
-
-        TriggerSearch(string.Empty);
+        ApplySpringPresence(0, slideDistanceDip: -10, minScale: 0.972);
+        _springHost.Animate(_openSpring, 1.0, p => ApplySpringPresence(p, slideDistanceDip: -10, minScale: 0.972), SpringConfig.SpotlightOpen);
     }
 
     private void HideSmoothly()
@@ -327,204 +410,293 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         _isOpen = false;
         _isActionPanelOpen = false;
         _actionPanelOverlay.Visibility = Visibility.Collapsed;
-        _queryCts?.Cancel();
+        CancelAsyncSearch();
+        Interlocked.Increment(ref _searchGeneration);
+        Interlocked.Increment(ref _previewGeneration);
 
-        _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -8, minScale: 0.975), SpringConfig.SpotlightClose, onCompleted: () =>
+        _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -6, minScale: 0.98), SpringConfig.SpotlightClose, onCompleted: () =>
         {
-            if (!_isOpen) Hide();
+            if (!_isOpen)
+            {
+                Hide();
+                ClearResultsToMinimalBar();
+            }
         });
+    }
+
+    private void ClearResultsToMinimalBar()
+    {
+        _results = Array.Empty<SpotlightResult>();
+        _selectedIndex = 0;
+        _resultsPanel.Children.Clear();
+        _resultsScroller.ScrollToTop();
+        _selectionPill.Visibility = Visibility.Collapsed;
+        _emptyStateText.Visibility = Visibility.Collapsed;
+        _resultsDivider.Visibility = Visibility.Collapsed;
+        _bodyGrid.Visibility = Visibility.Collapsed;
+        _footerDivider.Visibility = Visibility.Collapsed;
+        _footerBar.Visibility = Visibility.Collapsed;
+        _previewColumn.Width = new GridLength(0);
+        _previewDivider.Visibility = Visibility.Collapsed;
+        _previewScroller.Visibility = Visibility.Collapsed;
+        _isPreviewOpen = false;
+        _footerStatus.Text = string.Empty;
+        UpdateWindowDimensions(snapWidth: false);
     }
 
     private void OnQueryTextChanged(object sender, TextChangedEventArgs e)
     {
+        if (_isResettingQuery) return;
+
         string text = _queryBox.Text ?? string.Empty;
-        _placeholderText.Visibility = string.IsNullOrEmpty(text) ? Visibility.Visible : Visibility.Collapsed;
-        _isActionPanelOpen = false;
-        _actionPanelOverlay.Visibility = Visibility.Collapsed;
+        bool isEmpty = string.IsNullOrEmpty(text);
+
+        _placeholderText.Visibility = isEmpty ? Visibility.Visible : Visibility.Collapsed;
+        _searchIcon.SetResourceReference(TextBlock.ForegroundProperty, isEmpty ? "TextMutedBrush" : "AccentBrush");
+
+        if (_isActionPanelOpen)
+            CloseActionPanel();
 
         UpdateScopePill(text);
-        TriggerSearch(text);
+        RunTwoPhaseSearch(text);
     }
 
     private void UpdateScopePill(string text)
     {
         string t = text.TrimStart();
-        _scopePillText.Text = t.StartsWith('>') ? "Shell"
-            : t.StartsWith("kill", StringComparison.OrdinalIgnoreCase) ? "Process Killer"
-            : t.StartsWith("cb", StringComparison.OrdinalIgnoreCase) ? "Clipboard"
+        string? scope = t.StartsWith('>') ? "Shell"
+            : (t.StartsWith("kill ", StringComparison.OrdinalIgnoreCase) || t.Equals("kill", StringComparison.OrdinalIgnoreCase)) ? "Kill"
+            : (t.StartsWith("cb ", StringComparison.OrdinalIgnoreCase) || t.Equals("cb", StringComparison.OrdinalIgnoreCase)) ? "Clipboard"
             : t.StartsWith(';') ? "Snippets"
             : t.StartsWith("b ", StringComparison.OrdinalIgnoreCase) ? "Bookmarks"
-            : t.StartsWith("s ", StringComparison.OrdinalIgnoreCase) ? "Windows Settings"
-            : t.StartsWith("f ", StringComparison.OrdinalIgnoreCase) ? "Everything Files"
-            : t.StartsWith('!') ? "Web Bang"
-            : _coordinator.IsEverythingConnected ? "Everything Ready" : "Spotlight";
+            : t.StartsWith("s ", StringComparison.OrdinalIgnoreCase) ? "Settings"
+            : t.StartsWith("f ", StringComparison.OrdinalIgnoreCase) ? "Files"
+            : t.StartsWith('!') ? "Web"
+            : null;
+
+        if (scope is null)
+        {
+            _scopePill.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            _scopePillText.Text = scope;
+            _scopePill.Visibility = Visibility.Visible;
+        }
     }
 
-    private void TriggerSearch(string query)
+    private void RunTwoPhaseSearch(string query)
     {
-        _queryCts?.Cancel();
-        _queryCts?.Dispose();
-        _queryCts = new CancellationTokenSource();
-        var ct = _queryCts.Token;
+        CancelAsyncSearch();
+        long gen = Interlocked.Increment(ref _searchGeneration);
+
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            _appliedQuery = string.Empty;
+            _manualPreviewOverride = null;
+            ClearResultsToMinimalBar();
+            return;
+        }
+
+        // Phase 1: Instant synchronous local results (<2ms) — zero lag, zero stale rows!
+        IReadOnlyList<SpotlightResult> instantResults;
+        try
+        {
+            instantResults = _coordinator.SearchInstant(query);
+        }
+        catch
+        {
+            instantResults = Array.Empty<SpotlightResult>();
+        }
+
+        _appliedQuery = query;
+        bool waitingForExplicitFiles = query.TrimStart().StartsWith("f ", StringComparison.OrdinalIgnoreCase) &&
+                                       _coordinator.NeedsAsyncFileSearch(query);
+
+        ApplyResults(instantResults, preserveSelectionId: null, isSearchingFiles: waitingForExplicitFiles);
+
+        // Phase 2: Non-blocking async Everything IPC file search
+        if (!_coordinator.NeedsAsyncFileSearch(query))
+            return;
+
+        var cts = new CancellationTokenSource();
+        _asyncSearchCts = cts;
+        var ct = cts.Token;
 
         _ = Task.Run(async () =>
         {
-            // Tiny 14ms coalesce on fast typing so Everything IPC runs once per burst
-            if (!string.IsNullOrEmpty(query))
-                await Task.Delay(14, ct).ConfigureAwait(false);
-
-            var results = await _coordinator.SearchAsync(query, ct).ConfigureAwait(false);
-            if (ct.IsCancellationRequested) return;
-
-            _ = Dispatcher.BeginInvoke(() =>
+            try
             {
-                if (ct.IsCancellationRequested || !_isOpen) return;
-                ApplyResults(results);
-            });
-        }, ct);
+                // Short coalesce window so rapid bursts send one Everything IPC query
+                await Task.Delay(40, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || Volatile.Read(ref _searchGeneration) != gen)
+                    return;
+
+                var fileHits = await _coordinator.SearchEverythingAsync(query, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || Volatile.Read(ref _searchGeneration) != gen)
+                    return;
+
+                var merged = _coordinator.MergeWithEverything(query, instantResults, fileHits);
+                if (ct.IsCancellationRequested || Volatile.Read(ref _searchGeneration) != gen)
+                    return;
+
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_isOpen || Volatile.Read(ref _searchGeneration) != gen)
+                        return;
+
+                    // Preserve the user's current selection if they already arrowed down
+                    string? keepId = _selectedIndex > 0 && _selectedIndex < _results.Count
+                        ? _results[_selectedIndex].Id
+                        : null;
+
+                    ApplyResults(merged, preserveSelectionId: keepId, isSearchingFiles: false);
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch { }
+            finally
+            {
+                cts.Dispose();
+            }
+        });
     }
 
-    private void ApplyResults(IReadOnlyList<SpotlightResult> results)
+    private void CancelAsyncSearch()
+    {
+        var old = _asyncSearchCts;
+        _asyncSearchCts = null;
+        if (old is not null)
+        {
+            try { old.Cancel(); } catch { }
+        }
+    }
+
+    private void ApplyResults(
+        IReadOnlyList<SpotlightResult> results,
+        string? preserveSelectionId,
+        bool isSearchingFiles)
     {
         _results = results;
-        _selectedIndex = 0;
-        RenderResultRows();
-        UpdateSelectionAndPreview();
+        _mouseMovedSinceRender = false;
+
+        int nextIdx = 0;
+        if (!string.IsNullOrEmpty(preserveSelectionId))
+        {
+            for (int i = 0; i < _results.Count; i++)
+            {
+                if (string.Equals(_results[i].Id, preserveSelectionId, StringComparison.OrdinalIgnoreCase))
+                {
+                    nextIdx = i;
+                    break;
+                }
+            }
+        }
+        _selectedIndex = _results.Count > 0 ? Math.Clamp(nextIdx, 0, _results.Count - 1) : 0;
+
+        RenderResultRows(isSearchingFiles);
+        UpdateSelectionAndPreview(snapSelection: preserveSelectionId is null);
     }
 
-    private void RenderResultRows()
+    private void RenderResultRows(bool isSearchingFiles)
     {
         _resultsPanel.Children.Clear();
 
         bool hasResults = _results.Count > 0;
-        _resultsDivider.Visibility = hasResults ? Visibility.Visible : Visibility.Collapsed;
-        _bodyGrid.Visibility = hasResults ? Visibility.Visible : Visibility.Collapsed;
+        bool showBody = hasResults || isSearchingFiles || !string.IsNullOrWhiteSpace(_appliedQuery);
+
+        _resultsDivider.Visibility = showBody ? Visibility.Visible : Visibility.Collapsed;
+        _bodyGrid.Visibility = showBody ? Visibility.Visible : Visibility.Collapsed;
         _footerDivider.Visibility = hasResults ? Visibility.Visible : Visibility.Collapsed;
+        _footerBar.Visibility = hasResults ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!hasResults)
+        {
+            _emptyStateText.Text = isSearchingFiles ? "Searching files…" : "No matching results";
+            _emptyStateText.Visibility = showBody ? Visibility.Visible : Visibility.Collapsed;
+            _selectionPill.Visibility = Visibility.Collapsed;
+            _resultsScroller.ScrollToTop();
+            return;
+        }
+
+        _emptyStateText.Visibility = Visibility.Collapsed;
 
         for (int i = 0; i < _results.Count; i++)
         {
-            int idx = i;
-            var item = _results[i];
-            var row = BuildResultRow(item, idx);
+            var row = BuildResultRow(_results[i], i);
             _resultsPanel.Children.Add(row);
         }
 
-        _footerStatus.Text = hasResults
-            ? $"{_results.Count} result{(_results.Count == 1 ? "" : "s")}" + (_coordinator.IsEverythingConnected ? " · Everything IPC" : "")
-            : (_coordinator.IsEverythingConnected ? "Everything connected · Type to search" : "Type to search apps, math, or commands");
-
-        double targetHeight = hasResults
-            ? SearchBarHeight + (_results.Count * RowHeight) + 18 + FooterHeight
-            : SearchBarHeight + FooterHeight + 6;
-        Height = Math.Clamp(targetHeight, SearchBarHeight + FooterHeight + 6, 480);
+        _resultsScroller.ScrollToTop();
     }
 
     private Border BuildResultRow(SpotlightResult item, int index)
     {
         var rowGrid = new Grid { Height = RowHeight - 4 };
-        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        // Icon or Color Swatch inside a concentric squircle glass badge
-        UIElement iconEl;
-        if (!string.IsNullOrWhiteSpace(item.AccentHex) && TryParseColor(item.AccentHex, out var swatchColor))
+        // Clean borderless icon (no heavy squircle boxes)
+        UIElement iconEl = BuildMinimalIcon(item);
+        rowGrid.Children.Add(iconEl);
+
+        // Single-line primary title with accent-highlighted matched runs
+        var titleBlock = new TextBlock
         {
-            var swatch = new Border
+            FontSize = 13.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(4, 0, 12, 0)
+        };
+        titleBlock.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+
+        if (item.Kind is SpotlightItemKind.Calculator or SpotlightItemKind.UnitConversion or SpotlightItemKind.Currency)
+        {
+            var valRun = new Run(item.Title) { FontWeight = FontWeights.SemiBold };
+            valRun.SetResourceReference(TextElement.ForegroundProperty, "TextPrimaryBrush");
+            titleBlock.Inlines.Add(valRun);
+
+            if (!string.IsNullOrWhiteSpace(item.Subtitle))
             {
-                Width = 28,
-                Height = 28,
-                CornerRadius = new CornerRadius(8),
-                Background = new SolidColorBrush(swatchColor),
-                BorderThickness = new Thickness(1),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            swatch.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
-            iconEl = swatch;
+                var sepRun = new Run($"  {item.Subtitle}") { FontSize = 11.5 };
+                sepRun.SetResourceReference(TextElement.ForegroundProperty, "TextMutedBrush");
+                titleBlock.Inlines.Add(sepRun);
+            }
         }
         else
         {
-            var bmp = !string.IsNullOrWhiteSpace(item.IconSourcePath)
-                ? BitmapHelper.FromBytes(_icons.GetAppIconPng(item.IconSourcePath), decodePixelWidth: 56)
-                : null;
-            if (bmp is not null)
-            {
-                var img = new Image
-                {
-                    Source = bmp,
-                    Width = 22,
-                    Height = 22,
-                    Stretch = Stretch.Uniform,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-                iconEl = VerreUiChrome.MakeSquircleIconBadge(img, size: 31, cornerRadius: 8);
-            }
-            else
-            {
-                var glyph = new TextBlock
-                {
-                    Text = item.IconGlyph ?? "\uE721",
-                    FontSize = 14,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                glyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-                glyph.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-                iconEl = VerreUiChrome.MakeSquircleIconBadge(glyph, size: 31, cornerRadius: 8);
-            }
+            PopulateHighlightedTitle(titleBlock, item.Title, item.MatchedTitleIndices);
         }
-        rowGrid.Children.Add(iconEl);
 
-        // Title with highlighted fuzzy match runs + Subtitle
-        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 8, 0) };
-        var titleBlock = new TextBlock
+        Grid.SetColumn(titleBlock, 1);
+        rowGrid.Children.Add(titleBlock);
+
+        // Understated right-aligned muted hint (plain text, zero pill clutter)
+        string? rightHint = !string.IsNullOrWhiteSpace(item.BadgeText) ? item.BadgeText : null;
+        if (rightHint is not null)
         {
-            FontSize = 13,
-            TextTrimming = TextTrimming.CharacterEllipsis
-        };
-        titleBlock.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        PopulateHighlightedTitle(titleBlock, item.Title, item.MatchedTitleIndices);
-
-        var subBlock = new TextBlock
-        {
-            Text = item.Subtitle,
-            FontSize = 10.5,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Margin = new Thickness(0, 1, 0, 0)
-        };
-        subBlock.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        subBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-
-        textStack.Children.Add(titleBlock);
-        textStack.Children.Add(subBlock);
-        Grid.SetColumn(textStack, 1);
-        rowGrid.Children.Add(textStack);
-
-        // Right category badge
-        if (!string.IsNullOrWhiteSpace(item.BadgeText))
-        {
-            var badgeText = new TextBlock { Text = item.BadgeText, FontSize = 10, FontWeight = FontWeights.Medium };
-            badgeText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-            var badge = new Border
+            var hintBlock = new TextBlock
             {
-                Padding = new Thickness(7, 2, 7, 2),
-                CornerRadius = new CornerRadius(6),
+                Text = rightHint,
+                FontSize = 11,
                 VerticalAlignment = VerticalAlignment.Center,
-                Child = badgeText
+                MaxWidth = 190,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Opacity = 0.72
             };
-            badge.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
-            Grid.SetColumn(badge, 2);
-            rowGrid.Children.Add(badge);
+            hintBlock.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+            hintBlock.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            Grid.SetColumn(hintBlock, 2);
+            rowGrid.Children.Add(hintBlock);
         }
 
         var container = new Border
         {
             Height = RowHeight,
-            CornerRadius = new CornerRadius(9),
-            Padding = new Thickness(6, 2, 10, 2),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(8, 2, 12, 2),
             Cursor = Cursors.Hand,
             Background = Brushes.Transparent,
             Child = rowGrid
@@ -532,10 +704,11 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
         container.MouseEnter += (_, _) =>
         {
-            if (!_isActionPanelOpen && _selectedIndex != index)
+            // Ignore synthetic MouseEnter caused by window expanding under a stationary cursor
+            if (_mouseMovedSinceRender && !_isActionPanelOpen && _selectedIndex != index)
             {
                 _selectedIndex = index;
-                UpdateSelectionAndPreview();
+                UpdateSelectionAndPreview(snapSelection: false);
             }
         };
 
@@ -547,6 +720,96 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         };
 
         return container;
+    }
+
+    private UIElement BuildMinimalIcon(SpotlightResult item)
+    {
+        if (!string.IsNullOrWhiteSpace(item.AccentHex) && TryParseColor(item.AccentHex, out var swatchColor))
+        {
+            var swatch = new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(5),
+                Background = new SolidColorBrush(swatchColor),
+                BorderThickness = new Thickness(0.75),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            swatch.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+            return swatch;
+        }
+
+        var glyph = new TextBlock
+        {
+            Text = item.IconGlyph ?? "\uE721",
+            FontSize = 14.5,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        glyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
+        glyph.SetResourceReference(TextBlock.ForegroundProperty,
+            item.Kind is SpotlightItemKind.Calculator or SpotlightItemKind.UnitConversion or SpotlightItemKind.Currency
+                ? "AccentBrush"
+                : "TextSecondaryBrush");
+
+        if (string.IsNullOrWhiteSpace(item.IconSourcePath))
+            return glyph;
+
+        string iconPath = item.IconSourcePath;
+        if (_iconCache.TryGetValue(iconPath, out var cached))
+            return cached is not null ? MakeCrispIconImage(cached) : glyph;
+
+        // Async off-UI-thread extraction so SHGetFileInfo never stalls 120Hz typing
+        var host = new Grid
+        {
+            Width = 22,
+            Height = 22,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        host.Children.Add(glyph);
+
+        long expectedGen = Volatile.Read(ref _searchGeneration);
+        _ = Task.Run(() =>
+        {
+            BitmapSource? bmp = null;
+            try
+            {
+                byte[]? png = _icons.GetAppIconPng(iconPath);
+                if (png is { Length: > 0 })
+                    bmp = BitmapHelper.FromBytes(png, decodePixelWidth: 44);
+            }
+            catch { }
+
+            _iconCache[iconPath] = bmp;
+            if (bmp is null) return;
+
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (!_isOpen || Volatile.Read(ref _searchGeneration) != expectedGen)
+                    return;
+                host.Children.Clear();
+                host.Children.Add(MakeCrispIconImage(bmp));
+            });
+        });
+
+        return host;
+    }
+
+    private static Image MakeCrispIconImage(BitmapSource bmp)
+    {
+        var img = new Image
+        {
+            Source = bmp,
+            Width = 20,
+            Height = 20,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+        return img;
     }
 
     private static void PopulateHighlightedTitle(TextBlock tb, string title, int[] matchedIndices)
@@ -585,44 +848,165 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         if (_results.Count == 0 || _selectedIndex < 0 || _selectedIndex >= _results.Count)
         {
             _selectionPill.Visibility = Visibility.Collapsed;
+            SetPreviewVisible(false, null);
+            UpdateWindowDimensions(snapWidth: false);
+            return;
+        }
+
+        _selectionPill.Visibility = Visibility.Visible;
+        double targetY = _selectedIndex * RowHeight;
+        if (snapSelection)
+        {
+            _selectionYSpring.SnapTo(targetY);
+            _selectionPillTransform.Y = targetY;
         }
         else
         {
-            _selectionPill.Visibility = Visibility.Visible;
-            double targetY = _selectedIndex * RowHeight;
-            if (snapSelection)
-            {
-                _selectionYSpring.SnapTo(targetY);
-                _selectionPillTransform.Y = targetY;
-            }
-            else
-            {
-                _springHost.Animate(_selectionYSpring, targetY, y => _selectionPillTransform.Y = y, SpringConfig.SelectionGlide);
-            }
+            _springHost.Animate(_selectionYSpring, targetY, y => _selectionPillTransform.Y = y, SpringConfig.SelectionGlide);
         }
 
-        var selected = _selectedIndex >= 0 && _selectedIndex < _results.Count ? _results[_selectedIndex] : null;
-        bool showPreview = _settingsStore.Current.Spotlight.EnablePreviewPane && selected?.Preview is not null;
+        EnsureSelectedRowVisible();
 
-        if (showPreview && selected!.Preview is { } preview)
+        var selected = _results[_selectedIndex];
+        bool hasAnyPreview = selected.Preview is not null || selected.LoadPreview is not null;
+
+        // Smart on-demand preview:
+        // - If user manually toggled Ctrl+P, honor that override
+        // - Otherwise open automatically ONLY for rich visual/text items (colors, images, clipboard clips)
+        bool shouldShowPreview = hasAnyPreview &&
+            (_manualPreviewOverride ?? (_settingsStore.Current.Spotlight.EnablePreviewPane && selected.AutoOpenPreview));
+
+        UpdateFooterForSelection(selected, hasAnyPreview, shouldShowPreview);
+        SetPreviewVisible(shouldShowPreview, selected);
+        UpdateWindowDimensions(snapWidth: false);
+    }
+
+    private void UpdateFooterForSelection(SpotlightResult selected, bool hasPreview, bool isPreviewOpen)
+    {
+        _footerStatus.Text = selected.Kind switch
         {
-            RenderPreviewPane(preview);
-            _previewColumn.Width = new GridLength(300);
-            _previewDivider.Visibility = Visibility.Visible;
-            _previewScroller.Visibility = Visibility.Visible;
-            Height = Math.Max(Height, 356);
-            AnimateWindowWidth(ExpandedWidth);
+            SpotlightItemKind.File or SpotlightItemKind.Folder => selected.Subtitle,
+            SpotlightItemKind.App => selected.Subtitle,
+            SpotlightItemKind.Calculator or SpotlightItemKind.UnitConversion or SpotlightItemKind.Currency or SpotlightItemKind.Color => "Enter to copy result",
+            _ => $"{_results.Count} result{(_results.Count == 1 ? "" : "s")}"
+        };
+
+        string primaryVerb = selected.Kind switch
+        {
+            SpotlightItemKind.Calculator or SpotlightItemKind.UnitConversion or SpotlightItemKind.Currency or SpotlightItemKind.Color => "Copy",
+            SpotlightItemKind.Clipboard or SpotlightItemKind.Snippet => "Paste",
+            SpotlightItemKind.Shell => "Run",
+            SpotlightItemKind.Process => "Kill",
+            _ => "Open"
+        };
+
+        var hints = new List<(string Key, string Label)> { ("↵", primaryVerb) };
+        if (selected.BuildActions is not null)
+            hints.Add(("Ctrl+K", "Actions"));
+        if (hasPreview)
+            hints.Add(("Ctrl+P", isPreviewOpen ? "Hide" : "Preview"));
+
+        _footerBar.Children.Remove(_footerHints);
+        var updated = VerreUiChrome.MakeKeycapLegend(hints.ToArray());
+        Grid.SetColumn(updated, 1);
+
+        // Replace hints inline
+        _footerHints.Children.Clear();
+        while (updated.Children.Count > 0)
+        {
+            var child = updated.Children[0];
+            updated.Children.RemoveAt(0);
+            _footerHints.Children.Add(child);
         }
-        else
+        _footerBar.Children.Add(_footerHints);
+    }
+
+    private void SetPreviewVisible(bool visible, SpotlightResult? selected)
+    {
+        _isPreviewOpen = visible && selected is not null;
+        long pGen = Interlocked.Increment(ref _previewGeneration);
+
+        if (!_isPreviewOpen || selected is null)
         {
             _previewColumn.Width = new GridLength(0);
             _previewDivider.Visibility = Visibility.Collapsed;
             _previewScroller.Visibility = Visibility.Collapsed;
-            double compactH = _results.Count > 0
-                ? SearchBarHeight + (_results.Count * RowHeight) + 18 + FooterHeight
-                : SearchBarHeight + FooterHeight + 6;
-            Height = Math.Clamp(compactH, SearchBarHeight + FooterHeight + 6, 480);
-            AnimateWindowWidth(CompactWidth);
+            return;
+        }
+
+        _previewColumn.Width = new GridLength(PreviewPaneWidth);
+        _previewDivider.Visibility = Visibility.Visible;
+        _previewScroller.Visibility = Visibility.Visible;
+
+        if (selected.Preview is { } instantPreview)
+        {
+            RenderPreviewPane(instantPreview);
+            return;
+        }
+
+        if (selected.LoadPreview is { } loader)
+        {
+            // Render clean title skeleton immediately while file/image loads off-thread
+            RenderPreviewPane(new SpotlightPreview(selected.Title, selected.Subtitle));
+
+            _ = Task.Run(() =>
+            {
+                SpotlightPreview? loaded = null;
+                try { loaded = loader(); } catch { }
+                if (loaded is null || Volatile.Read(ref _previewGeneration) != pGen)
+                    return;
+
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_isOpen || !_isPreviewOpen || Volatile.Read(ref _previewGeneration) != pGen)
+                        return;
+                    RenderPreviewPane(loaded);
+                });
+            });
+        }
+    }
+
+    private void UpdateWindowDimensions(bool snapWidth)
+    {
+        double targetHeight;
+        if (_results.Count > 0)
+        {
+            int visibleRows = Math.Min(_results.Count, MaxVisibleRows);
+            double listHeight = (visibleRows * RowHeight) + ResultsVerticalPadding;
+            targetHeight = SearchBarHeight + 1 + listHeight + 1 + FooterHeight + WindowBorderAllowance;
+
+            if (_isPreviewOpen)
+                targetHeight = Math.Max(targetHeight, 290);
+
+            if (_isActionPanelOpen)
+            {
+                double minActionH = SearchBarHeight + 1 + Math.Max(140, (_activeActions.Count * 32) + 28) + 1 + FooterHeight + WindowBorderAllowance;
+                targetHeight = Math.Max(targetHeight, minActionH);
+            }
+        }
+        else if (_bodyGrid.Visibility == Visibility.Visible)
+        {
+            targetHeight = SearchBarHeight + 1 + 52 + WindowBorderAllowance;
+        }
+        else
+        {
+            targetHeight = SearchBarHeight + WindowBorderAllowance;
+        }
+
+        double maxHeight = SearchBarHeight + 1 + (MaxVisibleRows * RowHeight) + ResultsVerticalPadding + 1 + FooterHeight + WindowBorderAllowance;
+        Height = Math.Clamp(targetHeight, SearchBarHeight + WindowBorderAllowance, maxHeight);
+
+        double targetWidth = _isPreviewOpen ? ExpandedWidth : CompactWidth;
+        if (snapWidth)
+        {
+            _widthSpring.SnapTo(targetWidth);
+            double centerX = Left + (Width / 2.0);
+            Width = targetWidth;
+            Left = centerX - (targetWidth / 2.0);
+        }
+        else
+        {
+            AnimateWindowWidth(targetWidth);
         }
     }
 
@@ -637,17 +1021,34 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         }, SpringConfig.SelectionGlide);
     }
 
+    private void EnsureSelectedRowVisible()
+    {
+        if (_results.Count == 0) return;
+
+        double rowTop = _selectedIndex * RowHeight;
+        double rowBottom = rowTop + RowHeight + ResultsVerticalPadding;
+        double viewTop = _resultsScroller.VerticalOffset;
+        double viewHeight = _resultsScroller.ViewportHeight > 0
+            ? _resultsScroller.ViewportHeight
+            : (MaxVisibleRows * RowHeight) + ResultsVerticalPadding;
+        double viewBottom = viewTop + viewHeight;
+
+        if (rowTop < viewTop)
+            _resultsScroller.ScrollToVerticalOffset(rowTop);
+        else if (rowBottom > viewBottom)
+            _resultsScroller.ScrollToVerticalOffset(Math.Max(0, rowBottom - viewHeight));
+    }
+
     private void RenderPreviewPane(SpotlightPreview preview)
     {
         _previewContent.Children.Clear();
 
-        // Color Swatch Hero Card
         if (!string.IsNullOrWhiteSpace(preview.ColorHex) && TryParseColor(preview.ColorHex, out var swatch))
         {
             var swatchBox = new Border
             {
-                Height = 84,
-                CornerRadius = new CornerRadius(10),
+                Height = 76,
+                CornerRadius = new CornerRadius(8),
                 Background = new SolidColorBrush(swatch),
                 BorderThickness = new Thickness(1),
                 Margin = new Thickness(0, 0, 0, 10)
@@ -656,22 +1057,21 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             _previewContent.Children.Add(swatchBox);
         }
 
-        // Image Preview
         if (preview.ImageBytes is { Length: > 0 })
         {
-            var bmp = BitmapHelper.FromBytes(preview.ImageBytes, decodePixelWidth: 420);
+            var bmp = BitmapHelper.FromBytes(preview.ImageBytes, decodePixelWidth: 380);
             if (bmp is not null)
             {
                 var img = new Image
                 {
                     Source = bmp,
-                    MaxHeight = 160,
+                    MaxHeight = 148,
                     Stretch = Stretch.Uniform
                 };
                 RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
                 var imgFrame = new Border
                 {
-                    CornerRadius = new CornerRadius(8),
+                    CornerRadius = new CornerRadius(7),
                     ClipToBounds = true,
                     Margin = new Thickness(0, 0, 0, 10),
                     Child = img
@@ -680,11 +1080,10 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             }
         }
 
-        // Title & Subtitle
         var title = new TextBlock
         {
             Text = preview.Title,
-            FontSize = 14.5,
+            FontSize = 13.5,
             FontWeight = FontWeights.SemiBold,
             TextWrapping = TextWrapping.Wrap
         };
@@ -705,13 +1104,12 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             _previewContent.Children.Add(sub);
         }
 
-        // Body Text / Code / Clipboard excerpt
         if (!string.IsNullOrWhiteSpace(preview.BodyText))
         {
             var body = new TextBlock
             {
-                Text = preview.BodyText.Length > 750 ? preview.BodyText[..750] + "…" : preview.BodyText,
-                FontSize = 11.5,
+                Text = preview.BodyText.Length > 650 ? preview.BodyText[..650] + "…" : preview.BodyText,
+                FontSize = 11,
                 FontFamily = new FontFamily("Cascadia Code, Consolas, Segoe UI"),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 10)
@@ -720,7 +1118,6 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             _previewContent.Children.Add(body);
         }
 
-        // Key-Value Metadata rows (flat hairline layout — zero nested cards!)
         if (preview.Metadata is { Count: > 0 })
         {
             var div = new Border { Height = 1, Margin = new Thickness(0, 2, 0, 8) };
@@ -729,17 +1126,17 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
             foreach (var kv in preview.Metadata)
             {
-                var row = new Grid { Margin = new Thickness(0, 2.5, 0, 2.5) };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(86) });
+                var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-                var k = new TextBlock { Text = kv.Key, FontSize = 11 };
+                var k = new TextBlock { Text = kv.Key, FontSize = 10.5 };
                 k.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
 
                 var v = new TextBlock
                 {
                     Text = kv.Value,
-                    FontSize = 11,
+                    FontSize = 10.5,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     HorizontalAlignment = HorizontalAlignment.Right,
                     ToolTip = kv.Value
@@ -757,31 +1154,61 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
     private void OnSpotlightKeyDown(object sender, KeyEventArgs e)
     {
+        bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+        bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+
         if (e.Key == Key.Escape)
         {
             e.Handled = true;
             if (_isActionPanelOpen)
-            {
                 CloseActionPanel();
-            }
-            else if (!string.IsNullOrEmpty(_queryBox.Text))
-            {
-                _queryBox.Text = string.Empty;
-            }
             else
-            {
                 HideSmoothly();
-            }
             return;
         }
 
         // Ctrl+K or Tab toggles Raycast-style Action Panel
-        if ((e.Key == Key.K && (Keyboard.Modifiers & ModifierKeys.Control) != 0) || e.Key == Key.Tab)
+        if ((ctrl && e.Key == Key.K) || e.Key == Key.Tab)
         {
             e.Handled = true;
             if (_isActionPanelOpen) CloseActionPanel();
             else OpenActionPanel();
             return;
+        }
+
+        // Ctrl+P toggles on-demand Preview Pane
+        if (ctrl && e.Key == Key.P && _results.Count > 0)
+        {
+            e.Handled = true;
+            _manualPreviewOverride = !_isPreviewOpen;
+            UpdateSelectionAndPreview(snapSelection: true);
+            return;
+        }
+
+        // Ctrl+C copies highlighted result's QuickCopyText when no text is selected in the input box
+        if (ctrl && e.Key == Key.C && _queryBox.SelectionLength == 0 && _selectedIndex >= 0 && _selectedIndex < _results.Count)
+        {
+            string? copyVal = _results[_selectedIndex].QuickCopyText;
+            if (!string.IsNullOrWhiteSpace(copyVal))
+            {
+                e.Handled = true;
+                _clipboard.CopyText(copyVal);
+                _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE8C8", "Copied to clipboard", DurationMs: 900));
+                return;
+            }
+        }
+
+        // Ctrl+1..9 instant jump-and-execute (avoids Alt+1..9 workspace bindings)
+        if (ctrl && !shift && e.Key is >= Key.D1 and <= Key.D9)
+        {
+            int idx = e.Key - Key.D1;
+            if (idx < _results.Count)
+            {
+                e.Handled = true;
+                _selectedIndex = idx;
+                ExecuteSelected(shiftModifier: false);
+                return;
+            }
         }
 
         if (_isActionPanelOpen)
@@ -802,7 +1229,8 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             {
                 e.Handled = true;
                 var action = _activeActions[_selectedActionIndex];
-                RecordCurrentFrecency();
+                if (action.Id != "forget")
+                    RecordCurrentFrecency();
                 HideSmoothly();
                 action.Execute();
             }
@@ -821,10 +1249,31 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             _selectedIndex = (_selectedIndex - 1 + _results.Count) % _results.Count;
             UpdateSelectionAndPreview();
         }
-        else if (e.Key == Key.Enter && _results.Count > 0)
+        else if (e.Key == Key.PageDown && _results.Count > 0)
         {
             e.Handled = true;
-            ExecuteSelected(shiftModifier: (Keyboard.Modifiers & ModifierKeys.Shift) != 0);
+            _selectedIndex = Math.Min(_results.Count - 1, _selectedIndex + MaxVisibleRows - 1);
+            UpdateSelectionAndPreview();
+        }
+        else if (e.Key == Key.PageUp && _results.Count > 0)
+        {
+            e.Handled = true;
+            _selectedIndex = Math.Max(0, _selectedIndex - (MaxVisibleRows - 1));
+            UpdateSelectionAndPreview();
+        }
+        else if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            string liveQuery = _queryBox.Text ?? string.Empty;
+            if (!string.Equals(liveQuery, _appliedQuery, StringComparison.Ordinal))
+            {
+                // Safety net: never execute a result from a mismatched query
+                var fresh = _coordinator.SearchInstant(liveQuery);
+                _appliedQuery = liveQuery;
+                ApplyResults(fresh, preserveSelectionId: null, isSearchingFiles: false);
+            }
+            if (_results.Count > 0)
+                ExecuteSelected(shiftModifier: shift);
         }
     }
 
@@ -851,7 +1300,9 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     {
         if (_selectedIndex >= 0 && _selectedIndex < _results.Count && _settingsStore.Current.Spotlight.EnableFrecency)
         {
-            _coordinator.Frecency.RecordUse(_results[_selectedIndex].Id, _queryBox.Text);
+            var item = _results[_selectedIndex];
+            if (item.Kind != SpotlightItemKind.WebSearch)
+                _coordinator.Frecency.RecordUse(item.Id, _queryBox.Text);
         }
     }
 
@@ -908,7 +1359,8 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             b.MouseLeftButtonUp += (_, e) =>
             {
                 e.Handled = true;
-                RecordCurrentFrecency();
+                if (act.Id != "forget")
+                    RecordCurrentFrecency();
                 HideSmoothly();
                 act.Execute();
             };
@@ -916,12 +1368,13 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         }
 
         HighlightActionRow();
+        UpdateWindowDimensions(snapWidth: false);
         _actionPanelOverlay.Visibility = Visibility.Visible;
         _actionPanelSpring.SnapTo(0);
         _springHost.Animate(_actionPanelSpring, 1.0, p =>
         {
             _actionPanelOverlay.Opacity = Math.Clamp(p, 0, 1);
-            _actionPanelTransform.Y = 10.0 * (1.0 - p);
+            _actionPanelTransform.Y = 8.0 * (1.0 - p);
         }, SpringConfig.FlyoutOpen);
     }
 
@@ -929,6 +1382,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     {
         _isActionPanelOpen = false;
         _actionPanelOverlay.Visibility = Visibility.Collapsed;
+        UpdateWindowDimensions(snapWidth: false);
     }
 
     private void HighlightActionRow()
@@ -959,8 +1413,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
     public void Dispose()
     {
-        _queryCts?.Cancel();
-        _queryCts?.Dispose();
+        CancelAsyncSearch();
         _springHost.Dispose();
         Dispatcher.Invoke(() =>
         {

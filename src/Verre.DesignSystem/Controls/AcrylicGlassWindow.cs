@@ -34,9 +34,12 @@ public abstract class AcrylicGlassWindow : Window
     private readonly TranslateTransform _contentSlide = new(0, 0);
 
     protected bool ApplyNoActivateStyle { get; init; }
+    protected bool ClickThrough { get; init; }
     protected bool HideFromTaskSwitcher { get; init; } = true;
     protected byte DarkAcrylicAlpha { get; init; } = 212;
     protected byte LightAcrylicAlpha { get; init; } = 226;
+    protected byte DarkVeilAlpha { get; init; } = 74;
+    protected byte LightVeilAlpha { get; init; } = 62;
     protected CornerRadius GlassCornerRadius { get; init; } = new(8);
 
     protected AcrylicGlassWindow()
@@ -132,7 +135,7 @@ public abstract class AcrylicGlassWindow : Window
         if (hwnd == 0) return;
 
         if (HideFromTaskSwitcher)
-            WindowEffectsBridge.Current?.ApplyToolWindowStyle(hwnd, noActivate: ApplyNoActivateStyle);
+            WindowEffectsBridge.Current?.ApplyToolWindowStyle(hwnd, noActivate: ApplyNoActivateStyle, clickThrough: ClickThrough);
         WindowEffectsBridge.Current?.SetRoundedCorners(hwnd, round: true);
         _rimBorder.CornerRadius = GlassCornerRadius;
         RefreshAcrylicBackdrop();
@@ -157,10 +160,10 @@ public abstract class AcrylicGlassWindow : Window
         else
             WindowEffectsBridge.Current.EnableAcrylicBlur(hwnd, DarkAcrylicAlpha, 14, 17, 24);
 
-        // Rich obsidian / pearl veil so text contrast stays effortlessly >= 7:1 over any busy window
+        // Rich obsidian / pearl veil so text and icons stay crisp over any busy wallpaper or window
         _rimBorder.Background = light
-            ? new SolidColorBrush(Color.FromArgb(62, 248, 250, 255))
-            : new SolidColorBrush(Color.FromArgb(74, 10, 13, 20));
+            ? new SolidColorBrush(Color.FromArgb(LightVeilAlpha, 248, 250, 255))
+            : new SolidColorBrush(Color.FromArgb(DarkVeilAlpha, 10, 13, 20));
     }
 
     protected void PositionOnCursorMonitor(double widthDip, double heightDip, double verticalBias = 0.44)

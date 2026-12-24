@@ -14,8 +14,8 @@ namespace Verre.Win32.Shell;
 /// </summary>
 public sealed class WindowEffectsService : IWindowEffectsService
 {
-    public void ApplyToolWindowStyle(nint hwnd, bool noActivate = false) =>
-        Win32Interop.ApplyToolWindowStyle(hwnd, noActivate);
+    public void ApplyToolWindowStyle(nint hwnd, bool noActivate = false, bool clickThrough = false) =>
+        Win32Interop.ApplyToolWindowStyle(hwnd, noActivate, clickThrough);
 
     public void SetRoundedCorners(nint hwnd, bool round = true) =>
         Win32Interop.SetRoundedCorners(hwnd, round);
@@ -95,17 +95,32 @@ public sealed class WindowEffectsService : IWindowEffectsService
         return hr == 0 ? thumbId : 0;
     }
 
-    public bool UpdateDwmThumbnail(nint thumbnailHandle, ScreenRect destinationRectPx, byte opacity = 255)
+    public bool UpdateDwmThumbnail(nint thumbnailHandle, ScreenRect destinationRectPx, byte opacity = 255, ScreenRect? sourceRectPx = null)
     {
         if (thumbnailHandle == 0 || destinationRectPx.IsEmpty)
             return false;
 
+        uint flags = Win32Interop.DWM_TNP_RECTDESTINATION |
+                     Win32Interop.DWM_TNP_VISIBLE |
+                     Win32Interop.DWM_TNP_OPACITY |
+                     Win32Interop.DWM_TNP_SOURCECLIENTAREAONLY;
+
+        var rcSrc = default(Win32Interop.RECT);
+        if (sourceRectPx is { IsEmpty: false } src)
+        {
+            flags |= Win32Interop.DWM_TNP_RECTSOURCE;
+            rcSrc = new Win32Interop.RECT
+            {
+                Left = src.Left,
+                Top = src.Top,
+                Right = src.Right,
+                Bottom = src.Bottom
+            };
+        }
+
         var props = new Win32Interop.DWM_THUMBNAIL_PROPERTIES
         {
-            dwFlags = Win32Interop.DWM_TNP_RECTDESTINATION |
-                      Win32Interop.DWM_TNP_VISIBLE |
-                      Win32Interop.DWM_TNP_OPACITY |
-                      Win32Interop.DWM_TNP_SOURCECLIENTAREAONLY,
+            dwFlags = flags,
             rcDestination = new Win32Interop.RECT
             {
                 Left = destinationRectPx.Left,
@@ -113,8 +128,9 @@ public sealed class WindowEffectsService : IWindowEffectsService
                 Right = destinationRectPx.Right,
                 Bottom = destinationRectPx.Bottom
             },
+            rcSource = rcSrc,
             opacity = opacity,
-            fVisible = true,
+            fVisible = opacity > 0,
             fSourceClientAreaOnly = false
         };
 
