@@ -153,6 +153,7 @@ public interface ITaskbarGuard : IDisposable
     void HideNativeTaskbar();
     void RestoreNativeTaskbar();
     void ToggleNativeTaskbar();
+    void ReapplyWorkAreaIfHidden();
 }
 
 public interface IFullscreenDetector : IDisposable

@@ -14,6 +14,13 @@ namespace Verre.App;
 
 public partial class App : System.Windows.Application
 {
+    private const string SingleInstanceMutexName = @"Local\Verre.Shell.SingleInstance";
+    private const string ActivateSignalName = @"Local\Verre.Shell.OpenSettings";
+
+    private Mutex? _singleInstanceMutex;
+    private bool _ownsSingleInstanceMutex;
+    private EventWaitHandle? _activateSignal;
+    private RegisteredWaitHandle? _activateWaitHandle;
     private ServiceProvider? _services;
     private WinForms.NotifyIcon? _trayIcon;
     private CancellationTokenSource? _cts;
@@ -24,6 +31,48 @@ public partial class App : System.Windows.Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // Enforce strict single-instance execution so multiple Verre bars/AppBars never stack.
+        bool createdNew;
+        try
+        {
+            _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out createdNew);
+        }
+        catch (AbandonedMutexException ex)
+        {
+            _singleInstanceMutex = ex.Mutex;
+            createdNew = true;
+        }
+
+        if (!createdNew)
+        {
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
+
+            // Signal the running instance to open/focus Settings so launching Verre again gives clear feedback.
+            try
+            {
+                using var signal = EventWaitHandle.OpenExisting(ActivateSignalName);
+                signal.Set();
+            }
+            catch
+            {
+                // Existing instance may still be starting or shutting down.
+            }
+
+            Shutdown();
+            return;
+        }
+
+        _ownsSingleInstanceMutex = true;
+        _activateSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateSignalName);
+        _activateWaitHandle = ThreadPool.RegisterWaitForSingleObject(
+            _activateSignal,
+            (_, _) => OpenSettingsWindow(),
+            state: null,
+            millisecondsTimeOutInterval: -1,
+            executeOnlyOnce: false);
+
         _cts = new CancellationTokenSource();
 
         // Guarantee native taskbar restoration on any unhandled UI exception
@@ -60,6 +109,12 @@ public partial class App : System.Windows.Application
         {
             _topBar?.ReapplyLayout();
             _dock?.Dispatcher.BeginInvoke(() => _dock.RepositionCentered());
+        };
+
+        SystemEvents.SessionSwitch += (_, args) =>
+        {
+            if (args.Reason == SessionSwitchReason.SessionUnlock)
+                _topBar?.ReapplyLayout();
         };
 
         // 2. Initialize persistent system tray safety icon
@@ -180,6 +235,9 @@ public partial class App : System.Windows.Application
     {
         try
         {
+            if (!_ownsSingleInstanceMutex)
+                return;
+
             _cts?.Cancel();
             _services?.GetService<ITaskbarGuard>()?.RestoreNativeTaskbar();
             _topBar?.Close();
@@ -193,6 +251,19 @@ public partial class App : System.Windows.Application
         }
         finally
         {
+            _activateWaitHandle?.Unregister(null);
+            _activateWaitHandle = null;
+            _activateSignal?.Dispose();
+            _activateSignal = null;
+
+            if (_ownsSingleInstanceMutex)
+            {
+                try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
+                _ownsSingleInstanceMutex = false;
+            }
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
+
             base.OnExit(e);
         }
     }

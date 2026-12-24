@@ -20,6 +20,7 @@ public static class Win32Interop
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint SWP_FRAMECHANGED = 0x0020;
 
+    public static readonly nint HWND_BROADCAST = new(0xFFFF);
     public static readonly nint HWND_TOPMOST = new(-1);
     public static readonly nint HWND_NOTOPMOST = new(-2);
 
@@ -31,6 +32,7 @@ public static class Win32Interop
     public const int SW_RESTORE = 9;
 
     public const uint WM_CLOSE = 0x0010;
+    public const uint WM_SETTINGCHANGE = 0x001A;
     public const uint WM_HOTKEY = 0x0312;
 
     public const uint MOD_ALT = 0x0001;
@@ -43,7 +45,10 @@ public static class Win32Interop
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
 
+    public const uint SPI_SETWORKAREA = 0x002F;
+    public const uint SPI_GETWORKAREA = 0x0030;
     public const uint SPI_GETDESKWALLPAPER = 0x0073;
+    public const uint SPIF_SENDCHANGE = 0x0002;
 
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
     public const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
@@ -203,6 +208,9 @@ public static class Win32Interop
     public static extern bool PostMessage(nint hWnd, uint Msg, nint wParam, nint lParam);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool SendNotifyMessage(nint hWnd, uint Msg, nint wParam, nint lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern uint RegisterWindowMessage(string lpString);
 
     [DllImport("user32.dll")]
@@ -221,6 +229,9 @@ public static class Win32Interop
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, StringBuilder pvParam, uint fWinIni);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
 
     [DllImport("user32.dll")]
     public static extern bool LockWorkStation();

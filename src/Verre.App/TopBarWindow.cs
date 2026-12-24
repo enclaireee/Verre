@@ -35,6 +35,7 @@ public sealed class TopBarWindow : Window
 
     private HwndSource? _hwndSource;
     private bool _isFullscreenHidden;
+    private long _lastAppBarReapplyTick;
 
     public TopBarWindow(
         ISettingsStore settingsStore,
@@ -140,6 +141,18 @@ public sealed class TopBarWindow : Window
         {
             _taskbarGuard.ToggleNativeTaskbar();
             handled = true;
+        }
+        else if (_appBar.CallbackMessageId != 0 &&
+                 msg == (int)_appBar.CallbackMessageId &&
+                 wParam.ToInt32() == 1 && // ABN_POSCHANGED
+                 !_isFullscreenHidden)
+        {
+            long now = Environment.TickCount64;
+            if (now - _lastAppBarReapplyTick > 500)
+            {
+                _lastAppBarReapplyTick = now;
+                Dispatcher.BeginInvoke(() => _taskbarGuard.ReapplyWorkAreaIfHidden());
+            }
         }
         return 0;
     }
@@ -260,6 +273,10 @@ public sealed class TopBarWindow : Window
         {
             _appBar.Unregister();
         }
+
+        // SHAppBarMessage recalculates work area from registered bars (including the hidden Windows taskbar).
+        // Re-expand the bottom edge whenever the native taskbar is hidden by Verre.
+        _taskbarGuard.ReapplyWorkAreaIfHidden();
     }
 
     protected override void OnClosed(EventArgs e)
