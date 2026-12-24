@@ -47,6 +47,8 @@ public sealed class GlobalInputService : IGlobalInputService
         set => _isSwitcherActive = value;
     }
 
+    public Func<bool>? EscapeInterceptor { get; set; }
+
     public GlobalInputService(
         ISettingsStore settingsStore,
         IFullscreenDetector fullscreen,
@@ -266,6 +268,15 @@ public sealed class GlobalInputService : IGlobalInputService
         // Ignore pure modifier presses
         if (IsModifierVk(vk))
             return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+
+        // Allow an open Verre modal overlay (e.g. Spotlight) to dismiss cleanly on bare Escape
+        if (vk == Win32Interop.VK_ESCAPE)
+        {
+            bool ctrlDown = IsKeyDown(Win32Interop.VK_LCONTROL) || IsKeyDown(Win32Interop.VK_RCONTROL);
+            bool winDown = IsKeyDown(Win32Interop.VK_LWIN) || IsKeyDown(Win32Interop.VK_RWIN);
+            if (!ctrlDown && !winDown && EscapeInterceptor is { } interceptor && interceptor())
+                return 1;
+        }
 
         bool alt = (info.flags & LLKHF_ALTDOWN) != 0 || IsKeyDown(Win32Interop.VK_LMENU) || IsKeyDown(Win32Interop.VK_RMENU);
         bool ctrl = IsKeyDown(Win32Interop.VK_LCONTROL) || IsKeyDown(Win32Interop.VK_RCONTROL);

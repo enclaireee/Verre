@@ -571,7 +571,13 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 
     private void OnPopupKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape)
+        Key key = e.Key == Key.System
+            ? e.SystemKey
+            : e.Key == Key.ImeProcessed
+                ? e.ImeProcessedKey
+                : e.Key;
+
+        if (key == Key.Escape)
         {
             e.Handled = true;
             if (!string.IsNullOrEmpty(_searchBox.Text)) _searchBox.Text = string.Empty;

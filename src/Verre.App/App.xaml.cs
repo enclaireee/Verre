@@ -246,6 +246,15 @@ public partial class App : Application
         audioService.AudioStateChanged += _audioStateChangedHandler;
 
         WireGlobalHotkeys(globalInput, workspaceService, taskbarGuard, clipboardService);
+        globalInput.EscapeInterceptor = () =>
+        {
+            if (_spotlight is { IsSpotlightOpen: true })
+            {
+                _spotlight.HandleEscapeAsync();
+                return true;
+            }
+            return false;
+        };
         globalInput.Start();
 
         if (e.Args.Any(a => string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase)))
@@ -596,7 +605,10 @@ public partial class App : Application
             if (_capsLockChangedHandler is not null && _services?.GetService<IGlobalInputService>() is { } gi1)
                 gi1.CapsLockChanged -= _capsLockChangedHandler;
             if (_hotkeyTriggeredHandler is not null && _services?.GetService<IGlobalInputService>() is { } gi2)
+            {
                 gi2.HotkeyTriggered -= _hotkeyTriggeredHandler;
+                gi2.EscapeInterceptor = null;
+            }
             if (_audioStateChangedHandler is not null && _services?.GetService<IAudioMixerService>() is { } aud)
                 aud.AudioStateChanged -= _audioStateChangedHandler;
 

@@ -3,8 +3,10 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Verre.Core.Config;
 using Verre.Core.Contracts;
 using Verre.Core.Physics;
@@ -75,8 +77,9 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     private int _selectedIndex;
     private int _selectedActionIndex;
     private bool _isActionPanelOpen;
-    private bool _isOpen;
+    private volatile bool _isOpen;
     private bool _prewarmed;
+    private HwndSource? _hwndSource;
     private bool _isResettingQuery;
     private bool _isPreviewOpen;
     private bool? _manualPreviewOverride;
@@ -311,6 +314,16 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
         SetGlassContent(rootGrid, new Thickness(0));
 
+        SourceInitialized += (_, _) =>
+        {
+            nint hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != 0)
+            {
+                _hwndSource = HwndSource.FromHwnd(hwnd);
+                _hwndSource?.AddHook(WndProc);
+            }
+        };
+
         PreviewKeyDown += OnSpotlightKeyDown;
         PreviewMouseMove += (_, e) =>
         {
@@ -354,9 +367,42 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         });
     }
 
+    public bool IsSpotlightOpen => _isOpen;
+
+    public void HandleEscapeAsync()
+    {
+        Dispatcher.BeginInvoke(HandleEscape);
+    }
+
+    public void HandleEscape()
+    {
+        if (!_isOpen && !IsVisible)
+            return;
+
+        if (_isActionPanelOpen)
+            CloseActionPanel();
+        else
+            HideSmoothly();
+    }
+
+    private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+    {
+        const int WM_KEYDOWN = 0x0100;
+        const int WM_SYSKEYDOWN = 0x0104;
+        const int VK_ESCAPE = 0x1B;
+
+        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wParam.ToInt32() == VK_ESCAPE && (_isOpen || IsVisible))
+        {
+            handled = true;
+            HandleEscape();
+        }
+
+        return 0;
+    }
+
     public void HideIfOpen()
     {
-        Dispatcher.BeginInvoke(() => { if (_isOpen) HideSmoothly(); });
+        Dispatcher.BeginInvoke(() => { if (_isOpen || IsVisible) HideSmoothly(); });
     }
 
     private void OpenSpotlight()
@@ -399,6 +445,17 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         _queryBox.Focus();
         Keyboard.Focus(_queryBox);
 
+        // Re-assert keyboard focus at Input priority so clicks from WS_EX_NOACTIVATE Dock always stick
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (_isOpen && IsVisible)
+            {
+                ForceForegroundActivate();
+                _queryBox.Focus();
+                Keyboard.Focus(_queryBox);
+            }
+        });
+
         _openSpring.SnapTo(0);
         ApplySpringPresence(0, slideDistanceDip: -10, minScale: 0.972);
         _springHost.Animate(_openSpring, 1.0, p => ApplySpringPresence(p, slideDistanceDip: -10, minScale: 0.972), SpringConfig.SpotlightOpen);
@@ -406,7 +463,15 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
     private void HideSmoothly()
     {
-        if (!_isOpen) return;
+        if (!_isOpen)
+        {
+            if (IsVisible)
+            {
+                Hide();
+                ClearResultsToMinimalBar();
+            }
+            return;
+        }
         _isOpen = false;
         _isActionPanelOpen = false;
         _actionPanelOverlay.Visibility = Visibility.Collapsed;
@@ -1156,14 +1221,16 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     {
         bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
         bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+        Key key = e.Key == Key.System
+            ? e.SystemKey
+            : e.Key == Key.ImeProcessed
+                ? e.ImeProcessedKey
+                : e.Key;
 
-        if (e.Key == Key.Escape)
+        if (key == Key.Escape)
         {
             e.Handled = true;
-            if (_isActionPanelOpen)
-                CloseActionPanel();
-            else
-                HideSmoothly();
+            HandleEscape();
             return;
         }
 
@@ -1419,6 +1486,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         _disposed = true;
 
         CancelAsyncSearch();
+        _hwndSource?.RemoveHook(WndProc);
         _springHost.Dispose();
         if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
         {

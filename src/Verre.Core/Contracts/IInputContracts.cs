@@ -150,6 +150,13 @@ public interface IGlobalInputService : IDisposable
 
     bool IsSwitcherSessionActive { get; set; }
 
+    /// <summary>
+    /// Optional lock-free predicate invoked on bare Escape key-down to dismiss an open Verre modal
+    /// overlay (e.g. Spotlight) even if Win32 foreground focus was blocked by an elevated window or IME.
+    /// Must never block the hook thread.
+    /// </summary>
+    Func<bool>? EscapeInterceptor { get; set; }
+
     void Start();
     void ReloadBindings(Config.ShellSettings settings);
 }
