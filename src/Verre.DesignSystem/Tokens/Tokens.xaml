@@ -6,45 +6,52 @@
     <FontFamily x:Key="FontDisplay">Segoe UI Variable Display, Segoe UI</FontFamily>
     <FontFamily x:Key="FontIcons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
 
-    <!-- Adaptive Glass Palette (dynamically updated by AdaptiveThemeManager) -->
-    <SolidColorBrush x:Key="GlassTopBarFill" Color="#AA0E1117" />
-    <SolidColorBrush x:Key="GlassCapsuleFill" Color="#D4121620" />
-    <SolidColorBrush x:Key="GlassFlyoutFill" Color="#EA121620" />
-    <SolidColorBrush x:Key="GlassNotchFill" Color="#F20B0E14" />
-    <SolidColorBrush x:Key="GlassCardFill" Color="#10FFFFFF" />
+    <!-- Adaptive Glass Palette (refined macOS Sequoia/Sonoma craft, dynamically updated by AdaptiveThemeManager) -->
+    <SolidColorBrush x:Key="GlassTopBarFill" Color="#96111318" />
+    <SolidColorBrush x:Key="GlassCapsuleFill" Color="#E014171E" />
+    <SolidColorBrush x:Key="GlassFlyoutFill" Color="#E615181F" />
+    <SolidColorBrush x:Key="GlassNotchFill" Color="#FC08090C" />
+    <SolidColorBrush x:Key="GlassCardFill" Color="#0CFFFFFF" />
 
-    <!-- Subtle optical top-down glass sheen -->
+    <!-- Always-obsidian Dynamic Island tokens (crisp MacBook hardware notch contrast in both light & dark modes) -->
+    <SolidColorBrush x:Key="NotchSurfaceBrush" Color="#FC08090C" />
+    <SolidColorBrush x:Key="NotchSubtleFill" Color="#15FFFFFF" />
+    <SolidColorBrush x:Key="NotchHoverFill" Color="#24FFFFFF" />
+    <SolidColorBrush x:Key="NotchBorderBrush" Color="#1AFFFFFF" />
+    <SolidColorBrush x:Key="NotchTextPrimary" Color="#F5F6F8" />
+    <SolidColorBrush x:Key="NotchTextSecondary" Color="#A6AFBF" />
+    <SolidColorBrush x:Key="NotchTextMuted" Color="#6F7888" />
+    <SolidColorBrush x:Key="PrivacyMicBrush" Color="#FF9F0A" />
+    <SolidColorBrush x:Key="PrivacyCamBrush" Color="#30D158" />
+
+    <!-- Subtle optical glass sheen (whisper-quiet, never glossy AI slop) -->
     <LinearGradientBrush x:Key="TopBarSheenBrush" StartPoint="0,0" EndPoint="0,1">
-        <GradientStop Color="#16FFFFFF" Offset="0.0" />
-        <GradientStop Color="#04FFFFFF" Offset="0.55" />
+        <GradientStop Color="#08FFFFFF" Offset="0.0" />
         <GradientStop Color="#00000000" Offset="1.0" />
     </LinearGradientBrush>
 
     <LinearGradientBrush x:Key="OverlaySheenBrush" StartPoint="0,0" EndPoint="0,1">
-        <GradientStop Color="#14FFFFFF" Offset="0.0" />
-        <GradientStop Color="#03FFFFFF" Offset="0.24" />
+        <GradientStop Color="#0AFFFFFF" Offset="0.0" />
+        <GradientStop Color="#00000000" Offset="0.22" />
         <GradientStop Color="#00000000" Offset="1.0" />
     </LinearGradientBrush>
 
-    <LinearGradientBrush x:Key="SpecularRimBrush" StartPoint="0,0" EndPoint="1,1">
-        <GradientStop Color="#56FFFFFF" Offset="0.0" />
-        <GradientStop Color="#1EFFFFFF" Offset="0.45" />
+    <LinearGradientBrush x:Key="SpecularRimBrush" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#26FFFFFF" Offset="0.0" />
         <GradientStop Color="#16FFFFFF" Offset="1.0" />
     </LinearGradientBrush>
 
     <LinearGradientBrush x:Key="SpecularTopCatchBrush" StartPoint="0,0" EndPoint="1,0">
         <GradientStop Color="#00FFFFFF" Offset="0.0" />
-        <GradientStop Color="#50FFFFFF" Offset="0.25" />
-        <GradientStop Color="#6EFFFFFF" Offset="0.5" />
-        <GradientStop Color="#50FFFFFF" Offset="0.75" />
+        <GradientStop Color="#1EFFFFFF" Offset="0.5" />
         <GradientStop Color="#00FFFFFF" Offset="1.0" />
     </LinearGradientBrush>
 
-    <SolidColorBrush x:Key="SpecularBottomLineBrush" Color="#24FFFFFF" />
-    <SolidColorBrush x:Key="HoverPillFill" Color="#22FFFFFF" />
-    <SolidColorBrush x:Key="PressedPillFill" Color="#34FFFFFF" />
-    <SolidColorBrush x:Key="SubtleControlFill" Color="#15FFFFFF" />
-    <SolidColorBrush x:Key="DividerBrush" Color="#1AFFFFFF" />
+    <SolidColorBrush x:Key="SpecularBottomLineBrush" Color="#1CFFFFFF" />
+    <SolidColorBrush x:Key="HoverPillFill" Color="#1AFFFFFF" />
+    <SolidColorBrush x:Key="PressedPillFill" Color="#2CFFFFFF" />
+    <SolidColorBrush x:Key="SubtleControlFill" Color="#12FFFFFF" />
+    <SolidColorBrush x:Key="DividerBrush" Color="#16FFFFFF" />
 
     <!-- Keycap & Scrollbar tokens -->
     <SolidColorBrush x:Key="KeycapFill" Color="#18FFFFFF" />

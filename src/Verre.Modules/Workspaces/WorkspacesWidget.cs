@@ -132,12 +132,12 @@ public sealed class WorkspacesWidget : ITopBarWidget
 
             var pill = new Border
             {
-                MinWidth = ws.IsActive ? 24 : 20,
-                Height = 20,
-                Padding = new Thickness(ws.IsActive ? 8 : 6, 0, ws.IsActive ? 8 : 6, 0),
-                Margin = new Thickness(1.5, 0, 1.5, 0),
-                CornerRadius = new CornerRadius(10),
-                BorderThickness = new Thickness(ws.IsActive ? 1 : 0),
+                MinWidth = ws.IsActive ? 22 : 18,
+                Height = 19,
+                Padding = new Thickness(ws.IsActive ? 7 : 5, 0, ws.IsActive ? 7 : 5, 0),
+                Margin = new Thickness(1, 0, 1, 0),
+                CornerRadius = new CornerRadius(5),
+                BorderThickness = new Thickness(0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = inner,
                 ToolTip = ws.IsAutoTiling
@@ -147,13 +147,12 @@ public sealed class WorkspacesWidget : ITopBarWidget
 
             if (ws.IsActive)
             {
-                pill.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
-                pill.SetResourceReference(Border.BorderBrushProperty, "AccentBorderBrush");
+                pill.SetResourceReference(Border.BackgroundProperty, "HoverPillFill");
             }
             else
             {
-                pill.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
-                pill.Opacity = 0.72;
+                pill.Background = Brushes.Transparent;
+                pill.Opacity = 0.65;
             }
 
             pill.MouseEnter += (_, _) =>

@@ -52,7 +52,7 @@ public sealed class TopBarWindow : Window
     private readonly StackPanel _leftZone;
     private readonly StackPanel _centerZone;
     private readonly StackPanel _rightZone;
-    private readonly Dictionary<string, UIElement> _mountedViews = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Border> _mountedSlots = new(StringComparer.OrdinalIgnoreCase);
 
     private HwndSource? _hwndSource;
     private uint _taskbarCreatedMsg;
@@ -175,9 +175,9 @@ public sealed class TopBarWindow : Window
             {
                 Color = Colors.Black,
                 Direction = 270,
-                ShadowDepth = 2.5,
-                BlurRadius = 11,
-                Opacity = 0.28
+                ShadowDepth = 2,
+                BlurRadius = 8,
+                Opacity = 0.18
             }
         };
         shadowLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
@@ -188,11 +188,14 @@ public sealed class TopBarWindow : Window
         grainLayer = new Border
         {
             IsHitTestVisible = false,
-            Background = GlassNoiseBrush.GetForTheme(AdaptiveThemeManager.IsCurrentlyLight)
+            Visibility = Visibility.Collapsed
         };
 
-        sheenLayer = new Border { IsHitTestVisible = false };
-        sheenLayer.SetResourceReference(Border.BackgroundProperty, "TopBarSheenBrush");
+        sheenLayer = new Border
+        {
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed
+        };
 
         rimLayer = new Border
         {
@@ -218,7 +221,8 @@ public sealed class TopBarWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         var hwnd = new WindowInteropHelper(this).Handle;
-        Win32Interop.ApplyToolWindowStyle(hwnd, noActivate: false);
+        // WS_EX_NOACTIVATE keeps clicks from stealing focus from user apps or disrupting Dynamic Island Z-order
+        Win32Interop.ApplyToolWindowStyle(hwnd, noActivate: true);
 
         _hwndSource = HwndSource.FromHwnd(hwnd);
         _hwndSource?.AddHook(WndProc);
@@ -290,9 +294,14 @@ public sealed class TopBarWindow : Window
                         TopBarZone.Center => _centerZone,
                         _ => _rightZone
                     };
-                    view.Visibility = settings.IsWidgetEnabled(widget.Id) ? Visibility.Visible : Visibility.Collapsed;
-                    _mountedViews[widget.Id] = view;
-                    targetZone.Children.Add(view);
+                    var slot = new Border
+                    {
+                        Child = view,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Visibility = IsWidgetSlotVisible(settings, widget.Id) ? Visibility.Visible : Visibility.Collapsed
+                    };
+                    _mountedSlots[widget.Id] = slot;
+                    targetZone.Children.Add(slot);
                 }
 
                 await widget.StartAsync(ct);
@@ -336,13 +345,23 @@ public sealed class TopBarWindow : Window
         Dispatcher.BeginInvoke(() => ApplyLayoutAndStyle(settings, forceAppBarUpdate: false));
     }
 
+    private static bool IsWidgetSlotVisible(ShellSettings settings, string widgetId)
+    {
+        if (string.Equals(widgetId, "telemetry", StringComparison.OrdinalIgnoreCase))
+        {
+            bool explicitEnabled = settings.EnabledWidgets.TryGetValue(widgetId, out bool e) && e;
+            return settings.TopBar.ShowLiveTelemetry || explicitEnabled;
+        }
+        return settings.IsWidgetEnabled(widgetId);
+    }
+
     private void ApplyLayoutAndStyle(ShellSettings settings, bool forceAppBarUpdate)
     {
         if (_isClosed) return;
 
-        foreach (var kv in _mountedViews)
+        foreach (var kv in _mountedSlots)
         {
-            kv.Value.Visibility = settings.IsWidgetEnabled(kv.Key) ? Visibility.Visible : Visibility.Collapsed;
+            kv.Value.Visibility = IsWidgetSlotVisible(settings, kv.Key) ? Visibility.Visible : Visibility.Collapsed;
         }
 
         if (!settings.TopBar.HideOnFullscreen && _isFullscreenHidden && !IsVisible)
@@ -372,10 +391,6 @@ public sealed class TopBarWindow : Window
         _layoutGrid.Height = heightDip;
         _layoutGrid.Margin = new Thickness(edgePad, topMargin, edgePad, 0);
 
-        var grainBrush = GlassNoiseBrush.GetForTheme(isLight);
-        _leftGrain.Background = grainBrush;
-        _rightGrain.Background = grainBrush;
-
         if (isIslands)
         {
             _railBackground.Visibility = Visibility.Collapsed;
@@ -394,12 +409,11 @@ public sealed class TopBarWindow : Window
             ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _leftZone, enabled: false, 0, heightDip, isLight);
             ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _rightZone, enabled: false, 0, heightDip, isLight);
         }
-        else // FrostedRail
+        else // FrostedRail (authentic macOS real-blur menu bar)
         {
             _railBackground.Visibility = Visibility.Visible;
             _railBackground.Height = heightDip;
-            _railSheen.Visibility = Visibility.Visible;
-            _railSheen.Height = heightDip;
+            _railSheen.Visibility = Visibility.Collapsed; // Zero fake glossy sheen
             _bottomSpecularLine.Visibility = Visibility.Visible;
             _bottomSpecularLine.VerticalAlignment = VerticalAlignment.Bottom;
 
@@ -431,8 +445,9 @@ public sealed class TopBarWindow : Window
             _lastBlurKey = blurKey;
             if (bar.Style == TopBarVisualStyle.FrostedRail)
             {
-                byte tint = isLight ? (byte)236 : (byte)16;
-                Win32Interop.EnableAcrylicBlur(hwnd, alpha: 118, r: tint, g: tint, b: (byte)Math.Min(255, tint + 6));
+                byte tint = isLight ? (byte)242 : (byte)16;
+                byte alpha = isLight ? (byte)168 : (byte)152;
+                Win32Interop.EnableAcrylicBlur(hwnd, alpha: alpha, r: tint, g: tint, b: (byte)Math.Min(255, tint + 5));
             }
             else
             {
@@ -488,11 +503,8 @@ public sealed class TopBarWindow : Window
             glassLayer.CornerRadius = cr;
             glassLayer.Visibility = Visibility.Visible;
 
-            grainLayer.CornerRadius = cr;
-            grainLayer.Visibility = Visibility.Visible;
-
-            sheenLayer.CornerRadius = cr;
-            sheenLayer.Visibility = Visibility.Visible;
+            grainLayer.Visibility = Visibility.Collapsed;
+            sheenLayer.Visibility = Visibility.Collapsed;
 
             rimLayer.CornerRadius = cr;
             rimLayer.Visibility = Visibility.Visible;

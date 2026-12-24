@@ -9,8 +9,11 @@ using Verre.Core.Osd;
 using Verre.Core.Spotlight;
 using Verre.Modules.ActiveApp;
 using Verre.Modules.AltTab;
+using Verre.Modules.Audio;
+using Verre.Modules.Battery;
 using Verre.Modules.Capture;
 using Verre.Modules.Clipboard;
+using Verre.Modules.ClockCalendar;
 using Verre.Modules.ControlCenter;
 using Verre.Modules.Dock;
 using Verre.Modules.MediaNotch;
@@ -18,6 +21,7 @@ using Verre.Modules.Scratchpad;
 using Verre.Modules.Settings;
 using Verre.Modules.Spotlight;
 using Verre.Modules.SystemMenu;
+using Verre.Modules.Telemetry;
 using Verre.Modules.Workspaces;
 using Verre.Win32.Audio;
 using Verre.Win32.Capture;
@@ -38,13 +42,14 @@ namespace Verre.App;
 /// </summary>
 public static class ServiceRegistration
 {
-    public static ServiceProvider Build(Action openSettings, Action requestQuit)
+    public static ServiceProvider Build(IShellActions shellActions)
     {
         var services = new ServiceCollection();
 
         // Core services
         services.AddSingleton<IShellLogger, FileShellLogger>();
         services.AddSingleton<ISettingsStore>(_ => new JsonSettingsStore());
+        services.AddSingleton<IShellActions>(shellActions);
         services.AddSingleton<ILyricsProvider, LrcLibProvider>();
         services.AddSingleton<IOsdBus, OsdBus>();
         services.AddSingleton<FocusTimerEngine>();
@@ -71,6 +76,7 @@ public static class ServiceRegistration
         services.AddSingleton<IAudioOutputDeviceService, AudioOutputDeviceService>();
         services.AddSingleton<IBrightnessService, MonitorBrightnessService>();
         services.AddSingleton<ISystemStatusService, SystemStatusService>();
+        services.AddSingleton<IPrivacyMonitorService, PrivacyMonitorService>();
         services.AddSingleton<ICaffeineService, CaffeineService>();
         services.AddSingleton<ISystemTelemetryService, SystemTelemetryService>();
         services.AddSingleton<IScreenCaptureService, ScreenCaptureOcrService>();
@@ -91,19 +97,18 @@ public static class ServiceRegistration
             sp.GetRequiredService<ISystemStatusService>(),
             sp.GetRequiredService<IOsdBus>(),
             sp.GetRequiredService<FrecencyStore>(),
-            openSettings));
+            shellActions.OpenSettings));
 
         // Pluggable Top-Bar Widgets (Left / Center / Right)
-        services.AddSingleton<ITopBarWidget>(sp => new SystemMenuWidget(
-            sp.GetRequiredService<ISettingsStore>(),
-            sp.GetRequiredService<ITaskbarGuard>(),
-            sp.GetRequiredService<ISystemStatusService>(),
-            openSettings,
-            requestQuit));
+        services.AddSingleton<ITopBarWidget, SystemMenuWidget>();
         services.AddSingleton<ITopBarWidget, ActiveAppWidget>();
         services.AddSingleton<ITopBarWidget, WorkspacesWidget>();
         services.AddSingleton<ITopBarWidget, MediaNotchWidget>();
+        services.AddSingleton<ITopBarWidget, TelemetryWidget>();
+        services.AddSingleton<ITopBarWidget, AudioWidget>();
+        services.AddSingleton<ITopBarWidget, BatteryWidget>();
         services.AddSingleton<ITopBarWidget, ControlCenterWidget>();
+        services.AddSingleton<ITopBarWidget, ClockCalendarWidget>();
 
         // Shell windows & overlays
         services.AddSingleton<TopBarWindow>();

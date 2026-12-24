@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Verre.Core.Contracts;
 using Verre.Win32.Native;
 using Windows.Devices.Radios;
+using Windows.Networking.Connectivity;
 
 namespace Verre.Win32.SystemInfo;
 
@@ -11,6 +13,10 @@ namespace Verre.Win32.SystemInfo;
 /// </summary>
 public sealed class SystemStatusService : ISystemStatusService
 {
+    private static readonly Guid OverlayEfficiency = new("961cc777-2547-4f9d-8174-7d86181b8a7a");
+    private static readonly Guid OverlayBalanced = Guid.Empty;
+    private static readonly Guid OverlayPerformance = new("ded574b5-45a0-4f42-8737-46345c09c238");
+
     private readonly IShellLogger _logger;
     private readonly Timer _pollTimer;
     private Radio? _wifiRadio;
@@ -53,12 +59,17 @@ public sealed class SystemStatusService : ISystemStatusService
         bool batteryPresent = false;
         int batteryPct = 100;
         bool charging = false;
+        int batterySecRemaining = -1;
         if (Win32Interop.GetSystemPowerStatus(out var pwr))
         {
             batteryPresent = (pwr.BatteryFlag & 128) == 0 && pwr.BatteryLifePercent <= 100;
             batteryPct = Math.Clamp((int)pwr.BatteryLifePercent, 0, 100);
             charging = pwr.ACLineStatus == 1;
+            batterySecRemaining = pwr.BatteryLifeTime;
         }
+
+        string wifiSsid = ReadConnectedWifiName();
+        WindowsPowerMode powerMode = ReadPowerMode();
 
         var next = new SystemToggleSnapshot(
             WifiAvailable: _wifiRadio is not null,
@@ -69,7 +80,10 @@ public sealed class SystemStatusService : ISystemStatusService
             BatteryPercent: batteryPct,
             IsCharging: charging,
             NightLightEnabled: Current.NightLightEnabled,
-            DoNotDisturbEnabled: Current.DoNotDisturbEnabled);
+            DoNotDisturbEnabled: Current.DoNotDisturbEnabled,
+            BatterySecondsRemaining: batterySecRemaining,
+            WifiSsid: wifiSsid,
+            PowerMode: powerMode);
 
         if (next != Current)
         {
@@ -115,6 +129,66 @@ public sealed class SystemStatusService : ISystemStatusService
             OpenWindowsBluetoothSettings();
         }
     }
+
+    public bool SetPowerMode(WindowsPowerMode mode)
+    {
+        try
+        {
+            Guid target = mode switch
+            {
+                WindowsPowerMode.Efficiency => OverlayEfficiency,
+                WindowsPowerMode.Performance => OverlayPerformance,
+                _ => OverlayBalanced
+            };
+
+            uint hr = PowerSetActiveOverlayScheme(target);
+            if (hr == 0)
+            {
+                Current = Current with { PowerMode = mode };
+                StatusChanged?.Invoke(this, Current);
+                return true;
+            }
+        }
+        catch { }
+
+        return false;
+    }
+
+    private static WindowsPowerMode ReadPowerMode()
+    {
+        try
+        {
+            if (PowerGetEffectiveOverlayScheme(out Guid active) == 0)
+            {
+                if (active == OverlayEfficiency) return WindowsPowerMode.Efficiency;
+                if (active == OverlayPerformance) return WindowsPowerMode.Performance;
+            }
+        }
+        catch { }
+        return WindowsPowerMode.Balanced;
+    }
+
+    private static string ReadConnectedWifiName()
+    {
+        try
+        {
+            var profile = NetworkInformation.GetInternetConnectionProfile();
+            if (profile is null) return string.Empty;
+            if (profile.IsWlanConnectionProfile)
+                return profile.WlanConnectionProfileDetails?.GetConnectedSsid() ?? profile.ProfileName ?? string.Empty;
+            return profile.ProfileName ?? string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerGetEffectiveOverlayScheme(out Guid effectiveOverlayGuid);
+
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerSetActiveOverlayScheme(Guid overlaySchemeGuid);
 
     public void OpenWindowsNetworkSettings() => LaunchUri("ms-settings:network-wifi");
     public void OpenWindowsBluetoothSettings() => LaunchUri("ms-settings:bluetooth");

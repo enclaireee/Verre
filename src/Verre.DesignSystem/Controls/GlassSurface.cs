@@ -100,9 +100,9 @@ public sealed class GlassSurface : ContentControl
             {
                 Color = Colors.Black,
                 Direction = 270,
-                ShadowDepth = 6,
-                BlurRadius = 22,
-                Opacity = 0.28
+                ShadowDepth = 4,
+                BlurRadius = 16,
+                Opacity = 0.22
             };
         }
     }

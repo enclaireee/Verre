@@ -29,9 +29,16 @@ public sealed record SystemTelemetrySnapshot(
     double DownloadKbps,
     double UploadKbps);
 
+public sealed record TopProcessInfo(
+    int ProcessId,
+    string Name,
+    double MemoryMb);
+
 public interface ISystemTelemetryService
 {
     SystemTelemetrySnapshot Sample();
+    IReadOnlyList<TopProcessInfo> GetTopProcesses(int count = 6);
+    bool TryKillProcess(int processId);
 }
 
 public interface IScreenCaptureService

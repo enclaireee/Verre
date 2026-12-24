@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
@@ -125,6 +126,53 @@ public sealed class SystemTelemetryService : ISystemTelemetryService
         var (usedGb, totalGb) = SampleMemoryGb();
         var (downKbps, upKbps) = SampleNetworkKbps();
         return new SystemTelemetrySnapshot(cpuPct, usedGb, totalGb, downKbps, upKbps);
+    }
+
+    public IReadOnlyList<TopProcessInfo> GetTopProcesses(int count = 6)
+    {
+        var results = new List<TopProcessInfo>();
+        try
+        {
+            int ownPid = Environment.ProcessId;
+            foreach (var p in Process.GetProcesses())
+            {
+                try
+                {
+                    if (p.Id == 0 || p.Id == 4 || p.Id == ownPid) continue;
+                    double mb = p.WorkingSet64 / (1024.0 * 1024.0);
+                    if (mb < 12) continue;
+                    results.Add(new TopProcessInfo(p.Id, p.ProcessName, mb));
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+        }
+        catch { }
+
+        return results
+            .GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var top = g.OrderByDescending(x => x.MemoryMb).First();
+                return new TopProcessInfo(top.ProcessId, top.Name, g.Sum(x => x.MemoryMb));
+            })
+            .OrderByDescending(p => p.MemoryMb)
+            .Take(Math.Clamp(count, 1, 12))
+            .ToList();
+    }
+
+    public bool TryKillProcess(int processId)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(processId);
+            proc.Kill(entireProcessTree: false);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private int SampleCpuPercent()

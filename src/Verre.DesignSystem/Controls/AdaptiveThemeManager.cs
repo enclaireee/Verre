@@ -26,70 +26,70 @@ public static class AdaptiveThemeManager
         double opacity = Math.Clamp(settings.GlassOpacity, 0.35, 0.96);
         double rimScale = Math.Clamp(settings.SpecularRimIntensity, 0.2, 1.5);
 
-        byte topAlpha = (byte)Math.Clamp((int)(opacity * 205), 80, 235);
-        byte capsuleAlpha = (byte)Math.Clamp((int)(opacity * 225), 120, 245);
-        byte flyoutAlpha = (byte)Math.Clamp((int)(opacity * 242), 160, 250);
+        byte topAlpha = (byte)Math.Clamp((int)(opacity * 175), 72, 220);
+        byte capsuleAlpha = (byte)Math.Clamp((int)(opacity * 232), 140, 248);
+        byte flyoutAlpha = (byte)Math.Clamp((int)(opacity * 238), 168, 250);
 
         if (useLight)
         {
-            // Subtle warm/cool tint blended from wallpaper into crisp frosted pearl
-            byte r = Blend(242, sample.TopAverage.R, 0.14);
-            byte g = Blend(245, sample.TopAverage.G, 0.14);
-            byte b = Blend(250, sample.TopAverage.B, 0.14);
+            // Subtle warm/cool tint blended from wallpaper into crisp macOS frosted pearl
+            byte r = Blend(244, sample.TopAverage.R, 0.10);
+            byte g = Blend(246, sample.TopAverage.G, 0.10);
+            byte b = Blend(250, sample.TopAverage.B, 0.10);
 
             SetBrush(resources, "GlassTopBarFill", Color.FromArgb(topAlpha, r, g, b));
             SetBrush(resources, "GlassCapsuleFill", Color.FromArgb(capsuleAlpha, r, g, b));
             SetBrush(resources, "GlassFlyoutFill", Color.FromArgb(flyoutAlpha, r, g, b));
-            SetBrush(resources, "GlassNotchFill", Color.FromArgb(236, 20, 22, 28)); // Notch retains crisp obsidian contrast
+            SetBrush(resources, "GlassNotchFill", Color.FromArgb(252, 8, 9, 12)); // Crisp obsidian hardware notch
 
-            SetBrush(resources, "TextPrimaryBrush", Color.FromRgb(17, 20, 27));
-            SetBrush(resources, "TextSecondaryBrush", Color.FromRgb(64, 73, 89));
-            SetBrush(resources, "TextMutedBrush", Color.FromRgb(106, 116, 134));
-            SetBrush(resources, "HoverPillFill", Color.FromArgb(24, 15, 20, 30));
-            SetBrush(resources, "PressedPillFill", Color.FromArgb(40, 15, 20, 30));
-            SetBrush(resources, "SubtleControlFill", Color.FromArgb(20, 15, 20, 30));
-            SetBrush(resources, "GlassCardFill", Color.FromArgb(14, 15, 20, 30));
-            SetBrush(resources, "KeycapFill", Color.FromArgb(18, 15, 20, 30));
-            SetBrush(resources, "KeycapBorderBrush", Color.FromArgb(34, 15, 20, 30));
-            SetBrush(resources, "ScrollThumbBrush", Color.FromArgb(48, 20, 26, 36));
-            SetBrush(resources, "ScrollThumbHoverBrush", Color.FromArgb(88, 20, 26, 36));
-            SetBrush(resources, "DividerBrush", Color.FromArgb(26, 15, 20, 30));
-            SetBrush(resources, "SpecularBottomLineBrush", Color.FromArgb(38, 15, 20, 30));
+            SetBrush(resources, "TextPrimaryBrush", Color.FromRgb(18, 20, 24));
+            SetBrush(resources, "TextSecondaryBrush", Color.FromRgb(72, 78, 90));
+            SetBrush(resources, "TextMutedBrush", Color.FromRgb(116, 124, 138));
+            SetBrush(resources, "HoverPillFill", Color.FromArgb(18, 12, 16, 24));
+            SetBrush(resources, "PressedPillFill", Color.FromArgb(32, 12, 16, 24));
+            SetBrush(resources, "SubtleControlFill", Color.FromArgb(14, 12, 16, 24));
+            SetBrush(resources, "GlassCardFill", Color.FromArgb(10, 12, 16, 24));
+            SetBrush(resources, "KeycapFill", Color.FromArgb(14, 12, 16, 24));
+            SetBrush(resources, "KeycapBorderBrush", Color.FromArgb(26, 12, 16, 24));
+            SetBrush(resources, "ScrollThumbBrush", Color.FromArgb(44, 20, 26, 36));
+            SetBrush(resources, "ScrollThumbHoverBrush", Color.FromArgb(80, 20, 26, 36));
+            SetBrush(resources, "DividerBrush", Color.FromArgb(20, 12, 16, 24));
+            SetBrush(resources, "SpecularBottomLineBrush", Color.FromArgb(28, 12, 16, 24));
 
             resources["SpecularRimBrush"] = BuildSpecularRim(
-                Color.FromArgb(ClampByte(190 * rimScale), 255, 255, 255),
-                Color.FromArgb(ClampByte(46 * rimScale), 20, 24, 34),
-                Color.FromArgb(ClampByte(32 * rimScale), 20, 24, 34));
+                Color.FromArgb(ClampByte(46 * rimScale), 12, 16, 24),
+                Color.FromArgb(ClampByte(30 * rimScale), 12, 16, 24),
+                Color.FromArgb(ClampByte(28 * rimScale), 12, 16, 24));
         }
         else
         {
-            byte r = Blend(16, sample.TopAverage.R, 0.16);
-            byte g = Blend(18, sample.TopAverage.G, 0.16);
-            byte b = Blend(24, sample.TopAverage.B, 0.16);
+            byte r = Blend(18, sample.TopAverage.R, 0.10);
+            byte g = Blend(20, sample.TopAverage.G, 0.10);
+            byte b = Blend(25, sample.TopAverage.B, 0.10);
 
             SetBrush(resources, "GlassTopBarFill", Color.FromArgb(topAlpha, r, g, b));
             SetBrush(resources, "GlassCapsuleFill", Color.FromArgb(capsuleAlpha, r, g, b));
             SetBrush(resources, "GlassFlyoutFill", Color.FromArgb(flyoutAlpha, r, g, b));
-            SetBrush(resources, "GlassNotchFill", Color.FromArgb(240, 12, 14, 20));
+            SetBrush(resources, "GlassNotchFill", Color.FromArgb(252, 8, 9, 12));
 
-            SetBrush(resources, "TextPrimaryBrush", Color.FromRgb(245, 247, 250));
-            SetBrush(resources, "TextSecondaryBrush", Color.FromRgb(186, 196, 212));
-            SetBrush(resources, "TextMutedBrush", Color.FromRgb(134, 146, 165));
-            SetBrush(resources, "HoverPillFill", Color.FromArgb(30, 255, 255, 255));
-            SetBrush(resources, "PressedPillFill", Color.FromArgb(48, 255, 255, 255));
-            SetBrush(resources, "SubtleControlFill", Color.FromArgb(22, 255, 255, 255));
-            SetBrush(resources, "GlassCardFill", Color.FromArgb(14, 255, 255, 255));
-            SetBrush(resources, "KeycapFill", Color.FromArgb(22, 255, 255, 255));
-            SetBrush(resources, "KeycapBorderBrush", Color.FromArgb(42, 255, 255, 255));
-            SetBrush(resources, "ScrollThumbBrush", Color.FromArgb(48, 255, 255, 255));
-            SetBrush(resources, "ScrollThumbHoverBrush", Color.FromArgb(86, 255, 255, 255));
-            SetBrush(resources, "DividerBrush", Color.FromArgb(24, 255, 255, 255));
-            SetBrush(resources, "SpecularBottomLineBrush", Color.FromArgb(32, 255, 255, 255));
+            SetBrush(resources, "TextPrimaryBrush", Color.FromRgb(245, 246, 248));
+            SetBrush(resources, "TextSecondaryBrush", Color.FromRgb(182, 190, 204));
+            SetBrush(resources, "TextMutedBrush", Color.FromRgb(126, 136, 152));
+            SetBrush(resources, "HoverPillFill", Color.FromArgb(24, 255, 255, 255));
+            SetBrush(resources, "PressedPillFill", Color.FromArgb(38, 255, 255, 255));
+            SetBrush(resources, "SubtleControlFill", Color.FromArgb(16, 255, 255, 255));
+            SetBrush(resources, "GlassCardFill", Color.FromArgb(11, 255, 255, 255));
+            SetBrush(resources, "KeycapFill", Color.FromArgb(18, 255, 255, 255));
+            SetBrush(resources, "KeycapBorderBrush", Color.FromArgb(32, 255, 255, 255));
+            SetBrush(resources, "ScrollThumbBrush", Color.FromArgb(44, 255, 255, 255));
+            SetBrush(resources, "ScrollThumbHoverBrush", Color.FromArgb(78, 255, 255, 255));
+            SetBrush(resources, "DividerBrush", Color.FromArgb(20, 255, 255, 255));
+            SetBrush(resources, "SpecularBottomLineBrush", Color.FromArgb(24, 255, 255, 255));
 
             resources["SpecularRimBrush"] = BuildSpecularRim(
-                Color.FromArgb(ClampByte(84 * rimScale), 255, 255, 255),
-                Color.FromArgb(ClampByte(28 * rimScale), 255, 255, 255),
-                Color.FromArgb(ClampByte(20 * rimScale), 255, 255, 255));
+                Color.FromArgb(ClampByte(40 * rimScale), 255, 255, 255),
+                Color.FromArgb(ClampByte(24 * rimScale), 255, 255, 255),
+                Color.FromArgb(ClampByte(22 * rimScale), 255, 255, 255));
         }
 
         // Accent color tuned for legibility against glass ground (supports presets + wallpaper adaptive)
@@ -126,16 +126,16 @@ public static class AdaptiveThemeManager
         resources[key] = brush;
     }
 
-    private static LinearGradientBrush BuildSpecularRim(Color topLeft, Color mid, Color bottomRight)
+    private static LinearGradientBrush BuildSpecularRim(Color top, Color mid, Color bottom)
     {
         var lgb = new LinearGradientBrush
         {
             StartPoint = new Point(0, 0),
-            EndPoint = new Point(1, 1)
+            EndPoint = new Point(0, 1)
         };
-        lgb.GradientStops.Add(new GradientStop(topLeft, 0.0));
-        lgb.GradientStops.Add(new GradientStop(mid, 0.48));
-        lgb.GradientStops.Add(new GradientStop(bottomRight, 1.0));
+        lgb.GradientStops.Add(new GradientStop(top, 0.0));
+        lgb.GradientStops.Add(new GradientStop(mid, 0.5));
+        lgb.GradientStops.Add(new GradientStop(bottom, 1.0));
         lgb.Freeze();
         return lgb;
     }

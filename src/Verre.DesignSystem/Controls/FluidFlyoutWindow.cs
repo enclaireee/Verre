@@ -1,24 +1,29 @@
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Shell;
 using Verre.Core.Physics;
 using Verre.DesignSystem.Motion;
 
 namespace Verre.DesignSystem.Controls;
 
 /// <summary>
-/// Base window for all top-bar flyouts (Living Notch expansion, Control Center, Active App menu).
-/// Provides concentric Liquid Rim chrome, interruptible damped-spring entrance/exit, and click-outside dismissal.
+/// Hardware-accelerated macOS-style Menu Bar flyout backed by real Windows 11 DWM Acrylic blur,
+/// native DWMWCP_ROUND rounded corners, crisp 1px architectural hairline rim, and 120Hz spring physics.
 /// </summary>
 public abstract class FluidFlyoutWindow : Window
 {
     private readonly SpringHost _springHost = new();
     private readonly DampedSpring _progressSpring = new(0.0, SpringConfig.FlyoutOpen);
-    private readonly TranslateTransform _translate = new(0, -10);
-    private readonly ScaleTransform _scale = new(0.96, 0.96);
-    private readonly GlassSurface _surface;
+    private readonly TranslateTransform _translate = new(0, -6);
+    private readonly ScaleTransform _scale = new(0.97, 0.97);
+    private readonly Border _rimBorder;
+    private readonly ContentPresenter _contentHost;
     private bool _isClosingAnimated;
     private bool _closeOnDeactivate = true;
+    private Brush? _customSurfaceBrush;
 
     public bool CloseOnDeactivate
     {
@@ -29,28 +34,47 @@ public abstract class FluidFlyoutWindow : Window
     protected FluidFlyoutWindow()
     {
         WindowStyle = WindowStyle.None;
-        AllowsTransparency = true;
+        AllowsTransparency = false;
         Background = Brushes.Transparent;
         Topmost = true;
         ShowInTaskbar = false;
         ResizeMode = ResizeMode.NoResize;
         SizeToContent = SizeToContent.WidthAndHeight;
+        UseLayoutRounding = true;
+
+        WindowChrome.SetWindowChrome(this, new WindowChrome
+        {
+            CaptionHeight = 0,
+            CornerRadius = new CornerRadius(0),
+            GlassFrameThickness = new Thickness(-1),
+            ResizeBorderThickness = new Thickness(0),
+            UseAeroCaptionButtons = false
+        });
 
         var transformGroup = new TransformGroup();
         transformGroup.Children.Add(_scale);
         transformGroup.Children.Add(_translate);
 
-        _surface = new GlassSurface
+        _contentHost = new ContentPresenter
         {
-            CornerRadius = new CornerRadius(16),
-            Padding = new Thickness(12),
-            Margin = new Thickness(16, 4, 16, 22), // Breathing room for soft elevation shadow
             RenderTransform = transformGroup,
-            RenderTransformOrigin = new Point(0.5, 0.0),
-            Opacity = 0
+            RenderTransformOrigin = new Point(0.5, 0.0)
         };
 
-        Content = _surface;
+        _rimBorder = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12),
+            SnapsToDevicePixels = true,
+            Child = _contentHost
+        };
+        _rimBorder.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+        _rimBorder.SetResourceReference(Border.BackgroundProperty, "GlassFlyoutFill");
+
+        Content = _rimBorder;
+
+        SourceInitialized += (_, _) => ApplyNativeBackdrop();
 
         KeyDown += (_, e) =>
         {
@@ -67,32 +91,65 @@ public abstract class FluidFlyoutWindow : Window
 
     protected void SetFlyoutContent(UIElement content, CornerRadius? cornerRadius = null, Thickness? padding = null, Brush? surfaceBrush = null)
     {
-        _surface.Content = content;
-        if (cornerRadius is { } cr) _surface.CornerRadius = cr;
-        if (padding is { } pad) _surface.Padding = pad;
-        if (surfaceBrush is not null) _surface.SurfaceBrush = surfaceBrush;
+        _contentHost.Content = content;
+        if (padding is { } pad) _rimBorder.Padding = pad;
+        if (surfaceBrush is not null)
+        {
+            _customSurfaceBrush = surfaceBrush;
+            _rimBorder.Background = surfaceBrush;
+        }
+        // OS DWMWCP_ROUND natively rounds the outer window edge cleanly at 8px
+        _rimBorder.CornerRadius = new CornerRadius(8);
+    }
+
+    private void ApplyNativeBackdrop()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == 0 || WindowEffectsBridge.Current is null) return;
+
+        WindowEffectsBridge.Current.ApplyToolWindowStyle(hwnd, noActivate: false);
+        WindowEffectsBridge.Current.SetRoundedCorners(hwnd, round: true);
+
+        bool light = AdaptiveThemeManager.IsCurrentlyLight;
+        if (_customSurfaceBrush is not null)
+        {
+            WindowEffectsBridge.Current.EnableAcrylicBlur(hwnd, 224, 10, 12, 16);
+        }
+        else if (light)
+        {
+            WindowEffectsBridge.Current.EnableAcrylicBlur(hwnd, 226, 244, 246, 250);
+            _rimBorder.Background = new SolidColorBrush(Color.FromArgb(62, 248, 250, 255));
+        }
+        else
+        {
+            WindowEffectsBridge.Current.EnableAcrylicBlur(hwnd, 212, 16, 18, 24);
+            _rimBorder.Background = new SolidColorBrush(Color.FromArgb(72, 12, 14, 20));
+        }
     }
 
     public void ShowAnchoredBelow(double anchorCenterX, double topBarBottomY, SpringConfig? openConfig = null)
     {
         _isClosingAnimated = false;
-        UpdateLayout();
-
-        // Show briefly off-opacity so WPF measures ActualWidth accurately
-        Opacity = 1;
+        Opacity = 0.01;
         if (!IsVisible)
             Show();
 
+        ApplyNativeBackdrop();
         UpdateLayout();
 
-        double workWidth = SystemParameters.PrimaryScreenWidth;
+        var mon = WindowEffectsBridge.Current?.GetPrimaryMonitor();
+        double scale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
+        double minLeft = mon is not null ? (mon.BoundsPx.Left / scale) + 6 : 6;
+        double maxRight = mon is not null ? ((mon.BoundsPx.Left + mon.BoundsPx.Width) / scale) - 6 : SystemParameters.PrimaryScreenWidth - 6;
+
         double width = ActualWidth > 0 ? ActualWidth : Width;
-        double left = Math.Clamp(anchorCenterX - (width / 2.0), 4, Math.Max(4, workWidth - width - 4));
+        double left = Math.Clamp(anchorCenterX - (width / 2.0), minLeft, Math.Max(minLeft, maxRight - width));
 
         Left = left;
-        Top = topBarBottomY + 2;
+        Top = topBarBottomY + 4;
         Activate();
 
+        _progressSpring.SnapTo(0.0);
         _springHost.Animate(
             _progressSpring,
             target: 1.0,
@@ -123,10 +180,10 @@ public abstract class FluidFlyoutWindow : Window
 
     private void ApplyProgress(double p)
     {
-        double clamped = Math.Clamp(p, 0.0, 1.06);
-        _surface.Opacity = Math.Clamp(clamped, 0.0, 1.0);
-        _translate.Y = -12.0 * (1.0 - clamped);
-        double s = 0.94 + (0.06 * clamped);
+        double clamped = Math.Clamp(p, 0.0, 1.04);
+        Opacity = Math.Clamp(clamped, 0.0, 1.0);
+        _translate.Y = -8.0 * (1.0 - clamped);
+        double s = 0.965 + (0.035 * clamped);
         _scale.ScaleX = s;
         _scale.ScaleY = s;
     }

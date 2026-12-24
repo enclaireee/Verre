@@ -285,9 +285,9 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         var s = _settingsStore.Current.TopBar;
         AddHeading("Top Bar", "Customizable top bar anchored cleanly to your primary display.");
 
-        AddRow("Visual Style", "Floating Islands uses Waybar/SketchyBar-inspired pills; Frosted Rail spans edge-to-edge.",
+        AddRow("Visual Style", "Frosted Rail is an edge-to-edge macOS menu bar with real Acrylic blur; Floating Islands uses matte pills.",
             MakeSegmented(
-                [("Islands", TopBarVisualStyle.FloatingIslands), ("Rail", TopBarVisualStyle.FrostedRail), ("Bare", TopBarVisualStyle.BareTransparent)],
+                [("macOS Rail", TopBarVisualStyle.FrostedRail), ("Islands", TopBarVisualStyle.FloatingIslands), ("Bare", TopBarVisualStyle.BareTransparent)],
                 s.Style,
                 v => Mutate(c => c.TopBar.Style = v)));
 
@@ -307,8 +307,11 @@ public sealed class SettingsWindow : AcrylicGlassWindow
             MakeSliderWithReadout(6, 18, s.IslandCornerRadiusPx, v => $"{(int)Math.Round(v)} px",
                 v => Mutate(c => c.TopBar.IslandCornerRadiusPx = (int)Math.Round(v))));
 
-        AddRow("Show Battery Percentage", "Display numeric percentage next to the battery glyph.",
+        AddRow("Show Battery Percentage", "Display numeric percentage next to the vector battery glyph.",
             MakeToggle(s.ShowBatteryPercent, v => Mutate(c => c.TopBar.ShowBatteryPercent = v)));
+
+        AddRow("Show Live System Stats Pill", "Display compact CPU/RAM/Network readout in the right menu bar (opens Top Processes on click).",
+            MakeToggle(s.ShowLiveTelemetry, v => Mutate(c => c.TopBar.ShowLiveTelemetry = v)));
 
         AddRow("Reserve Screen Space (AppBar)", "Maximized windows snap cleanly below the top bar instead of hiding under it.",
             MakeToggle(s.ReserveAppBarSpace, v => Mutate(c => c.TopBar.ReserveAppBarSpace = v)));
@@ -318,7 +321,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
 
         AddRow("Clock Format", "Choose a preset or customize in settings.json (standard .NET date format).",
             MakeSegmented(
-                [("Thu, 11:50", "ddd, HH:mm"), ("11:50", "HH:mm"), ("11:50 AM", "h:mm tt")],
+                [("Thu Dec 24 11:50", "ddd MMM d  HH:mm"), ("Thu, 11:50", "ddd, HH:mm"), ("11:50 AM", "h:mm tt")],
                 s.ClockFormat,
                 v => Mutate(c => c.TopBar.ClockFormat = v)));
     }
@@ -326,13 +329,22 @@ public sealed class SettingsWindow : AcrylicGlassWindow
     private void RenderNotchSection()
     {
         var s = _settingsStore.Current.Notch;
-        AddHeading("Living Center Notch", "Universal media controls (SMTC) and timestamped LRCLIB synced lyrics.");
+        AddHeading("Dynamic Island & Notch", "Single-surface spring-morphing macOS notch with Media, Privacy Dots, Smart Drop Shelf, Focus Timer, and Quick Tools.");
 
-        AddRow("Idle Appearance", "How the center island looks when no media is playing.",
+        AddRow("Notch Style", "Mac Notch anchors flush to the top edge with concave ears; Floating Pill hovers like iOS Dynamic Island.",
             MakeSegmented(
-                [("Minimal Pill", NotchIdleMode.MinimalPill), ("Hidden Until Active", NotchIdleMode.HiddenUntilActive)],
+                [("Mac Notch", NotchVisualStyle.MacNotch), ("Floating Pill", NotchVisualStyle.FloatingPill)],
+                s.Style,
+                v => Mutate(c => c.Notch.Style = v)));
+
+        AddRow("Idle Appearance", "How the notch rests when no media, privacy alert, or timer is active.",
+            MakeSegmented(
+                [("Minimal Notch", NotchIdleMode.MinimalPill), ("Hidden Until Active", NotchIdleMode.HiddenUntilActive)],
                 s.IdleMode,
                 v => Mutate(c => c.Notch.IdleMode = v)));
+
+        AddRow("Live Mic & Camera Privacy Dots", "Shows orange/green indicators whenever an app accesses your microphone or webcam, with 1-click Mic Mute.",
+            MakeToggle(s.ShowPrivacyIndicators, v => Mutate(c => c.Notch.ShowPrivacyIndicators = v)));
 
         AddRow("Synced Lyrics (LRCLIB)", "Fetch timestamped .lrc lyrics automatically for the active song.",
             MakeToggle(s.EnableSyncedLyrics, v => Mutate(c => c.Notch.EnableSyncedLyrics = v)));

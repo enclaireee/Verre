@@ -413,11 +413,15 @@ public sealed class Phase2SpotlightAndSnippetTests
         {
             using var store = new JsonSettingsStore(temp);
             var s = store.Current;
-            Assert.Equal(TopBarVisualStyle.FloatingIslands, s.TopBar.Style);
+            Assert.Equal(TopBarVisualStyle.FrostedRail, s.TopBar.Style);
+            Assert.Equal(NotchVisualStyle.MacNotch, s.Notch.Style);
             Assert.Equal(DockVisualStyle.FloatingCapsule, s.Dock.Style);
 
             s.TopBar.IslandCornerRadiusPx = 15;
             s.TopBar.TopMarginPx = 6;
+            s.TopBar.ShowLiveTelemetry = true;
+            s.Notch.Style = NotchVisualStyle.FloatingPill;
+            s.Notch.ShowPrivacyIndicators = false;
             s.Dock.Style = DockVisualStyle.MinimalIcons;
             s.Dock.MagnificationStrength = 1.35;
             s.Dock.ShowLauncherButton = false;
@@ -427,6 +431,9 @@ public sealed class Phase2SpotlightAndSnippetTests
             using var reloaded = new JsonSettingsStore(temp);
             Assert.Equal(15, reloaded.Current.TopBar.IslandCornerRadiusPx);
             Assert.Equal(6, reloaded.Current.TopBar.TopMarginPx);
+            Assert.True(reloaded.Current.TopBar.ShowLiveTelemetry);
+            Assert.Equal(NotchVisualStyle.FloatingPill, reloaded.Current.Notch.Style);
+            Assert.False(reloaded.Current.Notch.ShowPrivacyIndicators);
             Assert.Equal(DockVisualStyle.MinimalIcons, reloaded.Current.Dock.Style);
             Assert.Equal(1.35, reloaded.Current.Dock.MagnificationStrength, precision: 2);
             Assert.False(reloaded.Current.Dock.ShowLauncherButton);
@@ -449,7 +456,7 @@ public sealed class Phase2SpotlightAndSnippetTests
             File.WriteAllText(path, "{ invalid json :::");
             using var store = new JsonSettingsStore(path);
 
-            Assert.Equal(32, store.Current.TopBar.HeightPx);
+            Assert.Equal(30, store.Current.TopBar.HeightPx);
             var backups = Directory.GetFiles(dir, "settings.json.corrupt-*.bak");
             Assert.Single(backups);
         }

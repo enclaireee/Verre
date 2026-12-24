@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Verre.Core.Contracts;
+using Verre.Win32.Native;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
 
@@ -187,6 +189,127 @@ public sealed class SmtcMediaService : IMediaService
     {
         if (_activeSession is null) return;
         try { await _activeSession.TryChangePlaybackPositionAsync(position.Ticks); } catch { }
+    }
+
+    public IReadOnlyList<MediaSessionSummary> GetSessions()
+    {
+        var list = new List<MediaSessionSummary>();
+        if (_manager is null) return list;
+
+        try
+        {
+            var sessions = _manager.GetSessions();
+            string? activeId = _activeSession?.SourceAppUserModelId;
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                var s = sessions[i];
+                string id = s.SourceAppUserModelId ?? $"session-{i}";
+                var playback = s.GetPlaybackInfo();
+                bool playing = playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                bool isActive = _activeSession is not null && string.Equals(id, activeId, StringComparison.OrdinalIgnoreCase);
+
+                string title = isActive ? _current.Title : string.Empty;
+                string artist = isActive ? _current.Artist : string.Empty;
+                if (string.IsNullOrWhiteSpace(title))
+                {
+                    try
+                    {
+                        var task = s.TryGetMediaPropertiesAsync().AsTask();
+                        if (task.Wait(120) && task.Result is { } props)
+                        {
+                            title = props.Title?.Trim() ?? string.Empty;
+                            artist = props.Artist?.Trim() ?? string.Empty;
+                        }
+                    }
+                    catch { }
+                }
+
+                list.Add(new MediaSessionSummary(
+                    Id: id,
+                    AppName: FormatAppName(id),
+                    Title: string.IsNullOrWhiteSpace(title) ? FormatAppName(id) : title,
+                    Artist: artist,
+                    IsPlaying: playing,
+                    IsActive: isActive));
+            }
+        }
+        catch { }
+
+        return list;
+    }
+
+    public async Task SelectSessionAsync(string sessionId)
+    {
+        if (_manager is null || string.IsNullOrWhiteSpace(sessionId)) return;
+        try
+        {
+            var sessions = _manager.GetSessions();
+            var match = sessions.FirstOrDefault(s =>
+                string.Equals(s.SourceAppUserModelId, sessionId, StringComparison.OrdinalIgnoreCase));
+            if (match is not null)
+            {
+                AttachSession(match);
+                await RefreshSnapshotAsync(forceThumb: true);
+            }
+        }
+        catch { }
+    }
+
+    public void FocusActiveMediaApp()
+    {
+        string appId = _current.SourceAppId;
+        if (string.IsNullOrWhiteSpace(appId)) return;
+
+        string hint = FormatAppName(appId).ToLowerInvariant();
+        string rawExe = Path.GetFileNameWithoutExtension(appId).ToLowerInvariant();
+        try
+        {
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (proc.MainWindowHandle == 0) continue;
+                    string pname = proc.ProcessName.ToLowerInvariant();
+                    if (pname.Contains(rawExe) || pname.Contains(hint) ||
+                        (hint == "chrome" && pname == "chrome") ||
+                        (hint == "edge" && pname == "msedge") ||
+                        (hint == "zen" && pname == "zen"))
+                    {
+                        Win32Interop.ForceSetForegroundWindow(proc.MainWindowHandle);
+                        return;
+                    }
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+        }
+        catch { }
+    }
+
+    private static string FormatAppName(string sourceAppId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceAppId)) return "Media";
+        string lower = sourceAppId.ToLowerInvariant();
+        if (lower.Contains("spotify")) return "Spotify";
+        if (lower.Contains("chrome")) return "Chrome";
+        if (lower.Contains("msedge") || lower.Contains("edge")) return "Edge";
+        if (lower.Contains("firefox")) return "Firefox";
+        if (lower.Contains("zen")) return "Zen";
+        if (lower.Contains("applemusic")) return "Apple Music";
+        if (lower.Contains("vlc")) return "VLC";
+        if (lower.Contains("foobar")) return "Foobar2000";
+        if (lower.Contains("tidal")) return "Tidal";
+        if (lower.Contains("youtube")) return "YouTube";
+        if (lower.Contains("discord")) return "Discord";
+
+        string file = Path.GetFileNameWithoutExtension(sourceAppId);
+        int excl = file.IndexOf('!');
+        if (excl > 0) file = file[..excl];
+        int under = file.IndexOf('_');
+        if (under > 0) file = file[..under];
+        string[] segs = file.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        string leaf = segs.Length > 0 ? segs[^1] : file;
+        return string.IsNullOrWhiteSpace(leaf) ? "Media" : char.ToUpperInvariant(leaf[0]) + leaf[1..];
     }
 
     public void Dispose()

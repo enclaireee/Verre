@@ -116,7 +116,8 @@ public partial class App : Application
 
     private async Task InitializeShellAsync(StartupEventArgs e)
     {
-        _services = ServiceRegistration.Build(OpenSettingsWindow, RequestQuit);
+        var shellActions = new AppShellActions(this);
+        _services = ServiceRegistration.Build(shellActions);
 
         var windowEffects = _services.GetRequiredService<IWindowEffectsService>();
         WindowEffectsBridge.Register(windowEffects);
@@ -542,6 +543,38 @@ public partial class App : Application
     }
 
     private void RequestQuit() => Dispatcher.BeginInvoke(() => Shutdown());
+
+    private sealed class AppShellActions(App app) : IShellActions
+    {
+        public void OpenSpotlight() => app.Dispatcher.BeginInvoke(() =>
+        {
+            app._clipboardWindow?.HideIfOpen();
+            app._scratchpad?.HideIfOpen();
+            app._services?.GetService<IClipboardHistoryService>()?.RememberForegroundBeforePopup();
+            app._spotlight?.Toggle();
+        });
+
+        public void OpenClipboard() => app.Dispatcher.BeginInvoke(() =>
+        {
+            app._spotlight?.HideIfOpen();
+            app._scratchpad?.HideIfOpen();
+            app._services?.GetService<IClipboardHistoryService>()?.RememberForegroundBeforePopup();
+            app._clipboardWindow?.Toggle();
+        });
+
+        public void OpenScratchpad() => app.Dispatcher.BeginInvoke(() =>
+        {
+            app._spotlight?.HideIfOpen();
+            app._clipboardWindow?.HideIfOpen();
+            app._scratchpad?.Toggle();
+        });
+
+        public void StartOcrCapture() => app.Dispatcher.BeginInvoke(() => app._captureSuite?.StartOcrCapture());
+        public void StartColorPicker() => app.Dispatcher.BeginInvoke(() => app._captureSuite?.StartColorPicker());
+        public void StartRegionCapture() => app.Dispatcher.BeginInvoke(() => app._captureSuite?.StartRegionCapture());
+        public void OpenSettings() => app.OpenSettingsWindow();
+        public void RequestQuit() => app.RequestQuit();
+    }
 
     protected override void OnExit(ExitEventArgs e)
     {

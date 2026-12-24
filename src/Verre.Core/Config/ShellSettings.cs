@@ -38,6 +38,15 @@ public enum AccentPreset
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
+public enum NotchVisualStyle
+{
+    /// <summary>Authentic MacBook-style obsidian notch anchored flush to the top edge with concave ears.</summary>
+    MacNotch,
+    /// <summary>iOS-style floating Dynamic Island capsule with subtle top margin.</summary>
+    FloatingPill
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
 public enum NotchIdleMode
 {
     /// <summary>Stays as a whisper-quiet tiny glass pill until hovered or media starts playing.</summary>
@@ -89,7 +98,11 @@ public sealed class ShellSettings
         ["active-app"] = true,
         ["workspaces"] = true,
         ["media-notch"] = true,
-        ["control-center"] = true
+        ["telemetry"] = false,
+        ["audio-quick"] = true,
+        ["battery-status"] = true,
+        ["control-center"] = true,
+        ["clock-calendar"] = true
     };
 
     public bool IsWidgetEnabled(string widgetId) =>
@@ -98,21 +111,24 @@ public sealed class ShellSettings
 
 public sealed class TopBarSettings
 {
-    public int HeightPx { get; set; } = 32;
-    public TopBarVisualStyle Style { get; set; } = TopBarVisualStyle.FloatingIslands;
+    public int HeightPx { get; set; } = 30;
+    public TopBarVisualStyle Style { get; set; } = TopBarVisualStyle.FrostedRail;
     public int TopMarginPx { get; set; } = 4;
-    public int HorizontalPaddingPx { get; set; } = 10;
-    public int IslandCornerRadiusPx { get; set; } = 13;
+    public int HorizontalPaddingPx { get; set; } = 8;
+    public int IslandCornerRadiusPx { get; set; } = 12;
     public bool ShowBatteryPercent { get; set; } = true;
+    public bool ShowLiveTelemetry { get; set; } = false;
     public bool ReserveAppBarSpace { get; set; } = true;
     public bool HideOnFullscreen { get; set; } = true;
-    public string ClockFormat { get; set; } = "ddd, HH:mm";
+    public string ClockFormat { get; set; } = "ddd MMM d  HH:mm";
 }
 
 public sealed class NotchSettings
 {
+    public NotchVisualStyle Style { get; set; } = NotchVisualStyle.MacNotch;
     public NotchIdleMode IdleMode { get; set; } = NotchIdleMode.MinimalPill;
     public bool EnableSyncedLyrics { get; set; } = true;
+    public bool ShowPrivacyIndicators { get; set; } = true;
     public bool ExpandOnHover { get; set; } = true;
     public int HoverExpandDelayMs { get; set; } = 140;
 }

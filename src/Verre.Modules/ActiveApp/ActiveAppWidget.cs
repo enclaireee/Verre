@@ -1,38 +1,64 @@
+using System.Diagnostics;
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using Verre.Core.Contracts;
 using Verre.DesignSystem.Controls;
 
 namespace Verre.Modules.ActiveApp;
 
 /// <summary>
-/// Quiet active application label in the Left zone (macOS-style bold app name).
-/// Click reveals genuine Windows-native power actions: Pin Always on Top, Mute App, Minimize, Close.
+/// macOS-style active application cluster in the Left zone: crisp 14px app icon + SemiBold app name.
+/// Click opens a genuine Windows power-user flyout: Window Snapping (Left/Center/Max/Right),
+/// Move to Workspace, Pin Always on Top, Mute App Audio, Open File Location, Minimize, and Close.
 /// </summary>
 public sealed class ActiveAppWidget : ITopBarWidget
 {
     private readonly IForegroundWindowService _foreground;
     private readonly IAudioMixerService _audio;
+    private readonly IWorkspaceService _workspaces;
+    private readonly IIconProvider _icons;
 
     private Button? _button;
+    private Image? _appIcon;
     private TextBlock? _appNameText;
-    private TextBlock? _pinIndicator;
+    private Border? _pinIndicator;
     private ActiveAppFlyout? _flyout;
+    private string? _lastIconPath;
+    private bool _disposed;
 
     public string Id => "active-app";
     public string DisplayName => "Active App Context";
     public TopBarZone Zone => TopBarZone.Left;
     public int Order => 10;
 
-    public ActiveAppWidget(IForegroundWindowService foreground, IAudioMixerService audio)
+    public ActiveAppWidget(
+        IForegroundWindowService foreground,
+        IAudioMixerService audio,
+        IWorkspaceService workspaces,
+        IIconProvider icons)
     {
         _foreground = foreground;
         _audio = audio;
+        _workspaces = workspaces;
+        _icons = icons;
     }
 
     public object CreateView()
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+        _appIcon = new Image
+        {
+            Width = 14,
+            Height = 14,
+            Stretch = Stretch.Uniform,
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        RenderOptions.SetBitmapScalingMode(_appIcon, BitmapScalingMode.HighQuality);
 
         _appNameText = new TextBlock
         {
@@ -40,31 +66,29 @@ public sealed class ActiveAppWidget : ITopBarWidget
             FontWeight = FontWeights.SemiBold,
             FontSize = 12,
             VerticalAlignment = VerticalAlignment.Center,
-            MaxWidth = 180,
+            MaxWidth = 172,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
         _appNameText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
         _appNameText.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
 
-        _pinIndicator = new TextBlock
+        _pinIndicator = new Border
         {
-            Text = "\uE718", // Pin glyph
-            FontSize = 10,
-            Margin = new Thickness(5, 1, 0, 0),
+            Margin = new Thickness(5, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            Visibility = Visibility.Collapsed
+            Visibility = Visibility.Collapsed,
+            Child = VerreIcons.Create(VerreIcons.Pin, 10.5, "AccentBrush")
         };
-        _pinIndicator.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        _pinIndicator.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
 
+        panel.Children.Add(_appIcon);
         panel.Children.Add(_appNameText);
         panel.Children.Add(_pinIndicator);
 
         _button = new Button
         {
             Content = panel,
-            Padding = new Thickness(8, 3, 8, 3),
-            ToolTip = "Active window actions"
+            Padding = new Thickness(7, 3, 7, 3),
+            ToolTip = "Active window actions & snapping"
         };
         _button.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
         _button.Click += (_, _) => ToggleFlyout();
@@ -87,9 +111,25 @@ public sealed class ActiveAppWidget : ITopBarWidget
 
     private void UpdateUi(ActiveAppSnapshot snap)
     {
-        if (_appNameText is null || _pinIndicator is null) return;
+        if (_appNameText is null || _pinIndicator is null || _appIcon is null) return;
         _appNameText.Text = string.IsNullOrWhiteSpace(snap.AppName) ? "Desktop" : snap.AppName;
         _pinIndicator.Visibility = snap.IsAlwaysOnTop ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!string.Equals(snap.ExecutablePath, _lastIconPath, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastIconPath = snap.ExecutablePath;
+            if (!snap.IsDesktopOrShell && !string.IsNullOrWhiteSpace(snap.ExecutablePath))
+            {
+                var bmp = BitmapHelper.FromBytes(_icons.GetAppIconPng(snap.ExecutablePath), decodePixelWidth: 32);
+                _appIcon.Source = bmp;
+                _appIcon.Visibility = bmp is not null ? Visibility.Visible : Visibility.Collapsed;
+            }
+            else
+            {
+                _appIcon.Source = null;
+                _appIcon.Visibility = Visibility.Collapsed;
+            }
+        }
     }
 
     private void ToggleFlyout()
@@ -103,15 +143,13 @@ public sealed class ActiveAppWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        _flyout = new ActiveAppFlyout(_foreground.Current, _foreground, _audio);
+        _flyout = new ActiveAppFlyout(_foreground.Current, _foreground, _audio, _workspaces);
         var screenPt = _button.PointToScreen(new Point(_button.ActualWidth / 2.0, _button.ActualHeight));
         var source = PresentationSource.FromVisual(_button);
         double dpiX = source?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
         double dpiY = source?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
-        _flyout.ShowAnchoredBelow(screenPt.X * dpiX, (screenPt.Y * dpiY) + 4);
+        _flyout.ShowAnchoredBelow((screenPt.X * dpiX) + 52, (screenPt.Y * dpiY) + 4);
     }
-
-    private bool _disposed;
 
     public void Dispose()
     {
@@ -128,18 +166,23 @@ public sealed class ActiveAppWidget : ITopBarWidget
 
     private sealed class ActiveAppFlyout : FluidFlyoutWindow
     {
-        public ActiveAppFlyout(ActiveAppSnapshot snap, IForegroundWindowService foreground, IAudioMixerService audio)
+        public ActiveAppFlyout(
+            ActiveAppSnapshot snap,
+            IForegroundWindowService foreground,
+            IAudioMixerService audio,
+            IWorkspaceService workspaces)
         {
-            var stack = new StackPanel { Width = 216 };
+            var stack = new StackPanel { Width = 248 };
 
             var header = new TextBlock
             {
                 Text = snap.AppName,
                 FontWeight = FontWeights.SemiBold,
                 FontSize = 12.5,
-                Margin = new Thickness(10, 4, 10, 2),
+                Margin = new Thickness(8, 2, 8, 1),
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
+            header.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
             header.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
             stack.Children.Add(header);
 
@@ -149,63 +192,148 @@ public sealed class ActiveAppWidget : ITopBarWidget
                 {
                     Text = snap.WindowTitle,
                     FontSize = 11,
-                    Margin = new Thickness(10, 0, 10, 6),
+                    Margin = new Thickness(8, 0, 8, 6),
                     TextTrimming = TextTrimming.CharacterEllipsis
                 };
                 sub.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
                 stack.Children.Add(sub);
             }
 
-            var div = new Border { Height = 1, Margin = new Thickness(8, 2, 8, 4) };
-            div.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
-            stack.Children.Add(div);
+            // 1-Click Window Snap Bar (Left / Center / Maximize / Right)
+            var snapGrid = new Grid { Margin = new Thickness(4, 2, 4, 6) };
+            (string Icon, string Tip, WindowSnapDirection Dir)[] snaps =
+            [
+                (VerreIcons.SnapLeft, "Snap Left Half", WindowSnapDirection.Left),
+                (VerreIcons.Maximize, "Maximize", WindowSnapDirection.Maximize),
+                (VerreIcons.Crop, "Center Window", WindowSnapDirection.Center),
+                (VerreIcons.SnapRight, "Snap Right Half", WindowSnapDirection.Right)
+            ];
+            for (int i = 0; i < snaps.Length; i++)
+            {
+                if (i > 0) snapGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4) });
+                snapGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var item = snaps[i];
+                var b = new Button
+                {
+                    Content = VerreIcons.Create(item.Icon, 13, "TextPrimaryBrush"),
+                    Padding = new Thickness(0, 6, 0, 6),
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                    ToolTip = item.Tip
+                };
+                b.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
+                b.SetResourceReference(Control.BackgroundProperty, "SubtleControlFill");
+                b.Click += (_, _) =>
+                {
+                    AnimateClose();
+                    workspaces.ActivateWindow(snap.WindowHandle);
+                    workspaces.SnapForegroundWindow(item.Dir);
+                };
+                Grid.SetColumn(b, i * 2);
+                snapGrid.Children.Add(b);
+            }
+            stack.Children.Add(snapGrid);
+
+            // Quick Move to Workspace 1..5
+            var wsRow = new Grid { Margin = new Thickness(4, 0, 4, 6) };
+            wsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            wsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var wsLbl = new TextBlock { Text = "Move to", FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 8, 0) };
+            wsLbl.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            wsRow.Children.Add(wsLbl);
+
+            var wsBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            int curWs = workspaces.GetWorkspaceForWindow(snap.WindowHandle) ?? workspaces.ActiveWorkspace;
+            for (int i = 1; i <= 5; i++)
+            {
+                int targetWs = i;
+                var wb = new Button
+                {
+                    Content = targetWs.ToString(),
+                    Width = 24,
+                    Height = 22,
+                    FontSize = 11,
+                    Padding = new Thickness(0),
+                    Margin = new Thickness(2, 0, 0, 0),
+                    HorizontalContentAlignment = HorizontalAlignment.Center
+                };
+                wb.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
+                wb.SetResourceReference(Control.BackgroundProperty, targetWs == curWs ? "AccentSoftFill" : "SubtleControlFill");
+                wb.Click += (_, _) =>
+                {
+                    workspaces.MoveWindowToWorkspace(snap.WindowHandle, targetWs, follow: false);
+                    AnimateClose();
+                };
+                wsBtns.Children.Add(wb);
+            }
+            Grid.SetColumn(wsBtns, 1);
+            wsRow.Children.Add(wsBtns);
+            stack.Children.Add(wsRow);
+
+            stack.Children.Add(MakeDivider());
 
             stack.Children.Add(MakeAction(
-                "\uE718",
+                VerreIcons.Pin,
                 snap.IsAlwaysOnTop ? "Unpin from Top" : "Pin Always on Top",
                 () => { foreground.ToggleAlwaysOnTop(snap.WindowHandle); AnimateClose(); }));
 
             bool isMuted = audio.IsProcessMuted(snap.ProcessId);
             stack.Children.Add(MakeAction(
-                isMuted ? "\uE767" : "\uE74F",
+                isMuted ? VerreIcons.SpeakerHigh : VerreIcons.SpeakerMute,
                 isMuted ? "Unmute App Audio" : "Mute App Audio",
                 () => { audio.ToggleProcessMute(snap.ProcessId); AnimateClose(); }));
 
+            if (!string.IsNullOrWhiteSpace(snap.ExecutablePath) && File.Exists(snap.ExecutablePath))
+            {
+                stack.Children.Add(MakeAction(
+                    VerreIcons.Folder,
+                    "Reveal App Folder",
+                    () =>
+                    {
+                        try { Process.Start("explorer.exe", $"/select,\"{snap.ExecutablePath}\""); } catch { }
+                        AnimateClose();
+                    }));
+            }
+
             stack.Children.Add(MakeAction(
-                "\uE921",
+                VerreIcons.ChevronRight,
                 "Minimize",
                 () => { foreground.MinimizeWindow(snap.WindowHandle); AnimateClose(); }));
 
             stack.Children.Add(MakeAction(
-                "\uE8BB",
+                VerreIcons.Close,
                 "Close Window",
                 () => { foreground.CloseWindow(snap.WindowHandle); AnimateClose(); },
                 danger: true));
 
-            SetFlyoutContent(stack, new CornerRadius(14), new Thickness(6));
+            SetFlyoutContent(stack, padding: new Thickness(8));
         }
 
-        private static Button MakeAction(string glyph, string text, Action click, bool danger = false)
+        private static Button MakeAction(string iconPath, string text, Action click, bool danger = false)
         {
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            var icon = new TextBlock { Text = glyph, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
-            icon.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-            icon.SetResourceReference(TextBlock.ForegroundProperty, danger ? "StateDangerBrush" : "TextSecondaryBrush");
-
-            var lbl = new TextBlock { Text = text, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+            var icon = VerreIcons.Create(iconPath, 12.5, danger ? "StateDangerBrush" : "TextSecondaryBrush");
+            var lbl = new TextBlock { Text = text, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
             lbl.SetResourceReference(TextBlock.ForegroundProperty, danger ? "StateDangerBrush" : "TextPrimaryBrush");
             Grid.SetColumn(lbl, 1);
 
             grid.Children.Add(icon);
             grid.Children.Add(lbl);
 
-            var btn = new Button { Content = grid };
+            var btn = new Button { Content = grid, Padding = new Thickness(8, 6, 8, 6) };
             btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
             btn.Click += (_, _) => click();
             return btn;
+        }
+
+        private static Border MakeDivider()
+        {
+            var b = new Border { Height = 1, Margin = new Thickness(6, 4, 6, 4) };
+            b.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+            return b;
         }
     }
 }

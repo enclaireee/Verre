@@ -17,14 +17,14 @@
           "type": "integer",
           "minimum": 26,
           "maximum": 48,
-          "default": 32,
+          "default": 30,
           "description": "Height of the top bar in device-independent pixels (26-48)."
         },
         "style": {
           "type": "string",
-          "enum": ["FloatingIslands", "FrostedRail", "BareTransparent"],
-          "default": "FloatingIslands",
-          "description": "FloatingIslands = SketchyBar/Waybar-inspired floating glass pills. FrostedRail = full-width Acrylic blur rail. BareTransparent = completely transparent rail with floating icons/text."
+          "enum": ["FrostedRail", "FloatingIslands", "BareTransparent"],
+          "default": "FrostedRail",
+          "description": "FrostedRail = authentic macOS edge-to-edge real Acrylic blur menu bar. FloatingIslands = matte pills. BareTransparent = floating icons/text."
         },
         "topMarginPx": {
           "type": "integer",
@@ -52,6 +52,11 @@
           "default": true,
           "description": "Display numeric battery percentage beside the battery icon."
         },
+        "showLiveTelemetry": {
+          "type": "boolean",
+          "default": false,
+          "description": "Display an optional compact CPU/RAM/Network stats pill in the right menu bar."
+        },
         "reserveAppBarSpace": {
           "type": "boolean",
           "default": true,
@@ -71,18 +76,29 @@
     },
     "notch": {
       "type": "object",
-      "description": "Living Center Notch (SMTC media controls + LRCLIB synced lyrics).",
+      "description": "Single-surface spring-morphing macOS Notch & Dynamic Island (Media, Privacy Indicators, Smart Drop Shelf, Focus Timer, Quick Tools).",
       "properties": {
+        "style": {
+          "type": "string",
+          "enum": ["MacNotch", "FloatingPill"],
+          "default": "MacNotch",
+          "description": "MacNotch anchors flush to the top screen edge with concave ears; FloatingPill floats like iOS Dynamic Island."
+        },
         "idleMode": {
           "type": "string",
           "enum": ["MinimalPill", "HiddenUntilActive"],
           "default": "MinimalPill",
-          "description": "Appearance when no media is playing. MinimalPill shows a calm tiny dot pill; HiddenUntilActive fades it nearly invisible until hovered or playing."
+          "description": "Appearance when no media, privacy alert, or timer is active."
         },
         "enableSyncedLyrics": {
           "type": "boolean",
           "default": true,
           "description": "Automatically fetch timestamped synced lyrics from LRCLIB for the active track."
+        },
+        "showPrivacyIndicators": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show live orange/green dots when an app accesses your microphone or camera, with 1-click mic mute."
         },
         "expandOnHover": {
           "type": "boolean",
@@ -352,11 +368,15 @@
       "description": "Enable or disable individual modular Top Bar widgets by ID.",
       "additionalProperties": { "type": "boolean" },
       "properties": {
-        "system-menu": { "type": "boolean", "default": true, "description": "Top-left Verre prism menu." },
-        "active-app": { "type": "boolean", "default": true, "description": "Foreground app title + quick actions flyout." },
-        "workspaces": { "type": "boolean", "default": true, "description": "Windows 11 Virtual Desktop dot switcher." },
-        "media-notch": { "type": "boolean", "default": true, "description": "Living center media & synced lyrics notch." },
-        "control-center": { "type": "boolean", "default": true, "description": "Right-side status tray + Control Center flyout." }
+        "system-menu": { "type": "boolean", "default": true, "description": "Top-left Verre system menu." },
+        "active-app": { "type": "boolean", "default": true, "description": "Foreground app icon + title + window snapping & quick actions flyout." },
+        "workspaces": { "type": "boolean", "default": true, "description": "Minimal Cloak Workspace switcher." },
+        "media-notch": { "type": "boolean", "default": true, "description": "Single-surface morphing macOS Notch & Dynamic Island." },
+        "telemetry": { "type": "boolean", "default": false, "description": "Optional compact live CPU/RAM/Net pill + Top Processes flyout." },
+        "audio-quick": { "type": "boolean", "default": true, "description": "Dedicated Sound icon (scroll volume, middle-click mute, right-click cycle output) + WASAPI App Mixer." },
+        "battery-status": { "type": "boolean", "default": true, "description": "Vector Battery indicator + Power Mode & Keep Awake flyout." },
+        "control-center": { "type": "boolean", "default": true, "description": "Wi-Fi & macOS Control Center toggles + Display Brightness + Quick Utilities." },
+        "clock-calendar": { "type": "boolean", "default": true, "description": "Dedicated tabular Date & Clock + interactive Calendar, Quick Timer, and World Clock flyout." }
       }
     }
   }

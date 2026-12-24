@@ -193,8 +193,7 @@ public sealed class SecondaryTopBarWindow : Window
         {
             _railBackground.Visibility = Visibility.Visible;
             _railBackground.Height = barH;
-            _railSheen.Visibility = Visibility.Visible;
-            _railSheen.Height = barH;
+            _railSheen.Visibility = Visibility.Collapsed;
             _bottomSpecularLine.Visibility = Visibility.Visible;
 
             ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _wsLabel, enabled: false, 0, barH, isLight);
@@ -212,8 +211,9 @@ public sealed class SecondaryTopBarWindow : Window
             _lastBlurKey = blurKey;
             if (bar.Style == TopBarVisualStyle.FrostedRail)
             {
-                byte tint = isLight ? (byte)236 : (byte)16;
-                Win32Interop.EnableAcrylicBlur(hwnd, 118, tint, tint, (byte)Math.Min(255, tint + 6));
+                byte tint = isLight ? (byte)242 : (byte)16;
+                byte alpha = isLight ? (byte)168 : (byte)152;
+                Win32Interop.EnableAcrylicBlur(hwnd, alpha, tint, tint, (byte)Math.Min(255, tint + 5));
             }
             else
             {
@@ -303,10 +303,8 @@ public sealed class SecondaryTopBarWindow : Window
 
             glassLayer.CornerRadius = cr;
             glassLayer.Visibility = Visibility.Visible;
-            grainLayer.CornerRadius = cr;
-            grainLayer.Visibility = Visibility.Visible;
-            sheenLayer.CornerRadius = cr;
-            sheenLayer.Visibility = Visibility.Visible;
+            grainLayer.Visibility = Visibility.Collapsed;
+            sheenLayer.Visibility = Visibility.Collapsed;
             rimLayer.CornerRadius = cr;
             rimLayer.Visibility = Visibility.Visible;
             label.Margin = new Thickness(10, 0, 10, 0);

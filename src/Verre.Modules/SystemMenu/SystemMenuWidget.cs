@@ -10,19 +10,19 @@ using Verre.DesignSystem.Controls;
 namespace Verre.Modules.SystemMenu;
 
 /// <summary>
-/// Minimal geometric Verre emblem on the far left of the top bar.
-/// Provides instant access to Taskbar safety restore, visual style toggles, settings.json, and power controls.
+/// Minimal macOS-style Verre System Menu on the far left of the Top Bar.
+/// Surfaces Verre's daily Super Utilities, clean notch/bar toggles, safe taskbar control, and system power actions.
 /// </summary>
 public sealed class SystemMenuWidget : ITopBarWidget
 {
     private readonly ISettingsStore _settingsStore;
     private readonly ITaskbarGuard _taskbarGuard;
     private readonly ISystemStatusService _systemStatus;
-    private readonly Action _openSettings;
-    private readonly Action _requestQuit;
+    private readonly IShellActions _actions;
 
     private Button? _triggerButton;
     private SystemMenuFlyout? _flyout;
+    private bool _disposed;
 
     public string Id => "system-menu";
     public string DisplayName => "Verre System Menu";
@@ -33,19 +33,16 @@ public sealed class SystemMenuWidget : ITopBarWidget
         ISettingsStore settingsStore,
         ITaskbarGuard taskbarGuard,
         ISystemStatusService systemStatus,
-        Action openSettings,
-        Action requestQuit)
+        IShellActions actions)
     {
         _settingsStore = settingsStore;
         _taskbarGuard = taskbarGuard;
         _systemStatus = systemStatus;
-        _openSettings = openSettings;
-        _requestQuit = requestQuit;
+        _actions = actions;
     }
 
     public object CreateView()
     {
-        // Minimal crisp geometric glass prism glyph (12x12 vector path)
         var glyph = new System.Windows.Shapes.Path
         {
             Data = Geometry.Parse("M 6,0.8 L 11.2,6 L 6,11.2 L 0.8,6 Z M 6,3.2 L 8.8,6 L 6,8.8 L 3.2,6 Z"),
@@ -58,7 +55,7 @@ public sealed class SystemMenuWidget : ITopBarWidget
         _triggerButton = new Button
         {
             Content = glyph,
-            Padding = new Thickness(9, 4, 9, 4),
+            Padding = new Thickness(8, 4, 8, 4),
             ToolTip = "Verre Menu"
         };
         _triggerButton.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
@@ -77,17 +74,15 @@ public sealed class SystemMenuWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        _flyout = new SystemMenuFlyout(_settingsStore, _taskbarGuard, _systemStatus, _openSettings, _requestQuit);
+        _flyout = new SystemMenuFlyout(_settingsStore, _taskbarGuard, _systemStatus, _actions);
         var screenPt = _triggerButton.PointToScreen(new Point(_triggerButton.ActualWidth / 2.0, _triggerButton.ActualHeight));
         var source = PresentationSource.FromVisual(_triggerButton);
         double dpiX = source?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
         double dpiY = source?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
-        _flyout.ShowAnchoredBelow((screenPt.X * dpiX) + 84, (screenPt.Y * dpiY) + 4);
+        _flyout.ShowAnchoredBelow((screenPt.X * dpiX) + 98, (screenPt.Y * dpiY) + 4);
     }
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-
-    private bool _disposed;
 
     public void Dispose()
     {
@@ -107,24 +102,62 @@ public sealed class SystemMenuWidget : ITopBarWidget
             ISettingsStore settingsStore,
             ITaskbarGuard taskbarGuard,
             ISystemStatusService systemStatus,
-            Action openSettings,
-            Action requestQuit)
+            IShellActions actions)
         {
-            var stack = new StackPanel { Width = 228 };
+            var stack = new StackPanel { Width = 236 };
             var cur = settingsStore.Current;
 
+            stack.Children.Add(MakeRow(VerreIcons.Sparkles, "Verre Settings…", "Ctrl+,", () => { AnimateClose(); actions.OpenSettings(); }));
+            stack.Children.Add(MakeDivider());
+
+            // Daily Super Utilities (immediately discoverable!)
+            stack.Children.Add(MakeRow(VerreIcons.Search, "Spotlight Search", "Alt+Space", () => { AnimateClose(); actions.OpenSpotlight(); }));
+            stack.Children.Add(MakeRow(VerreIcons.Clipboard, "Clipboard History", "Alt+V", () => { AnimateClose(); actions.OpenClipboard(); }));
+            stack.Children.Add(MakeRow(VerreIcons.Note, "Quick Scratchpad", "Alt+N", () => { AnimateClose(); actions.OpenScratchpad(); }));
+            stack.Children.Add(MakeRow(VerreIcons.ScanText, "Screen Text OCR", "Alt+Shift+O", () => { AnimateClose(); actions.StartOcrCapture(); }));
+            stack.Children.Add(MakeRow(VerreIcons.Pipette, "Color Picker", "Alt+Shift+C", () => { AnimateClose(); actions.StartColorPicker(); }));
+
+            stack.Children.Add(MakeDivider());
+
+            // Shell Appearance & Safety
             stack.Children.Add(MakeRow(
-                "\uE713",
-                "Settings…",
+                VerreIcons.Cpu,
+                cur.TopBar.ShowLiveTelemetry ? "Hide Live Stats Pill" : "Show Live Stats Pill",
+                string.Empty,
                 () =>
                 {
+                    cur.TopBar.ShowLiveTelemetry = !cur.TopBar.ShowLiveTelemetry;
+                    settingsStore.Save(cur);
                     AnimateClose();
-                    openSettings();
                 }));
 
             stack.Children.Add(MakeRow(
-                "\uE943",
+                VerreIcons.SnapLeft,
+                $"Notch: {(cur.Notch.Style == NotchVisualStyle.MacNotch ? "Mac Notch" : "Floating Pill")}",
+                string.Empty,
+                () =>
+                {
+                    cur.Notch.Style = cur.Notch.Style == NotchVisualStyle.MacNotch
+                        ? NotchVisualStyle.FloatingPill
+                        : NotchVisualStyle.MacNotch;
+                    settingsStore.Save(cur);
+                    AnimateClose();
+                }));
+
+            stack.Children.Add(MakeRow(
+                VerreIcons.Maximize,
+                taskbarGuard.IsNativeTaskbarHidden ? "Restore Windows Taskbar" : "Hide Windows Taskbar",
+                string.Empty,
+                () =>
+                {
+                    taskbarGuard.ToggleNativeTaskbar();
+                    AnimateClose();
+                }));
+
+            stack.Children.Add(MakeRow(
+                VerreIcons.FileDoc,
                 "Edit settings.json",
+                string.Empty,
                 () =>
                 {
                     try { Process.Start(new ProcessStartInfo(settingsStore.SettingsFilePath) { UseShellExecute = true }); } catch { }
@@ -133,109 +166,26 @@ public sealed class SystemMenuWidget : ITopBarWidget
 
             stack.Children.Add(MakeDivider());
 
-            stack.Children.Add(MakeRow(
-                "\uE7F4",
-                taskbarGuard.IsNativeTaskbarHidden ? "Restore Windows Taskbar" : "Hide Windows Taskbar",
-                () =>
-                {
-                    taskbarGuard.ToggleNativeTaskbar();
-                    AnimateClose();
-                }));
+            stack.Children.Add(MakeRow(VerreIcons.Moon, "Sleep", string.Empty, () => { AnimateClose(); systemStatus.TriggerSleep(); }));
+            stack.Children.Add(MakeRow(VerreIcons.Pin, "Lock Screen", "Win+L", () => { AnimateClose(); systemStatus.TriggerLock(); }));
+            stack.Children.Add(MakeRow(VerreIcons.Close, "Quit Verre", string.Empty, () => { AnimateClose(); actions.RequestQuit(); }, isDanger: true));
 
-            stack.Children.Add(MakeRow(
-                "\uE771",
-                $"Top Bar: {NextTopBarLabel(cur.TopBar.Style)}",
-                () =>
-                {
-                    cur.TopBar.Style = cur.TopBar.Style switch
-                    {
-                        TopBarVisualStyle.FloatingIslands => TopBarVisualStyle.FrostedRail,
-                        TopBarVisualStyle.FrostedRail => TopBarVisualStyle.BareTransparent,
-                        _ => TopBarVisualStyle.FloatingIslands
-                    };
-                    settingsStore.Save(cur);
-                    AnimateClose();
-                }));
-
-            stack.Children.Add(MakeRow(
-                "\uE737",
-                $"Dock Style: {DockStyleLabel(cur.Dock.Style)}",
-                () =>
-                {
-                    cur.Dock.Style = cur.Dock.Style switch
-                    {
-                        DockVisualStyle.FloatingCapsule => DockVisualStyle.DockedGlass,
-                        DockVisualStyle.DockedGlass => DockVisualStyle.MinimalIcons,
-                        _ => DockVisualStyle.FloatingCapsule
-                    };
-                    settingsStore.Save(cur);
-                    AnimateClose();
-                }));
-
-            stack.Children.Add(MakeRow(
-                "\uE90C",
-                $"Dock: {CycleDockLabel(cur.Dock.VisibilityMode)}",
-                () =>
-                {
-                    cur.Dock.VisibilityMode = cur.Dock.VisibilityMode switch
-                    {
-                        DockVisibilityMode.SmartDodge => DockVisibilityMode.AlwaysVisible,
-                        DockVisibilityMode.AlwaysVisible => DockVisibilityMode.AlwaysAutoHide,
-                        _ => DockVisibilityMode.SmartDodge
-                    };
-                    settingsStore.Save(cur);
-                    AnimateClose();
-                }));
-
-            stack.Children.Add(MakeDivider());
-
-            stack.Children.Add(MakeRow("\uE72E", "Lock PC", () => { AnimateClose(); systemStatus.TriggerLock(); }));
-            stack.Children.Add(MakeRow("\uE708", "Sleep", () => { AnimateClose(); systemStatus.TriggerSleep(); }));
-            stack.Children.Add(MakeRow("\uE7E8", "Quit Verre (Restore Taskbar)", () => { AnimateClose(); requestQuit(); }, isDanger: true));
-
-            SetFlyoutContent(stack, new CornerRadius(14), new Thickness(6));
+            SetFlyoutContent(stack, padding: new Thickness(6));
         }
 
-        private static string NextTopBarLabel(TopBarVisualStyle style) => style switch
-        {
-            TopBarVisualStyle.FloatingIslands => "Floating Islands",
-            TopBarVisualStyle.FrostedRail => "Frosted Rail",
-            _ => "Bare"
-        };
-
-        private static string DockStyleLabel(DockVisualStyle style) => style switch
-        {
-            DockVisualStyle.FloatingCapsule => "Capsule",
-            DockVisualStyle.DockedGlass => "Docked Shelf",
-            _ => "Minimal Icons"
-        };
-
-        private static string CycleDockLabel(DockVisibilityMode mode) => mode switch
-        {
-            DockVisibilityMode.SmartDodge => "Smart Dodge",
-            DockVisibilityMode.AlwaysVisible => "Always Visible",
-            _ => "Auto-Hide"
-        };
-
-        private static Button MakeRow(string glyph, string label, Action onClick, bool isDanger = false)
+        private static Button MakeRow(string iconPath, string label, string shortcut, Action onClick, bool isDanger = false)
         {
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var icon = new TextBlock
-            {
-                Text = glyph,
-                FontSize = 13,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            icon.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-            icon.SetResourceReference(TextBlock.ForegroundProperty, isDanger ? "StateDangerBrush" : "TextSecondaryBrush");
+            var icon = VerreIcons.Create(iconPath, 12.5, isDanger ? "StateDangerBrush" : "TextSecondaryBrush");
 
             var text = new TextBlock
             {
                 Text = label,
-                FontSize = 12.5,
+                FontSize = 12,
                 VerticalAlignment = VerticalAlignment.Center
             };
             text.SetResourceReference(TextBlock.ForegroundProperty, isDanger ? "StateDangerBrush" : "TextPrimaryBrush");
@@ -244,7 +194,26 @@ public sealed class SystemMenuWidget : ITopBarWidget
             grid.Children.Add(icon);
             grid.Children.Add(text);
 
-            var btn = new Button { Content = grid };
+            if (!string.IsNullOrEmpty(shortcut))
+            {
+                var sc = new TextBlock
+                {
+                    Text = shortcut,
+                    FontSize = 10.5,
+                    Margin = new Thickness(8, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                sc.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+                Grid.SetColumn(sc, 2);
+                grid.Children.Add(sc);
+            }
+
+            var btn = new Button
+            {
+                Content = grid,
+                Padding = new Thickness(8, 6, 8, 6),
+                HorizontalContentAlignment = HorizontalAlignment.Stretch
+            };
             btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
             btn.Click += (_, _) => onClick();
             return btn;
@@ -252,7 +221,7 @@ public sealed class SystemMenuWidget : ITopBarWidget
 
         private static Border MakeDivider()
         {
-            var b = new Border { Height = 1, Margin = new Thickness(8, 5, 8, 5) };
+            var b = new Border { Height = 1, Margin = new Thickness(8, 4, 8, 4) };
             b.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
             return b;
         }

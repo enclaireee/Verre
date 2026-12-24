@@ -22,6 +22,14 @@ public sealed record MediaSnapshot(
             : Position;
 }
 
+public sealed record MediaSessionSummary(
+    string Id,
+    string AppName,
+    string Title,
+    string Artist,
+    bool IsPlaying,
+    bool IsActive);
+
 public interface IMediaService : IDisposable
 {
     MediaSnapshot Current { get; }
@@ -31,6 +39,9 @@ public interface IMediaService : IDisposable
     Task NextAsync();
     Task PreviousAsync();
     Task SeekAsync(TimeSpan position);
+    IReadOnlyList<MediaSessionSummary> GetSessions();
+    Task SelectSessionAsync(string sessionId);
+    void FocusActiveMediaApp();
 }
 
 public sealed record AudioSessionInfo(
@@ -67,6 +78,13 @@ public interface IBrightnessService
     bool SetBrightness(int percent0To100);
 }
 
+public enum WindowsPowerMode
+{
+    Efficiency,
+    Balanced,
+    Performance
+}
+
 public sealed record SystemToggleSnapshot(
     bool WifiAvailable,
     bool WifiEnabled,
@@ -76,7 +94,10 @@ public sealed record SystemToggleSnapshot(
     int BatteryPercent,
     bool IsCharging,
     bool NightLightEnabled,
-    bool DoNotDisturbEnabled);
+    bool DoNotDisturbEnabled,
+    int BatterySecondsRemaining = -1,
+    string WifiSsid = "",
+    WindowsPowerMode PowerMode = WindowsPowerMode.Balanced);
 
 public interface ISystemStatusService : IDisposable
 {
@@ -85,12 +106,44 @@ public interface ISystemStatusService : IDisposable
     Task RefreshAsync();
     Task ToggleWifiAsync();
     Task ToggleBluetoothAsync();
+    bool SetPowerMode(WindowsPowerMode mode);
     void OpenWindowsNetworkSettings();
     void OpenWindowsBluetoothSettings();
     void OpenWindowsDisplaySettings();
     void TriggerSleep();
     void TriggerLock();
     void TriggerRestartPrompt();
+}
+
+public sealed record PrivacyStatusSnapshot(
+    bool IsMicInUse,
+    string? MicAppName,
+    bool IsCameraInUse,
+    string? CameraAppName,
+    bool IsMicMuted)
+{
+    public static PrivacyStatusSnapshot Empty { get; } = new(false, null, false, null, false);
+}
+
+public interface IPrivacyMonitorService : IDisposable
+{
+    PrivacyStatusSnapshot Current { get; }
+    event EventHandler<PrivacyStatusSnapshot>? StatusChanged;
+    void Start();
+    void ToggleMicMute();
+    void Refresh();
+}
+
+public interface IShellActions
+{
+    void OpenSpotlight();
+    void OpenClipboard();
+    void OpenScratchpad();
+    void StartOcrCapture();
+    void StartColorPicker();
+    void StartRegionCapture();
+    void OpenSettings();
+    void RequestQuit();
 }
 
 public sealed record ActiveAppSnapshot(
