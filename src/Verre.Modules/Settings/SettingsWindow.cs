@@ -503,7 +503,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
     private void RenderDockSection()
     {
         var s = _settingsStore.Current.Dock;
-        AddHeading("Bottom Dock", "Zero-lag GPU-composited dock with smooth wave physics and gliding tooltips.");
+        AddHeading("Bottom Dock", "120Hz fluid dock with cosine wave physics, neighbor push-away, drag-to-reorder, and glass menus.");
 
         AddRow("Enable Bottom Dock", "Show Verre's floating app dock at the bottom of your screen.",
             MakeToggle(s.Enabled, v => Mutate(c => c.Dock.Enabled = v)));
@@ -536,11 +536,11 @@ public sealed class SettingsWindow : AcrylicGlassWindow
             MakeSliderWithReadout(0, 28, s.BottomMarginPx, v => $"{(int)Math.Round(v)} px",
                 v => Mutate(c => c.Dock.BottomMarginPx = (int)Math.Round(v))));
 
-        AddRow("Hover Wave Magnification", "Smooth Gaussian pop-out wave without clipping or shifting neighboring icons.",
+        AddRow("Hover Wave Magnification", "Smooth macOS-style raised-cosine wave that gently spreads neighboring icons and breathes the glass capsule.",
             MakeToggle(s.EnableHoverMagnification, v => Mutate(c => c.Dock.EnableHoverMagnification = v)));
 
-        AddRow("Magnification Strength", "Peak hover zoom factor (default 1.28x).",
-            MakeSliderWithReadout(105, 145, s.MagnificationStrength * 100.0, v => $"{(v / 100.0):0.00}×",
+        AddRow("Magnification Strength", "Peak hover zoom factor (default 1.28×; drag pinned icons directly on the dock to reorder).",
+            MakeSliderWithReadout(105, 155, s.MagnificationStrength * 100.0, v => $"{(v / 100.0):0.00}×",
                 v => Mutate(c => c.Dock.MagnificationStrength = Math.Round(v / 100.0, 2))));
 
         AddRow("Show Spotlight Search Icon", "Adds a quick Search button on the left side of the dock.",

@@ -1,6 +1,7 @@
 using Verre.Core.Clipboard;
 using Verre.Core.Config;
 using Verre.Core.Contracts;
+using Verre.Core.Dock;
 using Verre.Core.Focus;
 using Verre.Core.Lyrics;
 using Verre.Core.Physics;
@@ -534,5 +535,90 @@ public sealed class Phase2SpotlightAndSnippetTests
 
         Assert.True(spring.IsSettled);
         Assert.Equal(120.0, spring.Value);
+    }
+}
+
+public sealed class DockPhysicsEngineTests
+{
+    [Fact]
+    public void ComputeLayout_AtRest_IsSymmetricAndCenteredAroundZero()
+    {
+        var slots = Enumerable.Repeat(new DockSlotInput(46.0, IsInteractive: true), 5).ToArray();
+        var frame = DockPhysicsEngine.ComputeLayout(
+            slots, iconSize: 38, itemSpacing: 8, horizontalPadding: 12,
+            cursorXFromCenter: double.NaN, hoverStrength01: 0.0, magnificationStrength: 1.32);
+
+        Assert.Equal(230.0, frame.RestingTotalWidth, precision: 3);
+        Assert.Equal(230.0, frame.ExpandedTotalWidth, precision: 3);
+        Assert.Equal(254.0, frame.CapsuleWidth, precision: 3);
+        Assert.Equal(-127.0, frame.CapsuleLeft, precision: 3);
+        Assert.Equal(-1, frame.HoveredSlotIndex);
+
+        // Middle icon is centered at 0.0; outer icons are perfectly symmetric
+        Assert.Equal(0.0, frame.Slots[2].CenterX, precision: 3);
+        Assert.Equal(-frame.Slots[4].CenterX, frame.Slots[0].CenterX, precision: 3);
+        Assert.All(frame.Slots, s => Assert.Equal(1.0, s.Scale, precision: 3));
+    }
+
+    [Fact]
+    public void ComputeLayout_HoveringCenter_MagnifiesPushesNeighborsApartAndExpandsCapsule()
+    {
+        var slots = Enumerable.Repeat(new DockSlotInput(46.0, IsInteractive: true), 7).ToArray();
+        var rest = DockPhysicsEngine.ComputeLayout(
+            slots, iconSize: 38, itemSpacing: 8, horizontalPadding: 12,
+            cursorXFromCenter: double.NaN, hoverStrength01: 0.0, magnificationStrength: 1.35);
+
+        var hovered = DockPhysicsEngine.ComputeLayout(
+            slots, iconSize: 38, itemSpacing: 8, horizontalPadding: 12,
+            cursorXFromCenter: 0.0, hoverStrength01: 1.0, magnificationStrength: 1.35);
+
+        Assert.Equal(3, hovered.HoveredSlotIndex);
+        Assert.Equal(1.35, hovered.Slots[3].Scale, precision: 3);
+        Assert.True(hovered.Slots[3].LiftY < -4.0);
+
+        // Neighbors also scale smoothly on the raised-cosine bell and are pushed outward (zero overlap!)
+        Assert.InRange(hovered.Slots[2].Scale, 1.05, 1.34);
+        Assert.Equal(hovered.Slots[2].Scale, hovered.Slots[4].Scale, precision: 4);
+        Assert.True(hovered.Slots[2].CenterX < rest.Slots[2].CenterX);
+        Assert.True(hovered.Slots[4].CenterX > rest.Slots[4].CenterX);
+
+        // Capsule expands symmetrically to cradle all enlarged icons
+        Assert.True(hovered.CapsuleWidth > rest.CapsuleWidth + 15.0);
+        Assert.Equal(-hovered.CapsuleWidth / 2.0, hovered.CapsuleLeft, precision: 3);
+
+        // Adjacent icons never collide (distance between centers >= sum of half-effective-widths)
+        for (int i = 0; i < hovered.Slots.Length - 1; i++)
+        {
+            double gap = hovered.Slots[i + 1].CenterX - hovered.Slots[i].CenterX;
+            double minRequired = (hovered.Slots[i].EffectiveWidth + hovered.Slots[i + 1].EffectiveWidth) / 2.0;
+            Assert.True(gap >= minRequired - 0.001);
+        }
+    }
+
+    [Fact]
+    public void EvaluateLaunchBounce_ProducesTwoDecayingHopsAndCompletesCleanly()
+    {
+        var start = DockPhysicsEngine.EvaluateLaunchBounce(0.0, peakHeightDip: 18.0);
+        var hop1Peak = DockPhysicsEngine.EvaluateLaunchBounce(0.17, peakHeightDip: 18.0);
+        var hop2Peak = DockPhysicsEngine.EvaluateLaunchBounce(0.34 + 0.13, peakHeightDip: 18.0);
+        var end = DockPhysicsEngine.EvaluateLaunchBounce(1.0, peakHeightDip: 18.0);
+
+        Assert.False(start.IsComplete);
+        Assert.Equal(0.0, start.OffsetY, precision: 3);
+        Assert.Equal(-18.0, hop1Peak.OffsetY, precision: 2);
+        Assert.InRange(hop2Peak.OffsetY, -9.5, -8.0); // Second hop decays to ~48%
+        Assert.True(end.IsComplete);
+        Assert.Equal(0.0, end.OffsetY, precision: 3);
+        Assert.Equal(1.0, end.ScaleX, precision: 3);
+        Assert.Equal(1.0, end.ScaleY, precision: 3);
+    }
+
+    [Fact]
+    public void ComputeReorderIndex_PicksNearestPinnedSlotCleanly()
+    {
+        double[] centers = [-92.0, -46.0, 0.0, 46.0, 92.0];
+        Assert.Equal(0, DockPhysicsEngine.ComputeReorderIndex(-120.0, centers, 2));
+        Assert.Equal(1, DockPhysicsEngine.ComputeReorderIndex(-40.0, centers, 2));
+        Assert.Equal(4, DockPhysicsEngine.ComputeReorderIndex(85.0, centers, 1));
     }
 }

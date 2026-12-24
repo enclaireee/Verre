@@ -1,32 +1,55 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using Verre.Core.Config;
 using Verre.Core.Contracts;
+using Verre.Core.Dock;
 using Verre.Core.Physics;
 using Verre.DesignSystem.Controls;
-using Verre.DesignSystem.Motion;
 
 namespace Verre.Modules.Dock;
 
 /// <summary>
-/// Buttery-smooth, zero-DWM-lag GPU-composited Bottom Dock replacing the native Windows 11 taskbar.
-/// Renders inside a single fixed transparent HWND with zero SetWindowPos animation calls,
-/// zero clipped magnified icons, an in-window gliding glass tooltip pill, a liquid gliding hover halo,
-/// customizable capsule / docked / minimal-icon styles, and silky VSync-paced spring physics.
+/// Buttery-smooth 120Hz macOS-grade GPU-composited Bottom Dock for Verre.
+/// Features:
+/// - C1 raised-cosine magnification wave with continuous outward neighbor displacement (zero overlap)
+/// - Live symmetric liquid glass capsule expansion/contraction with zero-shader multi-layer elevation
+/// - Unified single-frame VSync render loop (0% CPU when settled, zero WPF Measure/Arrange thrashing)
+/// - Persistent animated tile diffing (smooth enter/exit/reflow when apps open or close)
+/// - Continuous hit-test overlay (zero dead zones on separators, margins, or magnified icon tops)
+/// - Direct drag-to-reorder for pinned apps + authentic parabolic macOS launch bounce
+/// - Tahoe Acrylic glass context menu &amp; multi-window picker + scroll-wheel window cycling
+/// - Geometry-aware Smart Dodge with adaptive 28ms edge response and generous keep-alive hysteresis
 /// </summary>
 public sealed class DockWindow : Window, IShellModule
 {
-    private const double SideRoom = 34;          // Space for elevation shadow & tooltip overhang
-    private const double TopOverlayRoom = 74;    // Headroom for magnified icons (up to 1.45x) + tooltip pill
-    private const double SeparatorWidth = 13;    // Hairline divider spacing between sections
+    private const double SideRoom = 44.0;          // Room for elevation shadow & tooltip overhang
+    private const double TopOverlayRoom = 104.0;   // Headroom for 1.45x magnification + bounce + tooltip
+    private const double SeparatorWidth = 15.0;    // Clean hairline section divider width
+    private const double DragThresholdPx = 7.0;    // Horizontal movement before drag-to-reorder begins
+
+    private static readonly Brush HitTestInvisibleBrush = CreateFrozenBrush(Color.FromArgb(1, 0, 0, 0));
+    private static readonly Brush ShadowOuterDarkBrush = CreateFrozenBrush(Color.FromArgb(30, 0, 0, 0));
+    private static readonly Brush ShadowMidDarkBrush = CreateFrozenBrush(Color.FromArgb(46, 0, 0, 0));
+    private static readonly Brush ShadowOuterLightBrush = CreateFrozenBrush(Color.FromArgb(18, 0, 0, 0));
+    private static readonly Brush ShadowMidLightBrush = CreateFrozenBrush(Color.FromArgb(28, 0, 0, 0));
+    private static readonly Brush IconContactShadowBrush = CreateFrozenBrush(Color.FromArgb(62, 0, 0, 0));
+    private static readonly Brush TooltipOuterShadowBrush = CreateFrozenBrush(Color.FromArgb(48, 0, 0, 0));
+
+    private static readonly SpringConfig CursorFollowSpring = new(Stiffness: 920, Damping: 54, Precision: 0.15);
+    private static readonly SpringConfig HoverEngageSpring = new(Stiffness: 360, Damping: 32, Precision: 0.001);
+    private static readonly SpringConfig HoverReleaseSpring = new(Stiffness: 280, Damping: 30, Precision: 0.001);
+    private static readonly SpringConfig PresenceSpringConfig = new(Stiffness: 360, Damping: 30, Precision: 0.002);
+    private static readonly SpringConfig PressDownSpring = new(Stiffness: 760, Damping: 40, Precision: 0.001);
+    private static readonly SpringConfig PressUpSpring = new(Stiffness: 420, Damping: 26, Precision: 0.001);
 
     private readonly ISettingsStore _settingsStore;
     private readonly IRunningAppsService _runningApps;
@@ -34,70 +57,111 @@ public sealed class DockWindow : Window, IShellModule
     private readonly IShellLogger _logger;
 
     private readonly ConcurrentDictionary<string, BitmapSource?> _iconCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly SpringHost _springHost = new();
+
+    // Unified VSync loop state (zero CPU when settled)
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private TimeSpan _lastRenderTime = TimeSpan.Zero;
+    private double _lastWallSeconds;
+    private bool _isRenderAttached;
+
+    // Dock-level physics springs
     private readonly DampedSpring _visibilitySpring = new(1.0, SpringConfig.DockSlide);
+    private readonly DampedSpring _hoverStrengthSpring = new(0.0, HoverEngageSpring);
+    private readonly DampedSpring _cursorXSpring = new(0.0, CursorFollowSpring);
+    private readonly DampedSpring _capsuleWidthSpring = new(160.0, SpringConfig.DockReflow);
     private readonly DampedSpring _haloXSpring = new(0.0, SpringConfig.DockGlide);
+    private readonly DampedSpring _haloWidthSpring = new(44.0, SpringConfig.DockGlide);
     private readonly DampedSpring _haloOpacitySpring = new(0.0, SpringConfig.FlyoutOpen);
     private readonly DampedSpring _tooltipXSpring = new(0.0, SpringConfig.DockGlide);
+    private readonly DampedSpring _tooltipYSpring = new(0.0, SpringConfig.DockGlide);
     private readonly DampedSpring _tooltipOpacitySpring = new(0.0, SpringConfig.FlyoutOpen);
-
-    // Pre-allocated delegate callbacks (zero GC allocations during mouse sweeps)
-    private readonly Action<double> _applySlideDelegate;
-    private readonly Action<double> _applyHaloXDelegate;
-    private readonly Action<double> _applyHaloOpacityDelegate;
-    private readonly Action<double> _applyTooltipXDelegate;
-    private readonly Action<double> _applyTooltipOpacityDelegate;
 
     // Scene graph layers
     private readonly Grid _rootHost;
     private readonly Grid _dockAssembly;
     private readonly TranslateTransform _assemblySlide = new(0, 0);
-    private readonly Border _shadowLayer;
+
+    // Capsule visual layers (sibling behind icons -> zero icon reflow on capsule breathing!)
+    private readonly Grid _capsuleChrome;
+    private readonly Border _shadowOuter;
+    private readonly Border _shadowMid;
     private readonly Border _glassBase;
     private readonly Border _glassGrain;
     private readonly Border _glassSheen;
     private readonly Border _topCatchLine;
     private readonly Border _rimBorder;
-    private readonly Canvas _hoverHaloLayer;
+
+    // Liquid gliding hover halo layer
+    private readonly Canvas _haloCanvas;
     private readonly Border _hoverHalo;
     private readonly TranslateTransform _haloTranslate = new(0, 0);
-    private readonly StackPanel _iconStrip;
-    private readonly Grid _capsuleBody;
 
-    // In-window gliding glass tooltip pill (zero second HWND!)
-    private readonly Border _tooltipPill;
+    // GPU-positioned items canvas (icons + separators)
+    private readonly Canvas _itemsCanvas;
+
+    // Continuous unified hit-test overlay (zero dead zones!)
+    private readonly Border _interactionOverlay;
+    private readonly TranslateTransform _overlayTranslate = new(0, 0);
+
+    // Zero-shader gliding Tahoe glass tooltip pill + downward caret
+    private readonly Grid _tooltipRoot;
+    private readonly Border _tooltipShadow;
+    private readonly Border _tooltipBody;
+    private readonly Polygon _tooltipCaret;
     private readonly TextBlock _tooltipName;
     private readonly Border _tooltipBadge;
     private readonly TextBlock _tooltipBadgeText;
     private readonly TranslateTransform _tooltipTranslate = new(0, 0);
-    private readonly ScaleTransform _tooltipScale = new(0.95, 0.95);
+    private readonly ScaleTransform _tooltipScale = new(0.94, 0.94);
 
-    private readonly List<DockTileState> _tiles = new();
+    // Live dock slots (persistent across updates for smooth diffing & animations)
+    private readonly List<DockTileVisual> _tiles = new();
+    private readonly List<DockSeparatorVisual> _separators = new();
+    private readonly List<DockSlotEntry> _orderedSlots = new();
+    private readonly List<DockSlotInput> _slotInputsBuffer = new();
+
     private readonly DispatcherTimer _dodgeTimer;
-    private readonly DispatcherTimer _hideCleanupTimer;
+    private DockContextMenuWindow? _activeContextMenu;
 
     private Action? _openSpotlightAction;
     private bool _isFullscreenHidden;
     private bool _isDodgedHidden;
     private bool _isPointerOverDock;
     private bool _isTooltipShown;
+    private bool _hasCursorSample;
+    private bool _respectReduceMotion = true;
     private volatile bool _disposed;
-    private long _rebuildGeneration;
-    private long _lastPointerOverTickMs;
-    private int _hoveredTileIndex = -1;
+
+    private double _rawCursorXFromCenter = double.NaN;
+    private long _lastPointerActiveTickMs;
+    private long _lastRevealTriggerTickMs;
+    private long _iconLoadGeneration;
+
+    private int _hoveredSlotIndex = -1;
     private int _currentIconSize = 38;
     private int _currentItemSpacing = 8;
-    private string _lastStructureSignature = string.Empty;
-    private string _lastStateSignature = string.Empty;
-    private double _capsuleWidth;
-    private double _capsuleHeight;
-    private double _hiddenSlideDistance;
+    private int _currentBottomMargin = 8;
     private double _horizontalPadding = 12;
     private double _topPadding = 8;
     private double _bottomPadding = 7;
+    private double _capsuleHeight = 64;
+    private double _restingCapsuleWidth = 180;
+    private double _hostCenterX = 200;
+    private double _hiddenSlideDistance = 90;
+    private string _lastVisualStyleSig = string.Empty;
+
+    // Press & drag-to-reorder state
+    private DockTileVisual? _pressedTile;
+    private DockTileVisual? _draggedTile;
+    private Point _pressDownOverlayPt;
+    private double _dragCurrentXFromCenter;
+    private bool _dragMovedOrder;
 
     public string Id => "bottom-dock";
     public string DisplayName => "Fluid Floating Dock";
+
+    private bool IsReducedMotionActive =>
+        _respectReduceMotion && !SystemParameters.ClientAreaAnimation;
 
     public DockWindow(
         ISettingsStore settingsStore,
@@ -110,61 +174,41 @@ public sealed class DockWindow : Window, IShellModule
         _iconProvider = iconProvider;
         _logger = logger;
 
-        _applySlideDelegate = ApplySlideProgress;
-        _applyHaloXDelegate = x => _haloTranslate.X = x;
-        _applyHaloOpacityDelegate = o => { if (_hoverHalo is not null) _hoverHalo.Opacity = Math.Clamp(o, 0, 1); };
-        _applyTooltipXDelegate = x => _tooltipTranslate.X = x;
-        _applyTooltipOpacityDelegate = ApplyTooltipOpacity;
-
-        // Fixed transparent layered host window -> ZERO DWM Acrylic SetWindowPos lag!
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
         ResizeMode = ResizeMode.NoResize;
         ShowInTaskbar = false;
         Topmost = true;
-        UseLayoutRounding = true;
+        UseLayoutRounding = false;
 
-        // 1. Static cached shadow layer (pure rounded rect, zero children -> 1 GPU quad draw!)
-        _shadowLayer = new Border
+        // 1. Zero-shader multi-layer ambient elevation shadow (silky 120Hz resizing!)
+        _shadowOuter = new Border
         {
             IsHitTestVisible = false,
-            SnapsToDevicePixels = false,
-            CacheMode = new BitmapCache(),
-            Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                Direction = 270,
-                ShadowDepth = 7,
-                BlurRadius = 24,
-                Opacity = 0.42
-            }
+            Background = ShadowOuterDarkBrush,
+            Margin = new Thickness(-8, -2, -8, -11)
         };
-        _shadowLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
-
-        // 2. Optical glass fill layer
-        _glassBase = new Border
+        _shadowMid = new Border
         {
             IsHitTestVisible = false,
-            SnapsToDevicePixels = false
+            Background = ShadowMidDarkBrush,
+            Margin = new Thickness(-3, 1, -3, -5)
         };
+
+        // 2. Optical glass fill + grain + sheen + specular top catch + 1px directional rim
+        _glassBase = new Border { IsHitTestVisible = false };
         _glassBase.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
 
-        // 3. Subtle frosted optical micro-grain texture (frozen ImageBrush, 0% CPU)
         _glassGrain = new Border
         {
             IsHitTestVisible = false,
             Background = GlassNoiseBrush.GetForTheme(AdaptiveThemeManager.IsCurrentlyLight)
         };
 
-        // 4. Soft top-down optical sheen
-        _glassSheen = new Border
-        {
-            IsHitTestVisible = false
-        };
+        _glassSheen = new Border { IsHitTestVisible = false };
         _glassSheen.SetResourceReference(Border.BackgroundProperty, "OverlaySheenBrush");
 
-        // 5. Crisp 1px top catch-light reflection
         _topCatchLine = new Border
         {
             Height = 1,
@@ -174,15 +218,30 @@ public sealed class DockWindow : Window, IShellModule
         };
         _topCatchLine.SetResourceReference(Border.BackgroundProperty, "SpecularTopCatchBrush");
 
-        // 6. Crisp 1px directional specular rim
         _rimBorder = new Border
         {
             BorderThickness = new Thickness(1),
+            SnapsToDevicePixels = true,
             IsHitTestVisible = false
         };
         _rimBorder.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
 
-        // 7. Single liquid gliding hover halo pill inside the dock
+        _capsuleChrome = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            IsHitTestVisible = false,
+            ClipToBounds = false
+        };
+        _capsuleChrome.Children.Add(_shadowOuter);
+        _capsuleChrome.Children.Add(_shadowMid);
+        _capsuleChrome.Children.Add(_glassBase);
+        _capsuleChrome.Children.Add(_glassGrain);
+        _capsuleChrome.Children.Add(_glassSheen);
+        _capsuleChrome.Children.Add(_topCatchLine);
+        _capsuleChrome.Children.Add(_rimBorder);
+
+        // 3. Liquid gliding hover halo behind hovered icon
         _hoverHalo = new Border
         {
             Opacity = 0,
@@ -191,61 +250,32 @@ public sealed class DockWindow : Window, IShellModule
         };
         _hoverHalo.SetResourceReference(Border.BackgroundProperty, "HoverPillFill");
 
-        _hoverHaloLayer = new Canvas
+        _haloCanvas = new Canvas
         {
             IsHitTestVisible = false,
             ClipToBounds = false
         };
-        _hoverHaloLayer.Children.Add(_hoverHalo);
+        _haloCanvas.Children.Add(_hoverHalo);
 
-        // 8. Unclipped icon strip (icons smoothly magnify ABOVE the glass capsule!)
-        _iconStrip = new StackPanel
+        // 4. GPU-composited items canvas (icons & dividers positioned purely by TranslateTransform + ScaleTransform)
+        _itemsCanvas = new Canvas
         {
-            Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            HorizontalAlignment = HorizontalAlignment.Center,
+            IsHitTestVisible = false,
             ClipToBounds = false
         };
 
-        // Assemble capsule body (notice zero ClipToBounds on icon strip!)
-        _capsuleBody = new Grid
+        // 5. Continuous invisible hit-test overlay covering the full capsule + magnified headroom (ZERO dead zones!)
+        _interactionOverlay = new Border
         {
-            Background = null, // Empty transparent pixels pass clicks through
-            HorizontalAlignment = HorizontalAlignment.Center,
+            Background = HitTestInvisibleBrush,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
-            ClipToBounds = false
+            Cursor = Cursors.Hand,
+            RenderTransform = _overlayTranslate
         };
-        _capsuleBody.Children.Add(_shadowLayer);
-        _capsuleBody.Children.Add(_glassBase);
-        _capsuleBody.Children.Add(_glassGrain);
-        _capsuleBody.Children.Add(_glassSheen);
-        _capsuleBody.Children.Add(_topCatchLine);
-        _capsuleBody.Children.Add(_rimBorder);
-        _capsuleBody.Children.Add(_hoverHaloLayer);
-        _capsuleBody.Children.Add(_iconStrip);
+        WireInteractionHandlers();
 
-        _capsuleBody.MouseEnter += (_, _) =>
-        {
-            _isPointerOverDock = true;
-            _lastPointerOverTickMs = Environment.TickCount64;
-            UpdateDockSlide(show: true);
-        };
-
-        _capsuleBody.PreviewMouseMove += (_, e) =>
-        {
-            _isPointerOverDock = true;
-            _lastPointerOverTickMs = Environment.TickCount64;
-            UpdateContinuousWave(e.GetPosition(_iconStrip).X);
-        };
-
-        _capsuleBody.MouseLeave += (_, _) =>
-        {
-            _isPointerOverDock = false;
-            _lastPointerOverTickMs = Environment.TickCount64;
-            ClearHoverWave();
-        };
-
-        // 9. In-window gliding glass tooltip pill (zero second HWND, pure GPU transform!)
+        // 6. Zero-shader Tahoe glass tooltip pill + pointer caret
         _tooltipName = new TextBlock
         {
             FontSize = 11.5,
@@ -283,49 +313,68 @@ public sealed class DockWindow : Window, IShellModule
         tooltipContent.Children.Add(_tooltipName);
         tooltipContent.Children.Add(_tooltipBadge);
 
+        _tooltipShadow = new Border
+        {
+            CornerRadius = new CornerRadius(11),
+            Background = TooltipOuterShadowBrush,
+            Margin = new Thickness(-2.5, 1, -2.5, -3.5),
+            IsHitTestVisible = false
+        };
+
+        _tooltipBody = new Border
+        {
+            CornerRadius = new CornerRadius(9),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 4.5, 10, 4.5),
+            SnapsToDevicePixels = true,
+            Child = tooltipContent
+        };
+        _tooltipBody.SetResourceReference(Border.BackgroundProperty, "GlassFlyoutFill");
+        _tooltipBody.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+
+        _tooltipCaret = new Polygon
+        {
+            Points = new PointCollection { new Point(0, 0), new Point(10, 0), new Point(5, 5) },
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, -4.5),
+            IsHitTestVisible = false
+        };
+        _tooltipCaret.SetResourceReference(Shape.FillProperty, "GlassFlyoutFill");
+
         var tooltipTg = new TransformGroup();
         tooltipTg.Children.Add(_tooltipScale);
         tooltipTg.Children.Add(_tooltipTranslate);
 
-        _tooltipPill = new Border
+        _tooltipRoot = new Grid
         {
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
-            CornerRadius = new CornerRadius(9),
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(10, 4.5, 10, 4.5),
             Opacity = 0,
             IsHitTestVisible = false,
             RenderTransform = tooltipTg,
-            RenderTransformOrigin = new Point(0.5, 1.0),
-            Child = tooltipContent,
-            Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                Direction = 270,
-                ShadowDepth = 3,
-                BlurRadius = 12,
-                Opacity = 0.34
-            }
+            RenderTransformOrigin = new Point(0.5, 1.0)
         };
-        _tooltipPill.SetResourceReference(Border.BackgroundProperty, "GlassFlyoutFill");
-        _tooltipPill.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+        _tooltipRoot.Children.Add(_tooltipShadow);
+        _tooltipRoot.Children.Add(_tooltipBody);
+        _tooltipRoot.Children.Add(_tooltipCaret);
 
-        // Assembly moves as one unit via pure GPU TranslateTransform (NO SetWindowPos!)
+        // Assemble dock hierarchy (moves vertically via GPU TranslateTransform for Smart Dodge)
         _dockAssembly = new Grid
         {
             Background = null,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Bottom,
             RenderTransform = _assemblySlide,
             ClipToBounds = false
         };
-        _dockAssembly.Children.Add(_capsuleBody);
-        _dockAssembly.Children.Add(_tooltipPill);
+        _dockAssembly.Children.Add(_capsuleChrome);
+        _dockAssembly.Children.Add(_haloCanvas);
+        _dockAssembly.Children.Add(_itemsCanvas);
+        _dockAssembly.Children.Add(_interactionOverlay);
+        _dockAssembly.Children.Add(_tooltipRoot);
 
         _rootHost = new Grid
         {
-            Background = null, // CRITICAL: null keeps empty space 100% click-through!
+            Background = null, // Transparent margins stay 100% click-through!
             ClipToBounds = false
         };
         _rootHost.Children.Add(_dockAssembly);
@@ -339,16 +388,8 @@ public sealed class DockWindow : Window, IShellModule
                 WindowEffectsBridge.Current?.ApplyToolWindowStyle(hwnd, noActivate: true, clickThrough: false);
         };
 
-        _dodgeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(110) };
+        _dodgeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
         _dodgeTimer.Tick += (_, _) => EvaluateVisibility();
-
-        _hideCleanupTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
-        _hideCleanupTimer.Tick += (_, _) =>
-        {
-            _hideCleanupTimer.Stop();
-            if (_isDodgedHidden && IsVisible)
-                _capsuleBody.IsHitTestVisible = false;
-        };
 
         _runningApps.AppsChanged += OnAppsChanged;
         _settingsStore.SettingsChanged += OnSettingsChanged;
@@ -363,10 +404,10 @@ public sealed class DockWindow : Window, IShellModule
     {
         Dispatcher.Invoke(() =>
         {
-            _springHost.RespectReduceMotion = _settingsStore.Current.Theme.RespectReduceMotion;
-            RefreshDockItems(forceRebuild: true);
+            _respectReduceMotion = _settingsStore.Current.Theme.RespectReduceMotion;
+            SyncDockItems(animateDiff: false);
 
-            if (_settingsStore.Current.Dock.Enabled && _tiles.Count > 0)
+            if (_settingsStore.Current.Dock.Enabled && HasVisibleTiles())
             {
                 _visibilitySpring.SnapTo(1.0);
                 ApplySlideProgress(1.0);
@@ -385,9 +426,10 @@ public sealed class DockWindow : Window, IShellModule
         {
             if (_disposed) return;
 
-            if (!_settingsStore.Current.Dock.Enabled || _tiles.Count == 0)
+            if (!_settingsStore.Current.Dock.Enabled || !HasVisibleTiles())
             {
                 _dodgeTimer.Stop();
+                DismissContextMenu();
                 HideTooltipImmediate();
                 Hide();
                 return;
@@ -396,6 +438,7 @@ public sealed class DockWindow : Window, IShellModule
             if (hidden)
             {
                 _dodgeTimer.Stop();
+                DismissContextMenu();
                 HideTooltipImmediate();
                 Hide();
             }
@@ -414,13 +457,387 @@ public sealed class DockWindow : Window, IShellModule
         });
     }
 
+    private void WireInteractionHandlers()
+    {
+        _interactionOverlay.MouseEnter += (_, e) =>
+        {
+            _isPointerOverDock = true;
+            _lastPointerActiveTickMs = Environment.TickCount64;
+            UpdateCursorFromOverlay(e.GetPosition(_dockAssembly));
+            UpdateDockSlide(show: true);
+            EngageHover();
+        };
+
+        _interactionOverlay.MouseMove += (_, e) =>
+        {
+            _isPointerOverDock = true;
+            _lastPointerActiveTickMs = Environment.TickCount64;
+            Point pt = e.GetPosition(_dockAssembly);
+            UpdateCursorFromOverlay(pt);
+
+            if (_pressedTile is not null && e.LeftButton == MouseButtonState.Pressed)
+            {
+                HandlePotentialDrag(pt);
+            }
+            else if (_draggedTile is not null && e.LeftButton != MouseButtonState.Pressed)
+            {
+                FinishDragReorder();
+            }
+        };
+
+        _interactionOverlay.MouseLeave += (_, _) =>
+        {
+            if (_draggedTile is not null)
+                return;
+
+            _isPointerOverDock = false;
+            _lastPointerActiveTickMs = Environment.TickCount64;
+            ReleasePressedTile();
+            RelaxHover();
+        };
+
+        _interactionOverlay.MouseLeftButtonDown += (_, e) =>
+        {
+            if (e.ButtonState != MouseButtonState.Pressed) return;
+            DismissContextMenu();
+
+            Point pt = e.GetPosition(_dockAssembly);
+            UpdateCursorFromOverlay(pt);
+            var hit = FindTileAtPointerX(pt.X - _hostCenterX);
+            if (hit is null) return;
+
+            _pressedTile = hit;
+            _pressDownOverlayPt = pt;
+            _dragMovedOrder = false;
+            hit.PressSpring.SetTarget(0.86, PressDownSpring);
+            EnsureRenderLoop();
+        };
+
+        _interactionOverlay.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            if (_draggedTile is not null)
+            {
+                FinishDragReorder();
+                return;
+            }
+
+            var pressed = _pressedTile;
+            ReleasePressedTile();
+            if (pressed is null) return;
+
+            Point pt = e.GetPosition(_dockAssembly);
+            var releasedOver = FindTileAtPointerX(pt.X - _hostCenterX);
+            if (releasedOver is not null && !ReferenceEquals(releasedOver, pressed))
+                return; // User dragged off the tile before releasing
+
+            ActivateTile(pressed);
+        };
+
+        _interactionOverlay.LostMouseCapture += (_, _) =>
+        {
+            if (_draggedTile is not null)
+                FinishDragReorder();
+            ReleasePressedTile();
+        };
+
+        _interactionOverlay.MouseDown += (_, e) =>
+        {
+            if (e.ChangedButton == MouseButton.Middle)
+            {
+                e.Handled = true;
+                Point pt = e.GetPosition(_dockAssembly);
+                var hit = FindTileAtPointerX(pt.X - _hostCenterX);
+                if (hit is not null && !hit.IsLauncher)
+                    _runningApps.LaunchNewInstance(hit.App);
+            }
+        };
+
+        _interactionOverlay.MouseRightButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            Point pt = e.GetPosition(_dockAssembly);
+            var hit = FindTileAtPointerX(pt.X - _hostCenterX);
+            if (hit is null || hit.IsLauncher)
+                return;
+
+            OpenContextMenuForTile(hit);
+        };
+
+        _interactionOverlay.MouseWheel += (_, e) =>
+        {
+            Point pt = e.GetPosition(_dockAssembly);
+            var hit = FindTileAtPointerX(pt.X - _hostCenterX);
+            if (hit is null || hit.IsLauncher || !hit.App.IsRunning)
+                return;
+
+            e.Handled = true;
+            int dir = e.Delta > 0 ? -1 : 1;
+            _runningApps.CycleAppWindow(hit.App, dir);
+        };
+    }
+
+    private void UpdateCursorFromOverlay(Point assemblyPt)
+    {
+        double xFromCenter = assemblyPt.X - _hostCenterX;
+        _rawCursorXFromCenter = xFromCenter;
+
+        if (!_hasCursorSample)
+        {
+            _hasCursorSample = true;
+            _cursorXSpring.SnapTo(xFromCenter);
+        }
+        else
+        {
+            _cursorXSpring.SetTarget(xFromCenter, CursorFollowSpring);
+        }
+
+        EnsureRenderLoop();
+    }
+
+    private void EngageHover()
+    {
+        _hoverStrengthSpring.SetTarget(1.0, HoverEngageSpring);
+        EnsureRenderLoop();
+    }
+
+    private void RelaxHover()
+    {
+        _hoveredSlotIndex = -1;
+        _hasCursorSample = false;
+        _hoverStrengthSpring.SetTarget(0.0, HoverReleaseSpring);
+        _haloOpacitySpring.SetTarget(0.0, SpringConfig.FlyoutClose);
+        HideTooltipSmoothly();
+        EnsureRenderLoop();
+    }
+
+    private void ReleasePressedTile()
+    {
+        if (_pressedTile is not null)
+        {
+            _pressedTile.PressSpring.SetTarget(1.0, PressUpSpring);
+            _pressedTile = null;
+            EnsureRenderLoop();
+        }
+    }
+
+    private void ActivateTile(DockTileVisual tile)
+    {
+        if (tile.IsLauncher)
+        {
+            _openSpotlightAction?.Invoke();
+            return;
+        }
+
+        var currentApp = tile.App;
+        if (!currentApp.IsRunning && !currentApp.IsRunningOnOtherWorkspace)
+        {
+            // Authentic macOS vertical gravity hop while launching!
+            tile.StartLaunchBounce(_clock.Elapsed.TotalSeconds);
+            EnsureRenderLoop();
+        }
+
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
+            _runningApps.LaunchNewInstance(currentApp);
+        else
+            _runningApps.ActivateOrLaunch(currentApp);
+    }
+
+    private void HandlePotentialDrag(Point assemblyPt)
+    {
+        var tile = _pressedTile;
+        if (tile is null || tile.IsLauncher || !tile.App.IsPinned)
+            return;
+
+        if (_draggedTile is null)
+        {
+            if (Math.Abs(assemblyPt.X - _pressDownOverlayPt.X) < DragThresholdPx)
+                return;
+
+            // Enter live drag-to-reorder mode!
+            _draggedTile = tile;
+            _dragCurrentXFromCenter = assemblyPt.X - _hostCenterX;
+            _interactionOverlay.CaptureMouse();
+            Panel.SetZIndex(tile.Root, 200);
+            tile.PressSpring.SetTarget(1.12, SpringConfig.DockLift);
+            _haloOpacitySpring.SetTarget(0.0, SpringConfig.FlyoutClose);
+            HideTooltipSmoothly();
+            EnsureRenderLoop();
+        }
+
+        if (_draggedTile is not null)
+        {
+            _dragCurrentXFromCenter = assemblyPt.X - _hostCenterX;
+
+            // Compute resting centers of all live pinned tiles
+            var pinnedTiles = _tiles.Where(t => !t.IsLauncher && !t.IsExiting && t.App.IsPinned).ToList();
+            if (pinnedTiles.Count > 1)
+            {
+                int currentIdx = pinnedTiles.IndexOf(_draggedTile);
+                if (currentIdx >= 0)
+                {
+                    var centers = pinnedTiles.Select(t => t.LastRestCenterX).ToList();
+                    int targetIdx = DockPhysicsEngine.ComputeReorderIndex(_dragCurrentXFromCenter, centers, currentIdx);
+                    if (targetIdx != currentIdx)
+                    {
+                        var otherTile = pinnedTiles[targetIdx];
+                        int listIdxA = _tiles.IndexOf(_draggedTile);
+                        int listIdxB = _tiles.IndexOf(otherTile);
+                        if (listIdxA >= 0 && listIdxB >= 0)
+                        {
+                            _tiles.RemoveAt(listIdxA);
+                            _tiles.Insert(listIdxB, _draggedTile);
+                            _dragMovedOrder = true;
+                            RebuildOrderedSlotList();
+                        }
+                    }
+                }
+            }
+
+            EnsureRenderLoop();
+        }
+    }
+
+    private void FinishDragReorder()
+    {
+        var dragged = _draggedTile;
+        _draggedTile = null;
+        _pressedTile = null;
+
+        if (_interactionOverlay.IsMouseCaptured)
+            _interactionOverlay.ReleaseMouseCapture();
+
+        if (dragged is not null)
+        {
+            Panel.SetZIndex(dragged.Root, 10);
+            dragged.PressSpring.SetTarget(1.0, PressUpSpring);
+
+            if (_dragMovedOrder)
+                PersistCurrentPinnedOrder();
+        }
+
+        _dragMovedOrder = false;
+        EnsureRenderLoop();
+    }
+
+    private int GetPinnedTileIndex(DockTileVisual tile)
+    {
+        if (tile.IsLauncher || !tile.App.IsPinned) return -1;
+        int idx = 0;
+        for (int i = 0; i < _tiles.Count; i++)
+        {
+            var t = _tiles[i];
+            if (t.IsLauncher || t.IsExiting || !t.App.IsPinned) continue;
+            if (ReferenceEquals(t, tile)) return idx;
+            idx++;
+        }
+        return -1;
+    }
+
+    private void PersistCurrentPinnedOrder()
+    {
+        var settings = _settingsStore.Current;
+        var byId = settings.Dock.PinnedApps.ToDictionary(p => p.Id, StringComparer.OrdinalIgnoreCase);
+        var reordered = new List<PinnedAppEntry>(settings.Dock.PinnedApps.Count);
+
+        foreach (var t in _tiles)
+        {
+            if (t.IsLauncher || t.IsExiting || !t.App.IsPinned) continue;
+            if (byId.TryGetValue(t.App.Id, out var entry))
+                reordered.Add(entry);
+        }
+
+        // Preserve any entries not currently matched (safety net)
+        foreach (var p in settings.Dock.PinnedApps)
+        {
+            if (!reordered.Any(r => string.Equals(r.Id, p.Id, StringComparison.OrdinalIgnoreCase)))
+                reordered.Add(p);
+        }
+
+        settings.Dock.PinnedApps = reordered;
+        _settingsStore.Save(settings);
+    }
+
+    private void OpenContextMenuForTile(DockTileVisual tile)
+    {
+        DismissContextMenu();
+        HideTooltipSmoothly();
+
+        var app = tile.App;
+        int pinnedIdx = GetPinnedTileIndex(tile);
+        int pinnedCount = _tiles.Count(t => !t.IsLauncher && !t.IsExiting && t.App.IsPinned);
+
+        var mon = WindowEffectsBridge.Current?.GetPrimaryMonitor();
+        double scale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
+        double screenBottom = mon is not null ? mon.BoundsPx.Bottom / scale : SystemParameters.PrimaryScreenHeight;
+
+        double anchorCenterX = Left + _hostCenterX + tile.CenterXSpring.Value;
+        double dockTopDip = screenBottom - _currentBottomMargin - _capsuleHeight;
+
+        _iconCache.TryGetValue(GetIconCacheKey(app), out var cachedBmp);
+
+        var menu = new DockContextMenuWindow(
+            app: app,
+            iconBitmap: cachedBmp,
+            canMoveLeft: pinnedIdx > 0,
+            canMoveRight: pinnedIdx >= 0 && pinnedIdx < pinnedCount - 1,
+            onActivateWindow: hwnd => _runningApps.ActivateWindow(hwnd),
+            onCloseWindow: hwnd => _runningApps.CloseWindow(hwnd),
+            onLaunchNew: () => _runningApps.LaunchNewInstance(app),
+            onTogglePin: () => TogglePin(app),
+            onReorderPinned: delta => ReorderPinnedByDelta(app.Id, delta),
+            onCloseAll: () => _runningApps.CloseAllWindows(app),
+            onDismissed: () =>
+            {
+                _activeContextMenu = null;
+                _lastPointerActiveTickMs = Environment.TickCount64;
+            },
+            respectReduceMotion: _respectReduceMotion);
+
+        _activeContextMenu = menu;
+        menu.ShowAnchoredAbove(anchorCenterX, dockTopDip);
+    }
+
+    private void DismissContextMenu()
+    {
+        if (_activeContextMenu is { } menu)
+        {
+            _activeContextMenu = null;
+            menu.AnimateDismiss();
+        }
+    }
+
+    private void ReorderPinnedByDelta(string appId, int delta)
+    {
+        var settings = _settingsStore.Current;
+        int idx = settings.Dock.PinnedApps.FindIndex(p => string.Equals(p.Id, appId, StringComparison.OrdinalIgnoreCase));
+        int target = idx + delta;
+        if (idx < 0 || target < 0 || target >= settings.Dock.PinnedApps.Count)
+            return;
+
+        (settings.Dock.PinnedApps[idx], settings.Dock.PinnedApps[target]) =
+            (settings.Dock.PinnedApps[target], settings.Dock.PinnedApps[idx]);
+        _settingsStore.Save(settings);
+    }
+
+    private void TogglePin(DockAppInfo app)
+    {
+        var settings = _settingsStore.Current;
+        if (app.IsPinned)
+            settings.Dock.PinnedApps.RemoveAll(p => string.Equals(p.Id, app.Id, StringComparison.OrdinalIgnoreCase));
+        else
+            settings.Dock.PinnedApps.Add(new PinnedAppEntry(app.Id, app.Name, app.ExecutablePath, app.Arguments));
+
+        _settingsStore.Save(settings);
+    }
+
     private void OnAppsChanged(object? sender, EventArgs e)
     {
         if (_disposed) return;
         Dispatcher.BeginInvoke(() =>
         {
-            if (!_disposed)
-                RefreshDockItems(forceRebuild: false);
+            if (!_disposed && _draggedTile is null)
+                SyncDockItems(animateDiff: true);
         });
     }
 
@@ -430,20 +847,20 @@ public sealed class DockWindow : Window, IShellModule
         Dispatcher.BeginInvoke(() =>
         {
             if (_disposed) return;
-            _springHost.RespectReduceMotion = settings.Theme.RespectReduceMotion;
+            _respectReduceMotion = settings.Theme.RespectReduceMotion;
 
             if (!settings.Dock.Enabled || _isFullscreenHidden)
             {
                 _dodgeTimer.Stop();
+                DismissContextMenu();
                 HideTooltipImmediate();
                 Hide();
                 return;
             }
 
-            ApplyDockVisualStyle(settings.Dock);
-            RefreshDockItems(forceRebuild: false);
+            SyncDockItems(animateDiff: true);
 
-            if (_tiles.Count == 0)
+            if (!HasVisibleTiles())
             {
                 _dodgeTimer.Stop();
                 Hide();
@@ -465,7 +882,7 @@ public sealed class DockWindow : Window, IShellModule
         bool shouldPoll = !_disposed &&
                           !_isFullscreenHidden &&
                           dock.Enabled &&
-                          _tiles.Count > 0 &&
+                          HasVisibleTiles() &&
                           dock.VisibilityMode != DockVisibilityMode.AlwaysVisible;
 
         if (shouldPoll)
@@ -477,10 +894,12 @@ public sealed class DockWindow : Window, IShellModule
         {
             if (_dodgeTimer.IsEnabled)
                 _dodgeTimer.Stop();
-            if (!_disposed && !_isFullscreenHidden && dock.Enabled && _tiles.Count > 0)
+            if (!_disposed && !_isFullscreenHidden && dock.Enabled && HasVisibleTiles())
                 UpdateDockSlide(show: true);
         }
     }
+
+    private bool HasVisibleTiles() => _tiles.Any(t => !t.IsExiting);
 
     private void ApplyDockVisualStyle(DockSettings dock)
     {
@@ -489,13 +908,20 @@ public sealed class DockWindow : Window, IShellModule
         bool showBorder = dock.ShowBorder;
 
         _glassGrain.Background = GlassNoiseBrush.GetForTheme(light);
+        _shadowOuter.Background = light ? ShadowOuterLightBrush : ShadowOuterDarkBrush;
+        _shadowMid.Background = light ? ShadowMidLightBrush : ShadowMidDarkBrush;
 
         switch (dock.Style)
         {
             case DockVisualStyle.DockedGlass:
                 var dockedCr = new CornerRadius(Math.Min(cr, 18), Math.Min(cr, 18), 0, 0);
-                _shadowLayer.Visibility = Visibility.Visible;
-                _shadowLayer.CornerRadius = dockedCr;
+                var dockedOuterCr = new CornerRadius(Math.Min(cr, 18) + 5, Math.Min(cr, 18) + 5, 0, 0);
+                _shadowOuter.Visibility = Visibility.Visible;
+                _shadowOuter.CornerRadius = dockedOuterCr;
+                _shadowOuter.Margin = new Thickness(-7, -3, -7, 0);
+                _shadowMid.Visibility = Visibility.Visible;
+                _shadowMid.CornerRadius = new CornerRadius(Math.Min(cr, 18) + 2, Math.Min(cr, 18) + 2, 0, 0);
+                _shadowMid.Margin = new Thickness(-3, -1, -3, 0);
                 _glassBase.Visibility = Visibility.Visible;
                 _glassBase.CornerRadius = dockedCr;
                 _glassGrain.Visibility = Visibility.Visible;
@@ -509,7 +935,8 @@ public sealed class DockWindow : Window, IShellModule
                 break;
 
             case DockVisualStyle.MinimalIcons:
-                _shadowLayer.Visibility = Visibility.Collapsed;
+                _shadowOuter.Visibility = Visibility.Collapsed;
+                _shadowMid.Visibility = Visibility.Collapsed;
                 _glassBase.Visibility = Visibility.Collapsed;
                 _glassGrain.Visibility = Visibility.Collapsed;
                 _glassSheen.Visibility = Visibility.Collapsed;
@@ -519,8 +946,12 @@ public sealed class DockWindow : Window, IShellModule
 
             default: // FloatingCapsule
                 var pillCr = new CornerRadius(cr);
-                _shadowLayer.Visibility = Visibility.Visible;
-                _shadowLayer.CornerRadius = pillCr;
+                _shadowOuter.Visibility = Visibility.Visible;
+                _shadowOuter.CornerRadius = new CornerRadius(cr + 7);
+                _shadowOuter.Margin = new Thickness(-8, -2, -8, -11);
+                _shadowMid.Visibility = Visibility.Visible;
+                _shadowMid.CornerRadius = new CornerRadius(cr + 3);
+                _shadowMid.Margin = new Thickness(-3, 1, -3, -5);
                 _glassBase.Visibility = Visibility.Visible;
                 _glassBase.CornerRadius = pillCr;
                 _glassGrain.Visibility = Visibility.Visible;
@@ -536,7 +967,11 @@ public sealed class DockWindow : Window, IShellModule
         }
     }
 
-    private void RefreshDockItems(bool forceRebuild)
+    /// <summary>
+    /// Diffs live dock items against existing visuals so opening/closing/focusing apps NEVER
+    /// causes jarring full rebuilds or interrupts hover animations.
+    /// </summary>
+    private void SyncDockItems(bool animateDiff)
     {
         var dockSettings = _settingsStore.Current.Dock;
         var items = _runningApps.GetDockItems(dockSettings.PinnedApps);
@@ -549,190 +984,765 @@ public sealed class DockWindow : Window, IShellModule
         int rawSpacing = Math.Clamp(dockSettings.ItemSpacingPx, 4, 18);
         bool showLauncher = dockSettings.ShowLauncherButton && _openSpotlightAction is not null;
 
-        // Auto-fit gracefully on narrower screens so the dock never clips off the edges
         int slotCount = items.Count + (showLauncher ? 1 : 0);
-        double maxUsable = Math.Max(320, screenWidthDip - 64);
+        double maxUsable = Math.Max(320, screenWidthDip - 96);
         int iconSize = rawIconSize;
         int spacing = rawSpacing;
-        if (slotCount > 0 && slotCount * (iconSize + spacing) + 40 > maxUsable)
+        if (slotCount > 0 && slotCount * (iconSize + spacing) + 48 > maxUsable)
         {
-            double targetPitch = (maxUsable - 40) / slotCount;
+            double targetPitch = (maxUsable - 48) / slotCount;
             spacing = Math.Clamp((int)Math.Floor(targetPitch * 0.16), 3, rawSpacing);
             iconSize = Math.Clamp((int)Math.Floor(targetPitch - spacing), 26, rawIconSize);
         }
 
-        string styleSig = $"{dockSettings.Style}|{dockSettings.CornerRadiusPx}|{dockSettings.BottomMarginPx}|{dockSettings.ShowBorder}|{dockSettings.ShowRunningIndicators}|{dockSettings.ShowTooltips}|{dockSettings.EnableHoverMagnification}|{dockSettings.MagnificationStrength:F2}|{showLauncher}|{iconSize}|{spacing}";
-        string stateSig = $"{styleSig}|" + string.Join("|", items.Select(i =>
-            $"{i.Id}:{i.IsPinned}:{i.IsRunning}:{i.IsFocused}:{i.IsRunningOnOtherWorkspace}:{i.OtherWorkspaceIndex}:{i.WindowHandles.Count}"));
+        int bottomMargin = dockSettings.Style == DockVisualStyle.DockedGlass
+            ? 0
+            : Math.Clamp(dockSettings.BottomMarginPx, 0, 28);
 
-        if (!forceRebuild && string.Equals(stateSig, _lastStateSignature, StringComparison.Ordinal))
-            return;
+        string visualSig = $"{dockSettings.Style}|{dockSettings.CornerRadiusPx}|{bottomMargin}|{dockSettings.ShowBorder}|{iconSize}|{spacing}|{AdaptiveThemeManager.IsCurrentlyLight}";
+        bool geometryChanged = iconSize != _currentIconSize ||
+                               spacing != _currentItemSpacing ||
+                               bottomMargin != _currentBottomMargin ||
+                               !string.Equals(visualSig, _lastVisualStyleSig, StringComparison.Ordinal);
 
-        string structureSig = $"{styleSig}|" + string.Join("|", items.Select(i => $"{i.Id}:{i.IsPinned}"));
-        _lastStateSignature = stateSig;
-
-        // Fast path: identical structure -> update indicators & focus IN PLACE (zero flicker, zero interrupted hover!)
-        if (!forceRebuild &&
-            string.Equals(structureSig, _lastStructureSignature, StringComparison.Ordinal))
-        {
-            int offset = showLauncher ? 1 : 0;
-            if (_tiles.Count == items.Count + offset)
-            {
-                for (int i = 0; i < items.Count; i++)
-                {
-                    var tile = _tiles[i + offset];
-                    var app = items[i];
-                    tile.App = app;
-                    tile.Label = app.Name;
-                    tile.Badge = FormatTileBadge(app);
-                    UpdateTileIndicator(tile, app, dockSettings.ShowRunningIndicators, animate: true);
-                    tile.Host.ContextMenu = BuildContextMenu(app);
-
-                    if (_hoveredTileIndex == tile.Index && _isPointerOverDock)
-                        UpdateTooltipText(tile.Label, tile.Badge);
-                }
-                return;
-            }
-        }
-
-        // Cancel any in-flight springs on old tiles before detaching them
-        foreach (var oldTile in _tiles)
-        {
-            _springHost.Cancel(oldTile.WaveSpring);
-            _springHost.Cancel(oldTile.PressSpring);
-            _springHost.Cancel(oldTile.IndicatorWidthSpring);
-        }
-
-        _rebuildGeneration++;
         _currentIconSize = iconSize;
         _currentItemSpacing = spacing;
-        _lastStructureSignature = structureSig;
-        _iconStrip.Children.Clear();
-        _tiles.Clear();
-        _hoveredTileIndex = -1;
-        _hoverHalo.Opacity = 0;
-
-        if (items.Count == 0 && !showLauncher)
-        {
-            HideTooltipImmediate();
-            Hide();
-            return;
-        }
-
+        _currentBottomMargin = bottomMargin;
         _horizontalPadding = dockSettings.Style == DockVisualStyle.MinimalIcons ? 6 : 12;
         _topPadding = dockSettings.Style == DockVisualStyle.MinimalIcons ? 4 : 8;
         _bottomPadding = dockSettings.Style == DockVisualStyle.DockedGlass ? 9 : 7;
 
         double tilePitch = iconSize + spacing;
         double tileHeight = iconSize + 10;
-        double cursorX = 0;
-        int tileIdx = 0;
+        _capsuleHeight = Math.Ceiling(tileHeight + _topPadding + _bottomPadding);
 
-        // Optional clean Spotlight Launcher button on the left
+        if (geometryChanged)
+        {
+            _lastVisualStyleSig = visualSig;
+            ApplyDockVisualStyle(dockSettings);
+
+            // Update existing tiles' dimensions & baseline cleanly in place when sliders move!
+            foreach (var existing in _tiles)
+            {
+                existing.ApplySizing(iconSize, tilePitch, tileHeight);
+                Canvas.SetBottom(existing.Root, _bottomPadding);
+            }
+
+            foreach (var sep in _separators)
+                sep.ApplySizing(iconSize, _capsuleHeight, _bottomPadding);
+
+            _hoverHalo.Height = iconSize + 8;
+            _hoverHalo.CornerRadius = new CornerRadius(Math.Clamp(dockSettings.CornerRadiusPx * 0.62, 7, 14));
+            Canvas.SetBottom(_hoverHalo, _bottomPadding + 5);
+        }
+
+        // Build desired tile sequence (Launcher + Pinned + Unpinned Running)
+        var desiredKeys = new List<string>(items.Count + 1);
+        var desiredApps = new Dictionary<string, DockAppInfo>(StringComparer.OrdinalIgnoreCase);
+
         if (showLauncher)
         {
-            var launcherTile = CreateLauncherTile(iconSize, tilePitch, tileHeight, tileIdx++, centerX: cursorX + (tilePitch / 2.0));
-            _tiles.Add(launcherTile);
-            _iconStrip.Children.Add(launcherTile.Host);
-            cursorX += tilePitch;
-
-            if (items.Count > 0)
-            {
-                _iconStrip.Children.Add(MakeSeparator(iconSize));
-                cursorX += SeparatorWidth;
-            }
+            const string launcherKey = "__launcher__";
+            desiredKeys.Add(launcherKey);
+            desiredApps[launcherKey] = new DockAppInfo(launcherKey, "Search", string.Empty, null, true, false, false, Array.Empty<nint>());
         }
 
-        bool hasPinned = items.Any(i => i.IsPinned);
-        bool addedSeparator = false;
-
-        for (int i = 0; i < items.Count; i++)
+        foreach (var app in items)
         {
-            var app = items[i];
-            if (hasPinned && !app.IsPinned && !addedSeparator)
+            string key = BuildTileKey(app);
+            if (!desiredApps.ContainsKey(key))
             {
-                addedSeparator = true;
-                _iconStrip.Children.Add(MakeSeparator(iconSize));
-                cursorX += SeparatorWidth;
+                desiredKeys.Add(key);
+                desiredApps[key] = app;
             }
-
-            var tile = CreateAppTile(app, iconSize, tilePitch, tileHeight, tileIdx++, centerX: cursorX + (tilePitch / 2.0), dockSettings.ShowRunningIndicators);
-            _tiles.Add(tile);
-            _iconStrip.Children.Add(tile.Host);
-            cursorX += tilePitch;
         }
 
-        // Compute exact concentric capsule size
-        _capsuleWidth = Math.Ceiling(cursorX + (_horizontalPadding * 2));
-        _capsuleHeight = Math.Ceiling(tileHeight + _topPadding + _bottomPadding);
-        int bottomMargin = dockSettings.Style == DockVisualStyle.DockedGlass
-            ? 0
-            : Math.Clamp(dockSettings.BottomMarginPx, 0, 28);
+        // Map existing live tiles by key
+        var existingByKey = new Dictionary<string, DockTileVisual>(StringComparer.OrdinalIgnoreCase);
+        foreach (var t in _tiles)
+        {
+            if (!existingByKey.ContainsKey(t.TileKey))
+                existingByKey[t.TileKey] = t;
+        }
 
-        _iconStrip.Margin = new Thickness(_horizontalPadding, _topPadding, _horizontalPadding, _bottomPadding);
-        _capsuleBody.Width = _capsuleWidth;
-        _capsuleBody.Height = _capsuleHeight;
+        var nextTiles = new List<DockTileVisual>(desiredKeys.Count + 2);
+        var desiredKeySet = new HashSet<string>(desiredKeys, StringComparer.OrdinalIgnoreCase);
 
-        _hoverHalo.Width = iconSize + 10;
-        _hoverHalo.Height = iconSize + 8;
-        _hoverHalo.CornerRadius = new CornerRadius(Math.Clamp(dockSettings.CornerRadiusPx * 0.62, 7, 14));
-        Canvas.SetTop(_hoverHalo, _topPadding - 3);
+        // 1. Keep/update existing tiles and spawn newly added tiles with smooth entry spring!
+        foreach (string key in desiredKeys)
+        {
+            var app = desiredApps[key];
+            if (existingByKey.TryGetValue(key, out var existing))
+            {
+                bool wasRunning = existing.App.IsRunning;
+                existing.IsExiting = false;
+                existing.App = app;
+                existing.Label = app.Name;
+                existing.Badge = key == "__launcher__" ? "Alt+Space" : FormatTileBadge(app);
+                existing.CachedTooltipWidth = EstimateTooltipWidth(existing.Label, existing.Badge);
+                existing.PresenceSpring.SetTarget(1.0, PresenceSpringConfig);
 
-        // Position tooltip base just above the capsule + magnification clearance
-        _tooltipPill.Margin = new Thickness(0, 0, 0, _capsuleHeight + 22);
+                // Stop launch bounce once the newly launched app actually appears!
+                if (!wasRunning && app.IsRunning)
+                    existing.StopLaunchBounceSoon();
 
-        ApplyDockVisualStyle(dockSettings);
+                UpdateTileIndicator(existing, app, dockSettings.ShowRunningIndicators, animate: animateDiff);
 
-        // Fixed transparent host bounds with headroom for magnified icons + tooltip + shadow
-        Width = Math.Ceiling(_capsuleWidth + (SideRoom * 2));
-        Height = Math.Ceiling(_capsuleHeight + TopOverlayRoom + bottomMargin);
-        _dockAssembly.Margin = new Thickness(SideRoom, 0, SideRoom, bottomMargin);
-        _hiddenSlideDistance = _capsuleHeight + bottomMargin + 16;
+                // Refresh icon if app just started and previously showed fallback glyph
+                if (!existing.HasResolvedIcon && !existing.IsLauncher)
+                    LoadTileIconAsync(existing, app, iconSize);
+
+                nextTiles.Add(existing);
+            }
+            else
+            {
+                bool isLauncher = key == "__launcher__";
+                var created = isLauncher
+                    ? CreateLauncherVisual(key, iconSize, tilePitch, tileHeight)
+                    : CreateAppVisual(key, app, iconSize, tilePitch, tileHeight, dockSettings.ShowRunningIndicators);
+
+                created.CachedTooltipWidth = EstimateTooltipWidth(created.Label, created.Badge);
+
+                if (animateDiff && !IsReducedMotionActive)
+                {
+                    created.PresenceSpring.SnapTo(0.01);
+                    created.PresenceSpring.SetTarget(1.0, PresenceSpringConfig);
+                    created.Root.Opacity = 0.0;
+                }
+                else
+                {
+                    created.PresenceSpring.SnapTo(1.0);
+                    created.Root.Opacity = 1.0;
+                }
+
+                _itemsCanvas.Children.Add(created.Root);
+                nextTiles.Add(created);
+            }
+        }
+
+        // 2. Smoothly animate out removed tiles instead of jarring pop-out!
+        foreach (var oldTile in _tiles)
+        {
+            if (desiredKeySet.Contains(oldTile.TileKey))
+                continue;
+
+            if (!animateDiff || IsReducedMotionActive)
+            {
+                _itemsCanvas.Children.Remove(oldTile.Root);
+            }
+            else
+            {
+                oldTile.IsExiting = true;
+                oldTile.PresenceSpring.SetTarget(0.0, SpringConfig.FlyoutClose);
+                nextTiles.Add(oldTile);
+            }
+        }
+
+        _tiles.Clear();
+        _tiles.AddRange(nextTiles);
+
+        if (!HasVisibleTiles())
+        {
+            HideTooltipImmediate();
+            Hide();
+            return;
+        }
+
+        RebuildOrderedSlotList();
+
+        // Compute resting layout so we know host window bounds (never resize host during hover!)
+        var restFrame = ComputeCurrentLayoutFrame(cursorX: double.NaN, hoverStrength: 0.0);
+        _restingCapsuleWidth = Math.Ceiling(restFrame.CapsuleWidth);
+
+        double maxGain = dockSettings.EnableHoverMagnification
+            ? Math.Clamp(dockSettings.MagnificationStrength - 1.0, 0.0, 0.58)
+            : 0.0;
+        double maxExpansionAllowance = Math.Ceiling((iconSize * maxGain * 4.4) + 56.0);
+        double desiredHostWidth = Math.Min(
+            screenWidthDip,
+            Math.Max(380.0, Math.Ceiling(_restingCapsuleWidth + maxExpansionAllowance + (SideRoom * 2.0))));
+        double desiredHostHeight = Math.Ceiling(_capsuleHeight + TopOverlayRoom + bottomMargin);
+
+        // Only update HWND size when strictly needed (not during hover sweeps!)
+        bool hostResized = Math.Abs(Width - desiredHostWidth) > 28.0 ||
+                           Width < _restingCapsuleWidth + maxExpansionAllowance + (SideRoom * 1.4) ||
+                           Math.Abs(Height - desiredHostHeight) > 0.5 ||
+                           double.IsNaN(Width) || Width <= 0;
+
+        if (hostResized)
+        {
+            Width = desiredHostWidth;
+            Height = desiredHostHeight;
+            _hostCenterX = Width / 2.0;
+            RepositionCentered();
+        }
+
+        _capsuleChrome.Height = _capsuleHeight;
+        _capsuleChrome.Margin = new Thickness(0, 0, 0, bottomMargin);
+        _itemsCanvas.Height = _capsuleHeight + TopOverlayRoom;
+        _itemsCanvas.Margin = new Thickness(0, 0, 0, bottomMargin);
+        _haloCanvas.Height = _capsuleHeight + TopOverlayRoom;
+        _haloCanvas.Margin = new Thickness(0, 0, 0, bottomMargin);
+        _interactionOverlay.Margin = new Thickness(0, 0, 0, bottomMargin);
+        _tooltipRoot.Margin = new Thickness(0, 0, 0, bottomMargin);
+
+        _hiddenSlideDistance = _capsuleHeight + bottomMargin + 20.0;
+
+        // Snap initial positions on first build so tiles don't fly in from X=0
+        if (!animateDiff)
+        {
+            _capsuleWidthSpring.SnapTo(restFrame.CapsuleWidth);
+            for (int i = 0; i < _orderedSlots.Count && i < restFrame.Slots.Length; i++)
+            {
+                var slot = _orderedSlots[i];
+                var target = restFrame.Slots[i];
+                slot.CenterXSpring.SnapTo(target.CenterX);
+                if (slot.Tile is { } tile)
+                {
+                    tile.LastRestCenterX = target.RestCenterX;
+                    tile.ScaleSpring.SnapTo(1.0);
+                    tile.LiftYSpring.SnapTo(0.0);
+                }
+            }
+            ApplyFrameToVisuals(restFrame, dt: 0.0, snapOnly: true);
+        }
+        else
+        {
+            // Initialize brand-new tiles at their computed resting X so they bloom cleanly in place!
+            for (int i = 0; i < _orderedSlots.Count && i < restFrame.Slots.Length; i++)
+            {
+                var slot = _orderedSlots[i];
+                var target = restFrame.Slots[i];
+                if (!slot.HasInitialPosition)
+                {
+                    slot.HasInitialPosition = true;
+                    slot.CenterXSpring.SnapTo(target.CenterX);
+                }
+                if (slot.Tile is { } tile)
+                    tile.LastRestCenterX = target.RestCenterX;
+            }
+            EnsureRenderLoop();
+        }
 
         if (!_isFullscreenHidden && dockSettings.Enabled)
         {
-            if (!IsVisible) Show();
-            RepositionCentered();
+            if (!IsVisible)
+            {
+                Show();
+                RepositionCentered();
+            }
         }
     }
 
-    private Border MakeSeparator(int iconSize)
+    private void RebuildOrderedSlotList()
     {
-        var sep = new Border
+        _orderedSlots.Clear();
+
+        var activeTiles = _tiles;
+        bool hasLauncher = activeTiles.Any(t => t.IsLauncher && !t.IsExiting);
+        bool hasPinned = activeTiles.Any(t => !t.IsLauncher && t.App.IsPinned && !t.IsExiting);
+        bool hasUnpinned = activeTiles.Any(t => !t.IsLauncher && !t.App.IsPinned && !t.IsExiting);
+
+        bool addedLauncherSep = false;
+        bool addedPinnedSep = false;
+        int usedSepCount = 0;
+
+        DockSeparatorVisual AcquireSeparator()
+        {
+            if (usedSepCount < _separators.Count)
+            {
+                var reused = _separators[usedSepCount++];
+                reused.ApplySizing(_currentIconSize, _capsuleHeight, _bottomPadding);
+                return reused;
+            }
+
+            var created = CreateSeparatorVisual(_currentIconSize);
+            _separators.Add(created);
+            _itemsCanvas.Children.Add(created.Root);
+            usedSepCount++;
+            return created;
+        }
+
+        for (int i = 0; i < activeTiles.Count; i++)
+        {
+            var tile = activeTiles[i];
+
+            if (!tile.IsLauncher && hasLauncher && !addedLauncherSep && (hasPinned || hasUnpinned))
+            {
+                addedLauncherSep = true;
+                _orderedSlots.Add(new DockSlotEntry(AcquireSeparator()));
+            }
+
+            if (!tile.IsLauncher && !tile.App.IsPinned && !tile.IsExiting && hasPinned && !addedPinnedSep)
+            {
+                addedPinnedSep = true;
+                _orderedSlots.Add(new DockSlotEntry(AcquireSeparator()));
+            }
+
+            _orderedSlots.Add(new DockSlotEntry(tile));
+        }
+
+        // Remove any excess separators cleanly
+        for (int i = _separators.Count - 1; i >= usedSepCount; i--)
+        {
+            _itemsCanvas.Children.Remove(_separators[i].Root);
+            _separators.RemoveAt(i);
+        }
+    }
+
+    private DockLayoutFrame ComputeCurrentLayoutFrame(double cursorX, double hoverStrength)
+    {
+        _slotInputsBuffer.Clear();
+        int draggedSlotIdx = -1;
+        double tilePitch = _currentIconSize + _currentItemSpacing;
+
+        for (int i = 0; i < _orderedSlots.Count; i++)
+        {
+            var entry = _orderedSlots[i];
+            if (entry.Tile is { } tile)
+            {
+                if (ReferenceEquals(tile, _draggedTile))
+                    draggedSlotIdx = i;
+                _slotInputsBuffer.Add(new DockSlotInput(tilePitch, IsInteractive: !tile.IsExiting, Presence01: tile.PresenceSpring.Value));
+            }
+            else
+            {
+                _slotInputsBuffer.Add(new DockSlotInput(SeparatorWidth, IsInteractive: false, Presence01: 1.0));
+            }
+        }
+
+        var dock = _settingsStore.Current.Dock;
+        double mag = dock.EnableHoverMagnification ? dock.MagnificationStrength : 1.0;
+
+        return DockPhysicsEngine.ComputeLayout(
+            slots: _slotInputsBuffer,
+            iconSize: _currentIconSize,
+            itemSpacing: _currentItemSpacing,
+            horizontalPadding: _horizontalPadding,
+            cursorXFromCenter: cursorX,
+            hoverStrength01: hoverStrength,
+            magnificationStrength: mag,
+            draggedSlotIndex: draggedSlotIdx);
+    }
+
+    private void EnsureRenderLoop()
+    {
+        if (_disposed || _isRenderAttached)
+            return;
+
+        _lastRenderTime = TimeSpan.Zero;
+        _lastWallSeconds = _clock.Elapsed.TotalSeconds;
+        CompositionTarget.Rendering += OnRenderTick;
+        _isRenderAttached = true;
+    }
+
+    private void DetachRenderLoop()
+    {
+        if (!_isRenderAttached)
+            return;
+
+        CompositionTarget.Rendering -= OnRenderTick;
+        _isRenderAttached = false;
+    }
+
+    private void OnRenderTick(object? sender, EventArgs e)
+    {
+        if (_disposed)
+        {
+            DetachRenderLoop();
+            return;
+        }
+
+        double dt;
+        if (e is RenderingEventArgs re && re.RenderingTime > TimeSpan.Zero)
+        {
+            if (_lastRenderTime > TimeSpan.Zero && re.RenderingTime <= _lastRenderTime)
+                return;
+
+            dt = _lastRenderTime > TimeSpan.Zero
+                ? (re.RenderingTime - _lastRenderTime).TotalSeconds
+                : (_clock.Elapsed.TotalSeconds - _lastWallSeconds);
+            _lastRenderTime = re.RenderingTime;
+            _lastWallSeconds = _clock.Elapsed.TotalSeconds;
+        }
+        else
+        {
+            double now = _clock.Elapsed.TotalSeconds;
+            dt = now - _lastWallSeconds;
+            _lastWallSeconds = now;
+        }
+
+        if (dt <= 0.0004) return;
+        if (dt > 0.04) dt = 1.0 / 60.0;
+
+        bool reduced = IsReducedMotionActive;
+
+        // 1. Step dock visibility slide
+        double slideVal = StepOrSnap(_visibilitySpring, dt, reduced);
+        ApplySlideProgress(slideVal);
+
+        // 2. Step hover engagement & cursor tracking
+        double hoverStrength = StepOrSnap(_hoverStrengthSpring, dt, reduced);
+        double cursorX = _hasCursorSample
+            ? StepOrSnap(_cursorXSpring, dt, reduced)
+            : _rawCursorXFromCenter;
+
+        // 3. Step tile presence springs FIRST so layout reflects live entering/exiting widths
+        bool anyAnimating = !_visibilitySpring.IsSettled ||
+                            !_hoverStrengthSpring.IsSettled ||
+                            (_hasCursorSample && !_cursorXSpring.IsSettled);
+
+        bool needsExitingCleanup = false;
+        for (int i = 0; i < _tiles.Count; i++)
+        {
+            var tile = _tiles[i];
+            double p = StepOrSnap(tile.PresenceSpring, dt, reduced);
+            if (!tile.PresenceSpring.IsSettled)
+                anyAnimating = true;
+            if (tile.IsExiting && p <= 0.008)
+                needsExitingCleanup = true;
+        }
+
+        // 4. Compute analytical wave layout (zero oscillation, symmetric capsule breathing!)
+        double effectiveCursor = (_draggedTile is not null || !_isPointerOverDock && hoverStrength < 0.01)
+            ? double.NaN
+            : cursorX;
+        var frame = ComputeCurrentLayoutFrame(effectiveCursor, _draggedTile is not null ? 0.0 : hoverStrength);
+
+        // 5. Update hovered tile + gliding halo + tooltip targets
+        UpdateHoverTargets(frame, hoverStrength);
+
+        // 6. Step all slot & visual springs and push GPU transforms
+        bool slotsActive = ApplyFrameToVisuals(frame, dt, snapOnly: reduced);
+        if (slotsActive)
+            anyAnimating = true;
+
+        // 7. Cleanup fully exited tiles once invisible
+        if (needsExitingCleanup)
+        {
+            bool removedAny = false;
+            for (int i = _tiles.Count - 1; i >= 0; i--)
+            {
+                if (_tiles[i].IsExiting && _tiles[i].PresenceSpring.Value <= 0.008)
+                {
+                    _itemsCanvas.Children.Remove(_tiles[i].Root);
+                    _tiles.RemoveAt(i);
+                    removedAny = true;
+                }
+            }
+            if (removedAny)
+            {
+                RebuildOrderedSlotList();
+                anyAnimating = true;
+            }
+        }
+
+        if (!anyAnimating && _draggedTile is null)
+            DetachRenderLoop();
+    }
+
+    private void UpdateHoverTargets(DockLayoutFrame frame, double hoverStrength)
+    {
+        var dock = _settingsStore.Current.Dock;
+        int newHoverSlot = (_isPointerOverDock && _draggedTile is null && hoverStrength > 0.02)
+            ? frame.HoveredSlotIndex
+            : -1;
+
+        DockTileVisual? hoveredTile = (newHoverSlot >= 0 && newHoverSlot < _orderedSlots.Count)
+            ? _orderedSlots[newHoverSlot].Tile
+            : null;
+
+        if (hoveredTile is not null && hoveredTile.IsExiting)
+        {
+            hoveredTile = null;
+            newHoverSlot = -1;
+        }
+
+        if (newHoverSlot != _hoveredSlotIndex)
+        {
+            _hoveredSlotIndex = newHoverSlot;
+
+            if (hoveredTile is not null)
+            {
+                double targetHaloW = (_currentIconSize + 10) * (1.0 + (hoveredTile.ScaleSpring.Target - 1.0) * 0.45);
+                double haloLeft = _hostCenterX + hoveredTile.CenterXSpring.Value - (targetHaloW / 2.0);
+
+                if (_hoverHalo.Opacity < 0.05)
+                {
+                    _haloXSpring.SnapTo(haloLeft);
+                    _haloWidthSpring.SnapTo(targetHaloW);
+                }
+                else
+                {
+                    _haloXSpring.SetTarget(haloLeft, SpringConfig.DockGlide);
+                    _haloWidthSpring.SetTarget(targetHaloW, SpringConfig.DockGlide);
+                }
+
+                double targetHaloOpacity = dock.Style == DockVisualStyle.MinimalIcons ? 0.92 : 0.76;
+                _haloOpacitySpring.SetTarget(targetHaloOpacity, SpringConfig.FlyoutOpen);
+
+                if (dock.ShowTooltips && _activeContextMenu is null)
+                    ShowOrGlideTooltip(hoveredTile);
+                else
+                    HideTooltipSmoothly();
+            }
+            else
+            {
+                _haloOpacitySpring.SetTarget(0.0, SpringConfig.FlyoutClose);
+                HideTooltipSmoothly();
+            }
+        }
+        else if (hoveredTile is not null)
+        {
+            // Continuously track the hovered tile's displaced center & magnified height smoothly!
+            double targetHaloW = (_currentIconSize + 10) * (1.0 + (hoveredTile.ScaleSpring.Value - 1.0) * 0.35);
+            double haloLeft = _hostCenterX + hoveredTile.CenterXSpring.Value - (targetHaloW / 2.0);
+            _haloXSpring.SetTarget(haloLeft, SpringConfig.DockGlide);
+            _haloWidthSpring.SetTarget(targetHaloW, SpringConfig.DockGlide);
+
+            if (dock.ShowTooltips && _isTooltipShown && _activeContextMenu is null)
+            {
+                double tipX = ComputeTooltipX(hoveredTile.CenterXSpring.Value, hoveredTile.CachedTooltipWidth);
+                double tipY = ComputeTooltipY(hoveredTile);
+                _tooltipXSpring.SetTarget(tipX, SpringConfig.DockGlide);
+                _tooltipYSpring.SetTarget(tipY, SpringConfig.DockGlide);
+            }
+        }
+    }
+
+    private bool ApplyFrameToVisuals(DockLayoutFrame frame, double dt, bool snapOnly)
+    {
+        bool anyActive = false;
+        double nowSec = _clock.Elapsed.TotalSeconds;
+        double tilePitch = _currentIconSize + _currentItemSpacing;
+        double maxLiveTopLift = 0.0;
+
+        // 1. Capsule width breathes symmetrically with the wave!
+        _capsuleWidthSpring.SetTarget(frame.CapsuleWidth, SpringConfig.DockReflow);
+        double capsuleW = Math.Max(48.0, StepOrSnap(_capsuleWidthSpring, dt, snapOnly));
+        if (!_capsuleWidthSpring.IsSettled) anyActive = true;
+
+        _capsuleChrome.Width = capsuleW;
+
+        // 2. Position every tile & separator purely via GPU RenderTransforms!
+        for (int i = 0; i < _orderedSlots.Count && i < frame.Slots.Length; i++)
+        {
+            var entry = _orderedSlots[i];
+            var target = frame.Slots[i];
+
+            if (entry.Tile is { } tile)
+            {
+                tile.LastRestCenterX = target.RestCenterX;
+
+                bool isDragged = ReferenceEquals(tile, _draggedTile);
+                double desiredX = isDragged ? _dragCurrentXFromCenter : target.CenterX;
+                double desiredScale = isDragged ? 1.0 : target.Scale;
+                double desiredLift = isDragged ? -9.0 : target.LiftY;
+
+                if (isDragged)
+                {
+                    tile.CenterXSpring.SnapTo(desiredX);
+                }
+                else
+                {
+                    tile.CenterXSpring.SetTarget(desiredX, SpringConfig.DockReflow);
+                }
+
+                tile.ScaleSpring.SetTarget(desiredScale, SpringConfig.DockWave);
+                tile.LiftYSpring.SetTarget(desiredLift, SpringConfig.DockWave);
+
+                double curX = StepOrSnap(tile.CenterXSpring, dt, snapOnly);
+                double curScale = StepOrSnap(tile.ScaleSpring, dt, snapOnly);
+                double curLift = StepOrSnap(tile.LiftYSpring, dt, snapOnly);
+                double curPress = StepOrSnap(tile.PressSpring, dt, snapOnly);
+                double curIndW = StepOrSnap(tile.IndicatorWidthSpring, dt, snapOnly);
+                double curPresence = Math.Clamp(tile.PresenceSpring.Value, 0.0, 1.0);
+
+                // Authentic macOS parabolic gravity bounce on app launch
+                double bounceY = 0.0;
+                double bounceSX = 1.0;
+                double bounceSY = 1.0;
+                if (tile.IsBouncing)
+                {
+                    if (snapOnly)
+                    {
+                        tile.IsBouncing = false;
+                    }
+                    else
+                    {
+                        var (offY, sx, sy, done) = DockPhysicsEngine.EvaluateLaunchBounce(nowSec - tile.BounceStartSec, peakHeightDip: Math.Max(14.0, _currentIconSize * 0.46));
+                        bounceY = offY;
+                        bounceSX = sx;
+                        bounceSY = sy;
+                        if (done)
+                            tile.IsBouncing = false;
+                        else
+                            anyActive = true;
+                    }
+                }
+
+                if (!tile.CenterXSpring.IsSettled ||
+                    !tile.ScaleSpring.IsSettled ||
+                    !tile.LiftYSpring.IsSettled ||
+                    !tile.PressSpring.IsSettled ||
+                    !tile.IndicatorWidthSpring.IsSettled)
+                {
+                    anyActive = true;
+                }
+
+                // Presence entry/exit ease (bloom up gently from the dock floor)
+                double presenceScale = 0.35 + (0.65 * curPresence);
+                double presenceDropY = 12.0 * (1.0 - curPresence);
+
+                tile.SlotTranslate.X = _hostCenterX + curX - (tilePitch / 2.0);
+                tile.SlotTranslate.Y = presenceDropY;
+                tile.Root.Opacity = curPresence;
+
+                double finalScaleX = curScale * curPress * bounceSX * presenceScale;
+                double finalScaleY = curScale * curPress * bounceSY * presenceScale;
+                tile.IconScale.ScaleX = finalScaleX;
+                tile.IconScale.ScaleY = finalScaleY;
+                tile.IconTranslate.Y = curLift + bounceY;
+
+                // Subtle grounding contact shadow softens as icon lifts higher
+                double liftFactor = Math.Clamp((-curLift - bounceY) / 22.0, 0.0, 1.0);
+                tile.ContactShadow.Opacity = 0.55 * (1.0 - liftFactor * 0.55) * curPresence;
+                tile.ContactShadowScale.ScaleX = Math.Max(0.65, curScale * (1.0 - liftFactor * 0.2));
+
+                if (!tile.IsLauncher)
+                    tile.IndicatorPrimary.Width = Math.Max(3.0, curIndW);
+
+                double extraUp = Math.Max(0.0, (_currentIconSize * (curScale - 1.0)) + (-curLift));
+                if (extraUp > maxLiveTopLift)
+                    maxLiveTopLift = extraUp;
+            }
+            else if (entry.Separator is { } sep)
+            {
+                sep.CenterXSpring.SetTarget(target.CenterX, SpringConfig.DockReflow);
+                double curX = StepOrSnap(sep.CenterXSpring, dt, snapOnly);
+                if (!sep.CenterXSpring.IsSettled) anyActive = true;
+                sep.Translate.X = _hostCenterX + curX - (SeparatorWidth / 2.0);
+            }
+        }
+
+        // 3. Keep the unified interaction overlay seamlessly aligned to the live capsule + magnified top!
+        double overlayHeight = _capsuleHeight + (_isPointerOverDock ? Math.Ceiling(maxLiveTopLift + 12.0) : 0.0);
+        _interactionOverlay.Width = capsuleW;
+        _interactionOverlay.Height = overlayHeight;
+        _overlayTranslate.X = _hostCenterX - (capsuleW / 2.0);
+
+        // 4. Step hover halo
+        double haloX = StepOrSnap(_haloXSpring, dt, snapOnly);
+        double haloW = Math.Max(24.0, StepOrSnap(_haloWidthSpring, dt, snapOnly));
+        double haloOp = Math.Clamp(StepOrSnap(_haloOpacitySpring, dt, snapOnly), 0.0, 1.0);
+        _haloTranslate.X = haloX;
+        _hoverHalo.Width = haloW;
+        _hoverHalo.Opacity = haloOp;
+        if (!_haloXSpring.IsSettled || !_haloWidthSpring.IsSettled || !_haloOpacitySpring.IsSettled)
+            anyActive = true;
+
+        // 5. Step gliding tooltip pill
+        double tipX = StepOrSnap(_tooltipXSpring, dt, snapOnly);
+        double tipY = StepOrSnap(_tooltipYSpring, dt, snapOnly);
+        double tipOp = Math.Clamp(StepOrSnap(_tooltipOpacitySpring, dt, snapOnly), 0.0, 1.0);
+        _tooltipTranslate.X = tipX;
+        _tooltipTranslate.Y = tipY + (6.0 * (1.0 - tipOp));
+        double tipScale = 0.93 + (0.07 * tipOp);
+        _tooltipScale.ScaleX = tipScale;
+        _tooltipScale.ScaleY = tipScale;
+        _tooltipRoot.Opacity = tipOp;
+        if (!_tooltipXSpring.IsSettled || !_tooltipYSpring.IsSettled || !_tooltipOpacitySpring.IsSettled)
+            anyActive = true;
+
+        return anyActive;
+    }
+
+    private static double StepOrSnap(DampedSpring spring, double dt, bool snap)
+    {
+        if (snap)
+        {
+            spring.SnapTo(spring.Target);
+            return spring.Value;
+        }
+        return spring.Step(dt);
+    }
+
+    private DockTileVisual? FindTileAtPointerX(double xFromCenter)
+    {
+        DockTileVisual? best = null;
+        double bestDist = double.MaxValue;
+        double maxHitRadius = (_currentIconSize + _currentItemSpacing) * 0.72;
+
+        for (int i = 0; i < _tiles.Count; i++)
+        {
+            var t = _tiles[i];
+            if (t.IsExiting) continue;
+            double d = Math.Abs(xFromCenter - t.CenterXSpring.Value);
+            if (d < bestDist)
+            {
+                bestDist = d;
+                best = t;
+            }
+        }
+
+        return best is not null && bestDist <= maxHitRadius ? best : null;
+    }
+
+    private DockSeparatorVisual CreateSeparatorVisual(int iconSize)
+    {
+        var line = new Border
         {
             Width = 1,
             Height = Math.Round(iconSize * 0.56),
-            Margin = new Thickness(6, 0, 6, 4),
-            VerticalAlignment = VerticalAlignment.Center,
-            Opacity = 0.72,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, _bottomPadding + 10 + Math.Round(iconSize * 0.16)),
+            Opacity = 0.65,
             IsHitTestVisible = false
         };
-        sep.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
-        return sep;
+        line.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+
+        var translate = new TranslateTransform(0, 0);
+        var host = new Grid
+        {
+            Width = SeparatorWidth,
+            Height = _capsuleHeight,
+            IsHitTestVisible = false,
+            RenderTransform = translate
+        };
+        Canvas.SetBottom(host, 0);
+        host.Children.Add(line);
+
+        return new DockSeparatorVisual(host, line, translate, new DampedSpring(0.0, SpringConfig.DockReflow));
     }
 
-    private DockTileState CreateLauncherTile(int iconSize, double tilePitch, double tileHeight, int tileIndex, double centerX)
+    private DockTileVisual CreateLauncherVisual(string key, int iconSize, double tilePitch, double tileHeight)
     {
-        var outer = new Grid
-        {
-            Width = tilePitch,
-            Height = tileHeight,
-            Background = Brushes.Transparent,
-            Cursor = Cursors.Hand,
-            ClipToBounds = false
-        };
+        var slotTranslate = new TranslateTransform(0, 0);
+        var iconScale = new ScaleTransform(1.0, 1.0);
+        var iconTranslate = new TranslateTransform(0, 0);
+        var iconTg = new TransformGroup();
+        iconTg.Children.Add(iconScale);
+        iconTg.Children.Add(iconTranslate);
 
-        var waveScale = new ScaleTransform(1.0, 1.0);
-        var pressScale = new ScaleTransform(1.0, 1.0);
-        var translate = new TranslateTransform(0, 0);
-        var tg = new TransformGroup();
-        tg.Children.Add(pressScale);
-        tg.Children.Add(waveScale);
-        tg.Children.Add(translate);
+        var shadowScale = new ScaleTransform(1.0, 1.0);
+        var contactShadow = new Ellipse
+        {
+            Width = Math.Round(iconSize * 0.68),
+            Height = 4.5,
+            Fill = IconContactShadowBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 6),
+            RenderTransform = shadowScale,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            Opacity = 0.45,
+            IsHitTestVisible = false
+        };
 
         var glyph = new TextBlock
         {
-            Text = "\uE721", // Crisp search icon
+            Text = "\uE721",
             FontSize = Math.Max(14, iconSize * 0.44),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
@@ -749,81 +1759,13 @@ public sealed class DockWindow : Window, IShellModule
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(0, 0, 0, 8),
-            RenderTransform = tg,
+            RenderTransform = iconTg,
             RenderTransformOrigin = new Point(0.5, 0.92),
             IsHitTestVisible = false,
             Child = glyph
         };
         badge.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
         badge.SetResourceReference(Border.BorderBrushProperty, "AccentBorderBrush");
-
-        var dummyIndicator = new Border { Visibility = Visibility.Collapsed, IsHitTestVisible = false };
-        var dummyIndicator2 = new Border { Visibility = Visibility.Collapsed, IsHitTestVisible = false };
-
-        outer.Children.Add(badge);
-
-        var state = new DockTileState(
-            tileIndex,
-            centerX,
-            outer,
-            dummyIndicator,
-            dummyIndicator2,
-            waveScale,
-            pressScale,
-            translate,
-            new DampedSpring(0.0, SpringConfig.DockWave),
-            new DampedSpring(1.0, SpringConfig.DockLift),
-            new DampedSpring(0.0, SpringConfig.SelectionGlide),
-            app: new DockAppInfo("spotlight", "Search", string.Empty, null, true, false, false, Array.Empty<nint>()),
-            label: "Search",
-            badge: "Alt+Space",
-            isLauncher: true);
-
-        outer.MouseLeftButtonDown += (_, e) =>
-        {
-            if (e.ButtonState != MouseButtonState.Pressed) return;
-            _springHost.Animate(state.PressSpring, 0.86, state.ApplyPress, SpringConfig.SwitcherClose);
-        };
-        outer.MouseLeftButtonUp += (_, e) =>
-        {
-            e.Handled = true;
-            _springHost.Animate(state.PressSpring, 1.0, state.ApplyPress, SpringConfig.DockLift);
-            _openSpotlightAction?.Invoke();
-        };
-        outer.MouseLeave += (_, _) =>
-        {
-            if (Math.Abs(state.PressSpring.Target - 1.0) > 0.001)
-                _springHost.Animate(state.PressSpring, 1.0, state.ApplyPress, SpringConfig.DockLift);
-        };
-
-        return state;
-    }
-
-    private DockTileState CreateAppTile(
-        DockAppInfo app,
-        int iconSize,
-        double tilePitch,
-        double tileHeight,
-        int tileIndex,
-        double centerX,
-        bool showIndicators)
-    {
-        var outer = new Grid
-        {
-            Width = tilePitch,
-            Height = tileHeight,
-            Background = Brushes.Transparent,
-            Cursor = Cursors.Hand,
-            ClipToBounds = false
-        };
-
-        var waveScale = new ScaleTransform(1.0, 1.0);
-        var pressScale = new ScaleTransform(1.0, 1.0);
-        var translate = new TranslateTransform(0, 0);
-        var tg = new TransformGroup();
-        tg.Children.Add(pressScale);
-        tg.Children.Add(waveScale);
-        tg.Children.Add(translate);
 
         var iconSlot = new Grid
         {
@@ -832,14 +1774,90 @@ public sealed class DockWindow : Window, IShellModule
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom,
             Margin = new Thickness(0, 0, 0, 8),
-            RenderTransform = tg,
-            RenderTransformOrigin = new Point(0.5, 0.94), // Anchored cleanly on bottom baseline like macOS!
+            RenderTransform = iconTg,
+            RenderTransformOrigin = new Point(0.5, 0.92),
+            IsHitTestVisible = false
+        };
+        badge.Margin = new Thickness(0);
+        badge.RenderTransform = null;
+        iconSlot.Children.Add(badge);
+
+        var root = new Grid
+        {
+            Width = tilePitch,
+            Height = tileHeight,
+            IsHitTestVisible = false,
+            ClipToBounds = false,
+            RenderTransform = slotTranslate
+        };
+        Panel.SetZIndex(root, 10);
+        Canvas.SetBottom(root, _bottomPadding);
+        root.Children.Add(contactShadow);
+        root.Children.Add(iconSlot);
+
+        var dummyInd1 = new Border { Visibility = Visibility.Collapsed };
+        var dummyInd2 = new Border { Visibility = Visibility.Collapsed };
+
+        return new DockTileVisual(
+            tileKey: key,
+            root: root,
+            iconSlot: iconSlot,
+            contactShadow: contactShadow,
+            contactShadowScale: shadowScale,
+            indicatorPrimary: dummyInd1,
+            indicatorSecondary: dummyInd2,
+            slotTranslate: slotTranslate,
+            iconScale: iconScale,
+            iconTranslate: iconTranslate,
+            app: new DockAppInfo(key, "Search", string.Empty, null, true, false, false, Array.Empty<nint>()),
+            label: "Search",
+            badge: "Alt+Space",
+            isLauncher: true,
+            initialIndWidth: 0);
+    }
+
+    private DockTileVisual CreateAppVisual(
+        string key,
+        DockAppInfo app,
+        int iconSize,
+        double tilePitch,
+        double tileHeight,
+        bool showIndicators)
+    {
+        var slotTranslate = new TranslateTransform(0, 0);
+        var iconScale = new ScaleTransform(1.0, 1.0);
+        var iconTranslate = new TranslateTransform(0, 0);
+        var iconTg = new TransformGroup();
+        iconTg.Children.Add(iconScale);
+        iconTg.Children.Add(iconTranslate);
+
+        var shadowScale = new ScaleTransform(1.0, 1.0);
+        var contactShadow = new Ellipse
+        {
+            Width = Math.Round(iconSize * 0.68),
+            Height = 4.5,
+            Fill = IconContactShadowBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 6),
+            RenderTransform = shadowScale,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            Opacity = 0.5,
             IsHitTestVisible = false
         };
 
-        PopulateTileIcon(iconSlot, app, iconSize);
+        var iconSlot = new Grid
+        {
+            Width = iconSize,
+            Height = iconSize,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 8),
+            RenderTransform = iconTg,
+            RenderTransformOrigin = new Point(0.5, 0.94),
+            IsHitTestVisible = false
+        };
 
-        // Crisp running/focused indicator row
         var indicatorsRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -867,89 +1885,59 @@ public sealed class DockWindow : Window, IShellModule
         indicatorsRow.Children.Add(indicatorPrimary);
         indicatorsRow.Children.Add(indicatorSecondary);
 
-        outer.Children.Add(iconSlot);
-        outer.Children.Add(indicatorsRow);
-
-        var state = new DockTileState(
-            tileIndex,
-            centerX,
-            outer,
-            indicatorPrimary,
-            indicatorSecondary,
-            waveScale,
-            pressScale,
-            translate,
-            new DampedSpring(0.0, SpringConfig.DockWave),
-            new DampedSpring(1.0, SpringConfig.DockLift),
-            new DampedSpring(app.IsFocused ? 14.0 : 4.8, SpringConfig.SelectionGlide),
-            app,
-            app.Name,
-            FormatTileBadge(app),
-            isLauncher: false);
-
-        UpdateTileIndicator(state, app, showIndicators, animate: false);
-
-        outer.MouseLeftButtonDown += (_, e) =>
+        var root = new Grid
         {
-            if (e.ButtonState != MouseButtonState.Pressed) return;
-            _springHost.Animate(state.PressSpring, 0.86, state.ApplyPress, SpringConfig.SwitcherClose);
+            Width = tilePitch,
+            Height = tileHeight,
+            IsHitTestVisible = false,
+            ClipToBounds = false,
+            RenderTransform = slotTranslate
         };
+        Panel.SetZIndex(root, 10);
+        Canvas.SetBottom(root, _bottomPadding);
+        root.Children.Add(contactShadow);
+        root.Children.Add(iconSlot);
+        root.Children.Add(indicatorsRow);
 
-        outer.MouseLeftButtonUp += (_, e) =>
-        {
-            e.Handled = true;
-            _springHost.Animate(state.PressSpring, 1.0, state.ApplyPress, SpringConfig.DockLift);
+        double initIndW = app.IsFocused ? 14.0 : app.IsRunningOnOtherWorkspace ? 5.0 : 4.8;
+        var tile = new DockTileVisual(
+            tileKey: key,
+            root: root,
+            iconSlot: iconSlot,
+            contactShadow: contactShadow,
+            contactShadowScale: shadowScale,
+            indicatorPrimary: indicatorPrimary,
+            indicatorSecondary: indicatorSecondary,
+            slotTranslate: slotTranslate,
+            iconScale: iconScale,
+            iconTranslate: iconTranslate,
+            app: app,
+            label: app.Name,
+            badge: FormatTileBadge(app),
+            isLauncher: false,
+            initialIndWidth: initIndW);
 
-            var currentApp = state.App;
-            if (!currentApp.IsRunning && !currentApp.IsRunningOnOtherWorkspace)
-            {
-                // Playful crisp launch bounce that always settles cleanly back to 1.0x
-                state.PressSpring.SnapTo(1.18);
-                _springHost.Animate(state.PressSpring, 1.0, state.ApplyPress, SpringConfig.NotchOpen);
-            }
-
-            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0)
-                _runningApps.LaunchNewInstance(currentApp);
-            else
-                _runningApps.ActivateOrLaunch(currentApp);
-        };
-
-        outer.MouseLeave += (_, _) =>
-        {
-            if (Math.Abs(state.PressSpring.Target - 1.0) > 0.001)
-                _springHost.Animate(state.PressSpring, 1.0, state.ApplyPress, SpringConfig.DockLift);
-        };
-
-        outer.MouseDown += (_, e) =>
-        {
-            if (e.ChangedButton == MouseButton.Middle)
-            {
-                e.Handled = true;
-                _runningApps.LaunchNewInstance(state.App);
-            }
-        };
-
-        outer.ContextMenu = BuildContextMenu(app);
-        return state;
+        UpdateTileIndicator(tile, app, showIndicators, animate: false);
+        LoadTileIconAsync(tile, app, iconSize);
+        return tile;
     }
 
-    private void PopulateTileIcon(Grid iconSlot, DockAppInfo app, int iconSize)
+    private void LoadTileIconAsync(DockTileVisual tile, DockAppInfo app, int iconSize)
     {
-        nint primaryHwnd = app.WindowHandles.Count > 0 ? app.WindowHandles[0] : 0;
-        string cacheKey = !string.IsNullOrWhiteSpace(app.ExecutablePath)
-            ? app.ExecutablePath
-            : $"hwnd:{primaryHwnd}";
-
+        string cacheKey = GetIconCacheKey(app);
         if (_iconCache.TryGetValue(cacheKey, out var cached) && cached is not null)
         {
-            iconSlot.Children.Add(MakeCrispIcon(cached, iconSize - 2));
+            tile.SetIconImage(cached, iconSize);
             return;
         }
 
-        iconSlot.Children.Add(MakeFallbackGlyph(app.Name, iconSize));
+        if (tile.IconSlot.Children.Count == 0)
+            tile.IconSlot.Children.Add(MakeFallbackGlyph(app.Name, iconSize));
 
+        nint primaryHwnd = app.WindowHandles.Count > 0 ? app.WindowHandles[0] : 0;
         string exePath = app.ExecutablePath;
-        long gen = _rebuildGeneration;
+        long gen = Interlocked.Increment(ref _iconLoadGeneration);
+
         _ = Task.Run(() =>
         {
             BitmapSource? bmp = null;
@@ -957,14 +1945,13 @@ public sealed class DockWindow : Window, IShellModule
             {
                 byte[]? png = _iconProvider.GetAppIconPng(exePath, primaryHwnd);
                 if (png is { Length: > 0 })
-                    bmp = BitmapHelper.FromBytes(png, decodePixelWidth: 128);
+                    bmp = BitmapHelper.FromBytes(png, decodePixelWidth: 192);
             }
             catch { }
 
-            // Do not permanently cache null so slow-starting apps can resolve their icon on next refresh
             if (bmp is null) return;
 
-            if (_iconCache.Count >= 128)
+            if (_iconCache.Count >= 160)
                 _iconCache.Clear();
             _iconCache[cacheKey] = bmp;
 
@@ -972,26 +1959,19 @@ public sealed class DockWindow : Window, IShellModule
 
             _ = Dispatcher.BeginInvoke(() =>
             {
-                if (_disposed || gen != _rebuildGeneration) return;
-                iconSlot.Children.Clear();
-                iconSlot.Children.Add(MakeCrispIcon(bmp, iconSize - 2));
+                if (_disposed || tile.IsExiting) return;
+                _ = gen;
+                tile.SetIconImage(bmp, _currentIconSize);
             });
         });
     }
 
-    private static Image MakeCrispIcon(BitmapSource bmp, double size)
+    private static string GetIconCacheKey(DockAppInfo app)
     {
-        var img = new Image
-        {
-            Source = bmp,
-            Width = size,
-            Height = size,
-            Stretch = Stretch.Uniform,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-        return img;
+        nint primaryHwnd = app.WindowHandles.Count > 0 ? app.WindowHandles[0] : 0;
+        return !string.IsNullOrWhiteSpace(app.ExecutablePath)
+            ? app.ExecutablePath
+            : $"hwnd:{primaryHwnd}";
     }
 
     private static Border MakeFallbackGlyph(string name, int iconSize)
@@ -1018,7 +1998,7 @@ public sealed class DockWindow : Window, IShellModule
         return badge;
     }
 
-    private void UpdateTileIndicator(DockTileState tile, DockAppInfo app, bool showIndicators, bool animate)
+    private void UpdateTileIndicator(DockTileVisual tile, DockAppInfo app, bool showIndicators, bool animate)
     {
         if (tile.IsLauncher) return;
 
@@ -1050,217 +2030,114 @@ public sealed class DockWindow : Window, IShellModule
         if (multi)
             tile.IndicatorSecondary.SetResourceReference(Border.BackgroundProperty, app.IsFocused ? "AccentBrush" : "TextMutedBrush");
 
-        if (!animate)
+        if (!animate || IsReducedMotionActive)
         {
             tile.IndicatorWidthSpring.SnapTo(targetW);
             tile.IndicatorPrimary.Width = targetW;
         }
         else
         {
-            _springHost.Animate(tile.IndicatorWidthSpring, targetW, tile.ApplyIndicator, SpringConfig.SelectionGlide);
+            tile.IndicatorWidthSpring.SetTarget(targetW, SpringConfig.SelectionGlide);
+            EnsureRenderLoop();
         }
     }
 
-    private void UpdateContinuousWave(double cursorXInStrip)
+    private void ShowOrGlideTooltip(DockTileVisual tile)
     {
-        if (_tiles.Count == 0) return;
-
-        var dock = _settingsStore.Current.Dock;
-        bool enableMagnify = dock.EnableHoverMagnification && dock.MagnificationStrength > 1.01;
-        double maxGain = Math.Clamp(dock.MagnificationStrength - 1.0, 0.0, 0.48);
-        double pitch = _currentIconSize + _currentItemSpacing;
-        double sigma = pitch * 1.12;
-        double twoSigmaSq = 2.0 * sigma * sigma;
-
-        DockTileState? closest = null;
-        double closestDist = double.MaxValue;
-
-        for (int i = 0; i < _tiles.Count; i++)
+        _tooltipName.Text = tile.Label;
+        if (!string.IsNullOrWhiteSpace(tile.Badge))
         {
-            var tile = _tiles[i];
-            double dx = Math.Abs(cursorXInStrip - tile.CenterX);
-            if (dx < closestDist)
-            {
-                closestDist = dx;
-                closest = tile;
-            }
-
-            tile.MaxGain = maxGain;
-            double weight = enableMagnify ? Math.Exp(-(dx * dx) / twoSigmaSq) : 0.0;
-            if (weight < 0.015) weight = 0.0;
-
-            _springHost.Animate(tile.WaveSpring, weight, tile.ApplyWave, SpringConfig.DockWave);
-        }
-
-        int newHoverIdx = closest is not null && closestDist <= pitch * 0.65 ? closest.Index : -1;
-        if (newHoverIdx != _hoveredTileIndex)
-        {
-            _hoveredTileIndex = newHoverIdx;
-
-            if (newHoverIdx >= 0 && closest is not null)
-            {
-                // Liquid hover halo glides effortlessly between icons!
-                double haloLeft = _horizontalPadding + closest.CenterX - (_hoverHalo.Width / 2.0);
-                if (_hoverHalo.Opacity < 0.05)
-                {
-                    _haloXSpring.SnapTo(haloLeft);
-                    _haloTranslate.X = haloLeft;
-                }
-                else
-                {
-                    _springHost.Animate(_haloXSpring, haloLeft, _applyHaloXDelegate, SpringConfig.DockGlide);
-                }
-                _springHost.Animate(_haloOpacitySpring, dock.Style == DockVisualStyle.MinimalIcons ? 0.9 : 0.72, _applyHaloOpacityDelegate, SpringConfig.FlyoutOpen);
-
-                if (dock.ShowTooltips)
-                    ShowOrGlideTooltip(closest.Label, closest.Badge, closest.CenterX);
-                else
-                    HideTooltipSmoothly();
-            }
-            else
-            {
-                _springHost.Animate(_haloOpacitySpring, 0.0, _applyHaloOpacityDelegate, SpringConfig.FlyoutClose);
-                HideTooltipSmoothly();
-            }
-        }
-        else if (newHoverIdx >= 0 && closest is not null && dock.ShowTooltips)
-        {
-            double targetX = ComputeTooltipX(closest.CenterX);
-            _springHost.Animate(_tooltipXSpring, targetX, _applyTooltipXDelegate, SpringConfig.DockGlide);
-        }
-    }
-
-    private void ClearHoverWave()
-    {
-        _hoveredTileIndex = -1;
-        _springHost.Animate(_haloOpacitySpring, 0.0, _applyHaloOpacityDelegate, SpringConfig.FlyoutClose);
-        HideTooltipSmoothly();
-
-        for (int i = 0; i < _tiles.Count; i++)
-        {
-            var tile = _tiles[i];
-            _springHost.Animate(tile.WaveSpring, 0.0, tile.ApplyWave, SpringConfig.DockWave);
-        }
-    }
-
-    private void UpdateTooltipText(string name, string? badge)
-    {
-        _tooltipName.Text = name;
-        if (!string.IsNullOrWhiteSpace(badge))
-        {
-            _tooltipBadgeText.Text = badge;
+            _tooltipBadgeText.Text = tile.Badge;
             _tooltipBadge.Visibility = Visibility.Visible;
         }
         else
         {
             _tooltipBadge.Visibility = Visibility.Collapsed;
         }
-        _tooltipPill.UpdateLayout();
+
+        double tipX = ComputeTooltipX(tile.CenterXSpring.Value, tile.CachedTooltipWidth);
+        double tipY = ComputeTooltipY(tile);
+
+        if (!_isTooltipShown)
+        {
+            _isTooltipShown = true;
+            _tooltipXSpring.SnapTo(tipX);
+            _tooltipYSpring.SnapTo(tipY);
+            _tooltipOpacitySpring.SetTarget(1.0, SpringConfig.FlyoutOpen);
+        }
+        else
+        {
+            _tooltipXSpring.SetTarget(tipX, SpringConfig.DockGlide);
+            _tooltipYSpring.SetTarget(tipY, SpringConfig.DockGlide);
+            _tooltipOpacitySpring.SetTarget(1.0, SpringConfig.FlyoutOpen);
+        }
+
+        EnsureRenderLoop();
     }
 
-    private double ComputeTooltipX(double tileCenterXInStrip)
+    private double ComputeTooltipX(double tileCenterXFromCenter, double estimatedWidth)
     {
-        double w = _tooltipPill.ActualWidth > 10 ? _tooltipPill.ActualWidth : EstimateTooltipWidth(_tooltipName.Text, _tooltipBadgeText.Text);
-        double desired = _horizontalPadding + tileCenterXInStrip - (w / 2.0);
-        return Math.Clamp(desired, -SideRoom + 8, _capsuleWidth + SideRoom - w - 8);
+        double w = estimatedWidth > 20 ? estimatedWidth : 80.0;
+        double desired = _hostCenterX + tileCenterXFromCenter - (w / 2.0);
+        return Math.Clamp(desired, 8.0, Math.Max(8.0, Width - w - 8.0));
     }
 
-    private double EstimateTooltipWidth(string name, string badge)
+    private double ComputeTooltipY(DockTileVisual tile)
     {
-        double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        // Float cleanly 12px above the hovered icon's magnified top edge!
+        double magExtra = Math.Max(0.0, (_currentIconSize * (tile.ScaleSpring.Target - 1.0)) + (-tile.LiftYSpring.Target));
+        return -(_capsuleHeight + 12.0 + magExtra);
+    }
+
+    private double EstimateTooltipWidth(string name, string? badge)
+    {
+        double dpi = 1.0;
+        try { dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip; } catch { }
+
         var ft = new FormattedText(
-            name,
+            name ?? string.Empty,
             CultureInfo.CurrentUICulture,
             FlowDirection.LeftToRight,
             new Typeface(_tooltipName.FontFamily, FontStyles.Normal, FontWeights.Medium, FontStretches.Normal),
             _tooltipName.FontSize,
             Brushes.White,
             dpi);
-        double w = ft.Width + 24;
+
+        double w = ft.Width + 24.0;
         if (!string.IsNullOrWhiteSpace(badge))
-            w += 42;
-        return Math.Clamp(Math.Ceiling(w), 52, 280);
-    }
-
-    private void ShowOrGlideTooltip(string name, string? badge, double tileCenterXInStrip)
-    {
-        UpdateTooltipText(name, badge);
-        double targetX = ComputeTooltipX(tileCenterXInStrip);
-
-        if (!_isTooltipShown)
         {
-            _isTooltipShown = true;
-            _tooltipXSpring.SnapTo(targetX);
-            _tooltipTranslate.X = targetX;
-            _springHost.Animate(_tooltipOpacitySpring, 1.0, _applyTooltipOpacityDelegate, SpringConfig.FlyoutOpen);
+            var bt = new FormattedText(
+                badge,
+                CultureInfo.CurrentUICulture,
+                FlowDirection.LeftToRight,
+                new Typeface(_tooltipBadgeText.FontFamily, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal),
+                _tooltipBadgeText.FontSize,
+                Brushes.White,
+                dpi);
+            w += bt.Width + 16.0;
         }
-        else
-        {
-            _springHost.Animate(_tooltipXSpring, targetX, _applyTooltipXDelegate, SpringConfig.DockGlide);
-        }
+
+        return Math.Clamp(Math.Ceiling(w), 48.0, 290.0);
     }
 
     private void HideTooltipSmoothly()
     {
         if (!_isTooltipShown) return;
         _isTooltipShown = false;
-        _springHost.Animate(_tooltipOpacitySpring, 0.0, _applyTooltipOpacityDelegate, SpringConfig.FlyoutClose);
+        _tooltipOpacitySpring.SetTarget(0.0, SpringConfig.FlyoutClose);
+        EnsureRenderLoop();
     }
 
     private void HideTooltipImmediate()
     {
         _isTooltipShown = false;
         _tooltipOpacitySpring.SnapTo(0.0);
-        ApplyTooltipOpacity(0.0);
-    }
-
-    private void ApplyTooltipOpacity(double p)
-    {
-        double c = Math.Clamp(p, 0.0, 1.0);
-        _tooltipPill.Opacity = c;
-        _tooltipTranslate.Y = 5.0 * (1.0 - c);
-        double s = 0.94 + (0.06 * c);
-        _tooltipScale.ScaleX = s;
-        _tooltipScale.ScaleY = s;
-    }
-
-    private ContextMenu BuildContextMenu(DockAppInfo app)
-    {
-        var menu = new ContextMenu();
-
-        var openNew = new MenuItem { Header = $"Open new {app.Name} window" };
-        openNew.Click += (_, _) => _runningApps.LaunchNewInstance(app);
-        menu.Items.Add(openNew);
-
-        var pinToggle = new MenuItem { Header = app.IsPinned ? "Unpin from Dock" : "Pin to Dock" };
-        pinToggle.Click += (_, _) => TogglePin(app);
-        menu.Items.Add(pinToggle);
-
-        if (app.IsRunning)
-        {
-            menu.Items.Add(new Separator());
-            var closeItem = new MenuItem { Header = app.WindowHandles.Count > 1 ? "Close all windows" : "Close window" };
-            closeItem.Click += (_, _) => _runningApps.CloseAllWindows(app);
-            menu.Items.Add(closeItem);
-        }
-
-        return menu;
-    }
-
-    private void TogglePin(DockAppInfo app)
-    {
-        var settings = _settingsStore.Current;
-        if (app.IsPinned)
-            settings.Dock.PinnedApps.RemoveAll(p => string.Equals(p.Id, app.Id, StringComparison.OrdinalIgnoreCase));
-        else
-            settings.Dock.PinnedApps.Add(new PinnedAppEntry(app.Id, app.Name, app.ExecutablePath, app.Arguments));
-
-        _settingsStore.Save(settings);
+        _tooltipRoot.Opacity = 0.0;
     }
 
     private void EvaluateVisibility()
     {
-        if (_isFullscreenHidden || !_settingsStore.Current.Dock.Enabled || _tiles.Count == 0)
+        if (_isFullscreenHidden || !_settingsStore.Current.Dock.Enabled || !HasVisibleTiles())
             return;
 
         var mode = _settingsStore.Current.Dock.VisibilityMode;
@@ -1270,12 +2147,67 @@ public sealed class DockWindow : Window, IShellModule
             return;
         }
 
-        bool cursorAtBottomEdge = _runningApps.IsCursorAtBottomEdge(thresholdPx: 6);
-        bool recentlyHovered = (Environment.TickCount64 - _lastPointerOverTickMs) < 320;
-        if (_isPointerOverDock || cursorAtBottomEdge || recentlyHovered)
+        // Never hide while interacting, dragging, or showing context menu
+        if (_isPointerOverDock || _draggedTile is not null || _activeContextMenu is not null)
         {
             UpdateDockSlide(show: true);
+            SetDodgeTimerFast(true);
             return;
+        }
+
+        var mon = WindowEffectsBridge.Current?.GetPrimaryMonitor();
+        double dpiScale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
+        double monLeftPx = mon is not null ? mon.BoundsPx.Left : 0;
+        double monWidthPx = mon is not null ? mon.BoundsPx.Width : SystemParameters.PrimaryScreenWidth * dpiScale;
+        double monBottomPx = mon is not null ? mon.BoundsPx.Bottom : SystemParameters.PrimaryScreenHeight * dpiScale;
+
+        double capsuleWpx = _capsuleWidthSpring.Value * dpiScale;
+        double dockCenterPx = monLeftPx + (monWidthPx / 2.0);
+        double dockLeftPx = dockCenterPx - (capsuleWpx / 2.0);
+        double dockRightPx = dockCenterPx + (capsuleWpx / 2.0);
+
+        bool hasCursor = _runningApps.TryGetCursorPositionPx(out int curX, out int curY);
+        double distFromBottomPx = hasCursor ? (monBottomPx - curY) : 9999;
+
+        // Adaptive polling: ultra-responsive 28ms near bottom edge, gentle 130ms far away
+        SetDodgeTimerFast(distFromBottomPx < 140 * dpiScale || _isDodgedHidden && distFromBottomPx < 90 * dpiScale);
+
+        long nowMs = Environment.TickCount64;
+        if (_isDodgedHidden)
+        {
+            // Reveal instantly when pointer hits bottom 4px within the dock's horizontal zone (+ generous wings)
+            double wingPx = 150.0 * dpiScale;
+            bool atTriggerEdge = hasCursor &&
+                                 distFromBottomPx <= Math.Max(4.0, 4.0 * dpiScale) &&
+                                 distFromBottomPx >= -2.0 &&
+                                 curX >= dockLeftPx - wingPx &&
+                                 curX <= dockRightPx + wingPx;
+
+            if (atTriggerEdge)
+            {
+                _lastRevealTriggerTickMs = nowMs;
+                UpdateDockSlide(show: true);
+                return;
+            }
+        }
+        else
+        {
+            // Keep visible while cursor is inside generous keep-alive zone above dock or within grace window
+            double keepAliveHeightPx = (_capsuleHeight + _currentBottomMargin + 56.0) * dpiScale;
+            bool inKeepAliveZone = hasCursor &&
+                                   distFromBottomPx <= keepAliveHeightPx &&
+                                   distFromBottomPx >= -2.0 &&
+                                   curX >= dockLeftPx - (36.0 * dpiScale) &&
+                                   curX <= dockRightPx + (36.0 * dpiScale);
+
+            bool inGraceWindow = (nowMs - _lastPointerActiveTickMs) < 380 ||
+                                 (nowMs - _lastRevealTriggerTickMs) < 620;
+
+            if (inKeepAliveZone || inGraceWindow)
+            {
+                UpdateDockSlide(show: true);
+                return;
+            }
         }
 
         if (mode == DockVisibilityMode.AlwaysAutoHide)
@@ -1284,15 +2216,17 @@ public sealed class DockWindow : Window, IShellModule
             return;
         }
 
-        var mon = WindowEffectsBridge.Current?.GetPrimaryMonitor();
-        double dpiScale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
-        int bottomMargin = _settingsStore.Current.Dock.Style == DockVisualStyle.DockedGlass
-            ? 0
-            : _settingsStore.Current.Dock.BottomMarginPx;
-        int dockBandDip = _settingsStore.Current.Dock.IconSizePx + bottomMargin + 24;
-        int dockBandPx = (int)Math.Round(dockBandDip * dpiScale);
-        bool overlapping = _runningApps.IsActiveWindowOverlappingBottomZone(dockBandPx);
+        // Smart Dodge: geometry-aware horizontal + vertical overlap check!
+        int dockBandPx = (int)Math.Round((_capsuleHeight + _currentBottomMargin + 6.0) * dpiScale);
+        bool overlapping = _runningApps.IsActiveWindowOverlappingBottomZone(dockBandPx, dockLeftPx, dockRightPx);
         UpdateDockSlide(show: !overlapping);
+    }
+
+    private void SetDodgeTimerFast(bool fast)
+    {
+        var desired = TimeSpan.FromMilliseconds(fast ? 28 : 130);
+        if (_dodgeTimer.Interval != desired)
+            _dodgeTimer.Interval = desired;
     }
 
     private void UpdateDockSlide(bool show)
@@ -1302,15 +2236,16 @@ public sealed class DockWindow : Window, IShellModule
             return;
 
         _isDodgedHidden = shouldHide;
-        _hideCleanupTimer.Stop();
 
         if (shouldHide)
         {
-            ClearHoverWave();
+            DismissContextMenu();
+            RelaxHover();
+            _interactionOverlay.IsHitTestVisible = false;
         }
         else
         {
-            _capsuleBody.IsHitTestVisible = true;
+            _interactionOverlay.IsHitTestVisible = true;
             if (!IsVisible)
             {
                 RepositionCentered();
@@ -1318,22 +2253,13 @@ public sealed class DockWindow : Window, IShellModule
             }
         }
 
-        // Pure GPU TranslateTransform.Y + Opacity -> ZERO SetWindowPos calls, locked 60/120+ FPS!
-        _springHost.Animate(
-            _visibilitySpring,
-            target: show ? 1.0 : 0.0,
-            onUpdate: _applySlideDelegate,
-            config: SpringConfig.DockSlide,
-            onCompleted: () =>
-            {
-                if (_isDodgedHidden)
-                    _hideCleanupTimer.Start();
-            });
+        _visibilitySpring.SetTarget(show ? 1.0 : 0.0, SpringConfig.DockSlide);
+        EnsureRenderLoop();
     }
 
     private void ApplySlideProgress(double p)
     {
-        double clamped = Math.Clamp(p, 0.0, 1.03);
+        double clamped = Math.Clamp(p, 0.0, 1.02);
         _assemblySlide.Y = _hiddenSlideDistance * (1.0 - clamped);
         _dockAssembly.Opacity = Math.Clamp(clamped, 0.0, 1.0);
     }
@@ -1346,12 +2272,15 @@ public sealed class DockWindow : Window, IShellModule
         double screenWidth = mon is not null ? mon.BoundsPx.Width / scale : SystemParameters.PrimaryScreenWidth;
         double screenBottom = mon is not null ? mon.BoundsPx.Bottom / scale : SystemParameters.PrimaryScreenHeight;
 
-        double w = Width > 0 && !double.IsNaN(Width) ? Width : 320;
-        double h = Height > 0 && !double.IsNaN(Height) ? Height : 120;
+        double w = Width > 0 && !double.IsNaN(Width) ? Width : 400;
+        double h = Height > 0 && !double.IsNaN(Height) ? Height : 160;
 
         Left = Math.Round(screenLeft + ((screenWidth - w) / 2.0));
         Top = Math.Round(screenBottom - h);
     }
+
+    private static string BuildTileKey(DockAppInfo app) =>
+        app.IsPinned ? $"pin:{app.Id}" : $"run:{app.Id}";
 
     private static string? FormatTileBadge(DockAppInfo app)
     {
@@ -1362,15 +2291,23 @@ public sealed class DockWindow : Window, IShellModule
         return null;
     }
 
+    private static SolidColorBrush CreateFrozenBrush(Color color)
+    {
+        var b = new SolidColorBrush(color);
+        b.Freeze();
+        return b;
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
         _dodgeTimer.Stop();
-        _hideCleanupTimer.Stop();
+        DetachRenderLoop();
+        DismissContextMenu();
         _runningApps.AppsChanged -= OnAppsChanged;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
-        _springHost.Dispose();
+
         if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
         {
             try
@@ -1384,81 +2321,168 @@ public sealed class DockWindow : Window, IShellModule
         }
     }
 
-    private sealed class DockTileState
+    private sealed class DockSlotEntry
     {
-        public int Index { get; }
-        public double CenterX { get; }
-        public Grid Host { get; }
+        public DockTileVisual? Tile { get; }
+        public DockSeparatorVisual? Separator { get; }
+        public DampedSpring CenterXSpring => Tile is not null ? Tile.CenterXSpring : Separator!.CenterXSpring;
+        public bool HasInitialPosition
+        {
+            get => Tile is not null ? Tile.HasInitialPosition : Separator!.HasInitialPosition;
+            set
+            {
+                if (Tile is not null) Tile.HasInitialPosition = value;
+                else Separator!.HasInitialPosition = value;
+            }
+        }
+
+        public DockSlotEntry(DockTileVisual tile) => Tile = tile;
+        public DockSlotEntry(DockSeparatorVisual sep) => Separator = sep;
+    }
+
+    private sealed class DockSeparatorVisual(Grid root, Border line, TranslateTransform translate, DampedSpring centerXSpring)
+    {
+        public Grid Root { get; } = root;
+        public Border Line { get; } = line;
+        public TranslateTransform Translate { get; } = translate;
+        public DampedSpring CenterXSpring { get; } = centerXSpring;
+        public bool HasInitialPosition { get; set; }
+
+        public void ApplySizing(int iconSize, double capsuleHeight, double bottomPadding)
+        {
+            Root.Height = capsuleHeight;
+            Line.Height = Math.Round(iconSize * 0.56);
+            Line.Margin = new Thickness(0, 0, 0, bottomPadding + 10 + Math.Round(iconSize * 0.16));
+        }
+    }
+
+    private sealed class DockTileVisual
+    {
+        public string TileKey { get; }
+        public Grid Root { get; }
+        public Grid IconSlot { get; }
+        public Ellipse ContactShadow { get; }
+        public ScaleTransform ContactShadowScale { get; }
         public Border IndicatorPrimary { get; }
         public Border IndicatorSecondary { get; }
-        public ScaleTransform WaveScale { get; }
-        public ScaleTransform PressScale { get; }
-        public TranslateTransform Translate { get; }
-        public DampedSpring WaveSpring { get; }
-        public DampedSpring PressSpring { get; }
+        public TranslateTransform SlotTranslate { get; }
+        public ScaleTransform IconScale { get; }
+        public TranslateTransform IconTranslate { get; }
+
+        public DampedSpring CenterXSpring { get; } = new(0.0, SpringConfig.DockReflow);
+        public DampedSpring ScaleSpring { get; } = new(1.0, SpringConfig.DockWave);
+        public DampedSpring LiftYSpring { get; } = new(0.0, SpringConfig.DockWave);
+        public DampedSpring PressSpring { get; } = new(1.0, PressUpSpring);
+        public DampedSpring PresenceSpring { get; } = new(1.0, PresenceSpringConfig);
         public DampedSpring IndicatorWidthSpring { get; }
+
         public DockAppInfo App { get; set; }
         public string Label { get; set; }
         public string? Badge { get; set; }
         public bool IsLauncher { get; }
-        public double MaxGain { get; set; } = 0.28;
+        public bool IsExiting { get; set; }
+        public bool HasInitialPosition { get; set; }
+        public bool HasResolvedIcon { get; private set; }
+        public double LastRestCenterX { get; set; }
+        public double CachedTooltipWidth { get; set; } = 72.0;
 
-        public Action<double> ApplyWave { get; }
-        public Action<double> ApplyPress { get; }
-        public Action<double> ApplyIndicator { get; }
+        // Launch bounce state
+        public bool IsBouncing { get; set; }
+        public double BounceStartSec { get; private set; }
 
-        public DockTileState(
-            int index,
-            double centerX,
-            Grid host,
+        private Image? _iconImage;
+
+        public DockTileVisual(
+            string tileKey,
+            Grid root,
+            Grid iconSlot,
+            Ellipse contactShadow,
+            ScaleTransform contactShadowScale,
             Border indicatorPrimary,
             Border indicatorSecondary,
-            ScaleTransform waveScale,
-            ScaleTransform pressScale,
-            TranslateTransform translate,
-            DampedSpring waveSpring,
-            DampedSpring pressSpring,
-            DampedSpring indicatorWidthSpring,
+            TranslateTransform slotTranslate,
+            ScaleTransform iconScale,
+            TranslateTransform iconTranslate,
             DockAppInfo app,
             string label,
             string? badge,
-            bool isLauncher)
+            bool isLauncher,
+            double initialIndWidth)
         {
-            Index = index;
-            CenterX = centerX;
-            Host = host;
+            TileKey = tileKey;
+            Root = root;
+            IconSlot = iconSlot;
+            ContactShadow = contactShadow;
+            ContactShadowScale = contactShadowScale;
             IndicatorPrimary = indicatorPrimary;
             IndicatorSecondary = indicatorSecondary;
-            WaveScale = waveScale;
-            PressScale = pressScale;
-            Translate = translate;
-            WaveSpring = waveSpring;
-            PressSpring = pressSpring;
-            IndicatorWidthSpring = indicatorWidthSpring;
+            SlotTranslate = slotTranslate;
+            IconScale = iconScale;
+            IconTranslate = iconTranslate;
             App = app;
             Label = label;
             Badge = badge;
             IsLauncher = isLauncher;
+            IndicatorWidthSpring = new DampedSpring(initialIndWidth, SpringConfig.SelectionGlide);
+        }
 
-            ApplyWave = p =>
+        public void SetIconImage(BitmapSource bmp, int iconSize)
+        {
+            HasResolvedIcon = true;
+            if (_iconImage is null)
             {
-                double clamped = Math.Max(0.0, p);
-                double s = 1.0 + (MaxGain * clamped);
-                WaveScale.ScaleX = s;
-                WaveScale.ScaleY = s;
-                Translate.Y = -Math.Min(11.0, 20.0 * MaxGain) * clamped;
-            };
+                _iconImage = new Image
+                {
+                    Source = bmp,
+                    Width = iconSize - 2,
+                    Height = iconSize - 2,
+                    Stretch = Stretch.Uniform,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                RenderOptions.SetBitmapScalingMode(_iconImage, BitmapScalingMode.HighQuality);
+                IconSlot.Children.Clear();
+                IconSlot.Children.Add(_iconImage);
+            }
+            else
+            {
+                _iconImage.Source = bmp;
+                _iconImage.Width = iconSize - 2;
+                _iconImage.Height = iconSize - 2;
+            }
+        }
 
-            ApplyPress = s =>
+        public void ApplySizing(int iconSize, double tilePitch, double tileHeight)
+        {
+            Root.Width = tilePitch;
+            Root.Height = tileHeight;
+            IconSlot.Width = iconSize;
+            IconSlot.Height = iconSize;
+            ContactShadow.Width = Math.Round(iconSize * 0.68);
+            if (_iconImage is not null)
             {
-                PressScale.ScaleX = s;
-                PressScale.ScaleY = s;
-            };
+                _iconImage.Width = iconSize - 2;
+                _iconImage.Height = iconSize - 2;
+            }
+            else if (IsLauncher && IconSlot.Children.Count > 0 && IconSlot.Children[0] is Border b)
+            {
+                b.Width = iconSize - 2;
+                b.Height = iconSize - 2;
+                b.CornerRadius = new CornerRadius(Math.Round((iconSize - 2) * 0.28));
+                if (b.Child is TextBlock tb)
+                    tb.FontSize = Math.Max(14, iconSize * 0.44);
+            }
+        }
 
-            ApplyIndicator = w =>
-            {
-                IndicatorPrimary.Width = Math.Max(3.0, w);
-            };
+        public void StartLaunchBounce(double nowSec)
+        {
+            IsBouncing = true;
+            BounceStartSec = nowSec;
+        }
+
+        public void StopLaunchBounceSoon()
+        {
+            // Allow current hop to complete gracefully instead of snapping mid-air
         }
     }
 }

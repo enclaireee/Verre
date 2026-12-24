@@ -17,14 +17,17 @@ public readonly record struct SpringConfig(double Stiffness, double Damping, dou
     /// <summary>Tactile micro-lift for Dock icon hover magnification (silky, responsive, zero jitter).</summary>
     public static SpringConfig DockLift { get; } = new(Stiffness: 380, Damping: 29, Precision: 0.0005);
 
-    /// <summary>Fluid macOS-style Gaussian wave follow for Dock icon magnification.</summary>
-    public static SpringConfig DockWave { get; } = new(Stiffness: 340, Damping: 31, Precision: 0.0005);
+    /// <summary>Fluid macOS-style raised-cosine wave follow for Dock icon magnification & horizontal displacement.</summary>
+    public static SpringConfig DockWave { get; } = new(Stiffness: 420, Damping: 34, Precision: 0.0005);
+
+    /// <summary>Silky liquid capsule width/edge breathing synced to Dock wave and tile enter/exit.</summary>
+    public static SpringConfig DockReflow { get; } = new(Stiffness: 380, Damping: 33, Precision: 0.05);
 
     /// <summary>Critically damped silky slide for Dock Smart Dodge hide/show.</summary>
-    public static SpringConfig DockSlide { get; } = new(Stiffness: 300, Damping: 33, Precision: 0.0005);
+    public static SpringConfig DockSlide { get; } = new(Stiffness: 340, Damping: 34, Precision: 0.0005);
 
     /// <summary>Silky liquid glide for the in-dock hover pill and tooltip (pixel coordinates).</summary>
-    public static SpringConfig DockGlide { get; } = new(Stiffness: 440, Damping: 36, Precision: 0.05);
+    public static SpringConfig DockGlide { get; } = new(Stiffness: 480, Damping: 36, Precision: 0.05);
 
     /// <summary>Snappy entrance for Alt+Tab switcher (~140ms).</summary>
     public static SpringConfig SwitcherOpen { get; } = new(Stiffness: 520, Damping: 34);

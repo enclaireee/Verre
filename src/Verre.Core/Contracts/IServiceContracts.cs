@@ -179,6 +179,12 @@ public interface IVirtualDesktopService
     void OpenTaskView();
 }
 
+public sealed record DockWindowItem(
+    nint Handle,
+    string Title,
+    bool IsFocused,
+    bool IsMinimized);
+
 public sealed record DockAppInfo(
     string Id,
     string Name,
@@ -189,17 +195,22 @@ public sealed record DockAppInfo(
     bool IsFocused,
     IReadOnlyList<nint> WindowHandles,
     bool IsRunningOnOtherWorkspace = false,
-    int? OtherWorkspaceIndex = null);
+    int? OtherWorkspaceIndex = null,
+    IReadOnlyList<DockWindowItem>? Windows = null);
 
 public interface IRunningAppsService : IDisposable
 {
     event EventHandler? AppsChanged;
     IReadOnlyList<DockAppInfo> GetDockItems(IReadOnlyList<Config.PinnedAppEntry> pinnedApps);
     void ActivateOrLaunch(DockAppInfo app);
+    void ActivateWindow(nint hwnd);
+    void CycleAppWindow(DockAppInfo app, int direction = 1);
     void LaunchNewInstance(DockAppInfo app);
+    void CloseWindow(nint hwnd);
     void CloseAllWindows(DockAppInfo app);
-    bool IsActiveWindowOverlappingBottomZone(int dockZoneHeightPx);
-    bool IsCursorAtBottomEdge(int thresholdPx);
+    bool IsActiveWindowOverlappingBottomZone(int dockZoneHeightPx, double dockLeftPx = double.NaN, double dockRightPx = double.NaN);
+    bool IsCursorAtBottomEdge(int thresholdPx, double minX = double.NaN, double maxX = double.NaN);
+    bool TryGetCursorPositionPx(out int x, out int y);
 }
 
 public interface ITaskbarGuard : IDisposable
