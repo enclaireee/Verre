@@ -1,0 +1,316 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Verre.Core.Config;
+using Verre.Core.Contracts;
+using Verre.Win32.Native;
+
+namespace Verre.Win32.Shell;
+
+/// <summary>
+/// Tracks open desktop applications for the minimal floating Bottom Dock and evaluates
+/// Smart Dodge overlap against the bottom screen edge.
+/// </summary>
+public sealed class RunningAppsService : IRunningAppsService
+{
+    private static readonly HashSet<string> IgnoredClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow", "ApplicationFrameInputSinkWindow", "ForegroundStaging"
+    };
+
+    private readonly int _ownProcessId = Environment.ProcessId;
+    private readonly IShellLogger _logger;
+    private readonly Timer _pollTimer;
+    private string _lastSignature = string.Empty;
+
+    public event EventHandler? AppsChanged;
+
+    public RunningAppsService(IShellLogger logger)
+    {
+        _logger = logger;
+        _pollTimer = new Timer(_ => PollWindows(), null, TimeSpan.FromMilliseconds(500), TimeSpan.FromMilliseconds(750));
+    }
+
+    private void PollWindows()
+    {
+        try
+        {
+            var running = EnumerateTopLevelApps();
+            nint fg = Win32Interop.GetForegroundWindow();
+            string sig = $"{fg}|" + string.Join(";", running.Select(r => $"{r.Key}:{r.Handles.Count}"));
+            if (!string.Equals(sig, _lastSignature, StringComparison.Ordinal))
+            {
+                _lastSignature = sig;
+                AppsChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+        catch
+        {
+            // Ignore transient process exit races.
+        }
+    }
+
+    public IReadOnlyList<DockAppInfo> GetDockItems(IReadOnlyList<PinnedAppEntry> pinnedApps)
+    {
+        var running = EnumerateTopLevelApps();
+        nint fg = Win32Interop.GetForegroundWindow();
+        var consumedRunning = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<DockAppInfo>();
+
+        foreach (var pin in pinnedApps)
+        {
+            string pinExeName = NormalizeExeKey(pin.ExecutablePath);
+            var match = running.FirstOrDefault(r =>
+                string.Equals(r.ExeNameKey, pinExeName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(r.Key, pin.ExecutablePath, StringComparison.OrdinalIgnoreCase));
+
+            if (match is not null)
+            {
+                consumedRunning.Add(match.Key);
+                result.Add(new DockAppInfo(
+                    pin.Id,
+                    pin.Name,
+                    match.ExecutablePath,
+                    pin.Arguments,
+                    IsPinned: true,
+                    IsRunning: true,
+                    IsFocused: match.Handles.Contains(fg),
+                    WindowHandles: match.Handles));
+            }
+            else
+            {
+                result.Add(new DockAppInfo(
+                    pin.Id,
+                    pin.Name,
+                    pin.ExecutablePath,
+                    pin.Arguments,
+                    IsPinned: true,
+                    IsRunning: false,
+                    IsFocused: false,
+                    WindowHandles: Array.Empty<nint>()));
+            }
+        }
+
+        foreach (var run in running)
+        {
+            if (consumedRunning.Contains(run.Key))
+                continue;
+
+            result.Add(new DockAppInfo(
+                run.ExeNameKey,
+                run.DisplayName,
+                run.ExecutablePath,
+                null,
+                IsPinned: false,
+                IsRunning: true,
+                IsFocused: run.Handles.Contains(fg),
+                WindowHandles: run.Handles));
+        }
+
+        return result;
+    }
+
+    public void ActivateOrLaunch(DockAppInfo app)
+    {
+        if (app.IsRunning && app.WindowHandles.Count > 0)
+        {
+            nint target = app.WindowHandles[0];
+            nint fg = Win32Interop.GetForegroundWindow();
+            if (fg == target && !Win32Interop.IsIconic(target))
+            {
+                Win32Interop.ShowWindow(target, Win32Interop.SW_MINIMIZE);
+            }
+            else
+            {
+                if (Win32Interop.IsIconic(target))
+                    Win32Interop.ShowWindow(target, Win32Interop.SW_RESTORE);
+                Win32Interop.SetForegroundWindow(target);
+            }
+            return;
+        }
+
+        LaunchNewInstance(app);
+    }
+
+    public void LaunchNewInstance(DockAppInfo app)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = app.ExecutablePath,
+                Arguments = app.Arguments ?? string.Empty,
+                UseShellExecute = true
+            };
+            Process.Start(psi);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn(nameof(RunningAppsService), $"Could not launch '{app.Name}': {ex.Message}");
+        }
+    }
+
+    public void CloseAllWindows(DockAppInfo app)
+    {
+        foreach (nint hwnd in app.WindowHandles)
+        {
+            Win32Interop.PostMessage(hwnd, Win32Interop.WM_CLOSE, 0, 0);
+        }
+    }
+
+    public bool IsActiveWindowOverlappingBottomZone(int dockZoneHeightPx)
+    {
+        nint fg = Win32Interop.GetForegroundWindow();
+        if (fg == 0 || !Win32Interop.IsWindowVisible(fg) || Win32Interop.IsIconic(fg))
+            return false;
+
+        Win32Interop.GetWindowThreadProcessId(fg, out uint pid);
+        if (pid == (uint)_ownProcessId)
+            return false;
+
+        string cls = Win32Interop.GetWindowClassName(fg);
+        if (IgnoredClasses.Contains(cls))
+            return false;
+
+        if (!Win32Interop.GetWindowRect(fg, out var rect))
+            return false;
+
+        nint monitor = Win32Interop.MonitorFromWindow(fg, Win32Interop.MONITOR_DEFAULTTONEAREST);
+        var info = new Win32Interop.MONITORINFO { cbSize = Marshal.SizeOf<Win32Interop.MONITORINFO>() };
+        if (!Win32Interop.GetMonitorInfo(monitor, ref info))
+            return false;
+
+        if ((info.dwFlags & Win32Interop.MONITOR_DEFAULTTOPRIMARY) == 0)
+            return false;
+
+        int dockTopThreshold = info.rcMonitor.Bottom - dockZoneHeightPx;
+        return rect.Bottom > dockTopThreshold && rect.Height > 120;
+    }
+
+    public bool IsCursorAtBottomEdge(int thresholdPx)
+    {
+        if (!Win32Interop.GetCursorPos(out var pt))
+            return false;
+
+        nint monitor = Win32Interop.MonitorFromWindow(0, Win32Interop.MONITOR_DEFAULTTOPRIMARY);
+        var info = new Win32Interop.MONITORINFO { cbSize = Marshal.SizeOf<Win32Interop.MONITORINFO>() };
+        if (!Win32Interop.GetMonitorInfo(monitor, ref info))
+            return false;
+
+        return pt.X >= info.rcMonitor.Left &&
+               pt.X <= info.rcMonitor.Right &&
+               pt.Y >= info.rcMonitor.Bottom - thresholdPx;
+    }
+
+    private List<RunningGroup> EnumerateTopLevelApps()
+    {
+        var groups = new Dictionary<string, RunningGroup>(StringComparer.OrdinalIgnoreCase);
+
+        Win32Interop.EnumWindows((hwnd, _) =>
+        {
+            if (!IsTaskbarEligibleWindow(hwnd))
+                return true;
+
+            Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0 || pid == (uint)_ownProcessId)
+                return true;
+
+            string? exePath = TryGetProcessPath((int)pid);
+            if (string.IsNullOrWhiteSpace(exePath))
+                return true;
+
+            string key = exePath;
+            string exeNameKey = NormalizeExeKey(exePath);
+
+            // Skip Windows host containers that shouldn't appear as standalone dock apps
+            if (exeNameKey is "textinputhost" or "searchhost" or "startmenuexperiencehost" or "shellexperiencehost" or "lockapp")
+                return true;
+
+            if (!groups.TryGetValue(key, out var group))
+            {
+                string displayName = GetFriendlyName(exePath, hwnd);
+                group = new RunningGroup(key, exeNameKey, displayName, exePath, new List<nint>());
+                groups[key] = group;
+            }
+            group.Handles.Add(hwnd);
+            return true;
+        }, 0);
+
+        return groups.Values.ToList();
+    }
+
+    private static bool IsTaskbarEligibleWindow(nint hwnd)
+    {
+        if (!Win32Interop.IsWindowVisible(hwnd))
+            return false;
+
+        if (Win32Interop.IsWindowCloaked(hwnd))
+            return false;
+
+        int exStyle = Win32Interop.GetWindowLong(hwnd, Win32Interop.GWL_EXSTYLE);
+        if ((exStyle & Win32Interop.WS_EX_TOOLWINDOW) != 0)
+            return false;
+
+        // Owned windows only show if they explicitly opt into WS_EX_APPWINDOW
+        nint owner = Win32Interop.GetWindow(hwnd, 4); // GW_OWNER
+        if (owner != 0 && (exStyle & Win32Interop.WS_EX_APPWINDOW) == 0)
+            return false;
+
+        string cls = Win32Interop.GetWindowClassName(hwnd);
+        if (IgnoredClasses.Contains(cls))
+            return false;
+
+        string title = Win32Interop.GetWindowTitle(hwnd);
+        return !string.IsNullOrWhiteSpace(title);
+    }
+
+    private static string? TryGetProcessPath(int pid)
+    {
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return proc.MainModule?.FileName;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string NormalizeExeKey(string path)
+    {
+        string file = Path.GetFileNameWithoutExtension(path);
+        return file.Trim().ToLowerInvariant();
+    }
+
+    private static string GetFriendlyName(string exePath, nint hwnd)
+    {
+        try
+        {
+            var ver = FileVersionInfo.GetVersionInfo(exePath);
+            if (!string.IsNullOrWhiteSpace(ver.FileDescription) && ver.FileDescription.Length <= 28)
+                return ver.FileDescription.Trim();
+            if (!string.IsNullOrWhiteSpace(ver.ProductName) && ver.ProductName.Length <= 28)
+                return ver.ProductName.Trim();
+        }
+        catch { }
+
+        string name = Path.GetFileNameWithoutExtension(exePath);
+        if (string.IsNullOrWhiteSpace(name))
+            return Win32Interop.GetWindowTitle(hwnd);
+
+        return char.ToUpperInvariant(name[0]) + name[1..];
+    }
+
+    public void Dispose()
+    {
+        _pollTimer.Dispose();
+    }
+
+    private sealed record RunningGroup(
+        string Key,
+        string ExeNameKey,
+        string DisplayName,
+        string ExecutablePath,
+        List<nint> Handles);
+}

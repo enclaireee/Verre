@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.verre/schemas/verre-settings.schema.json",
+  "title": "Verre Shell Settings",
+  "description": "Live-reloading configuration file for Verre (Windows 11 minimal top bar, living media notch, Control Center, and floating bottom dock).",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Path to this JSON Schema for editor autocomplete and validation."
+    },
+    "topBar": {
+      "type": "object",
+      "description": "Minimal macOS-style top bar layout and behavior.",
+      "properties": {
+        "heightPx": {
+          "type": "integer",
+          "minimum": 26,
+          "maximum": 48,
+          "default": 32,
+          "description": "Height of the top bar in device-independent pixels (26-48)."
+        },
+        "style": {
+          "type": "string",
+          "enum": ["FrostedRail", "BareTransparent"],
+          "default": "FrostedRail",
+          "description": "FrostedRail = native Acrylic blur + adaptive tint + 1px bottom specular line. BareTransparent = completely transparent rail with floating icons/text."
+        },
+        "reserveAppBarSpace": {
+          "type": "boolean",
+          "default": true,
+          "description": "Reserves top screen space via Win32 SHAppBarMessage so maximized windows snap cleanly below the top bar."
+        },
+        "hideOnFullscreen": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically hides Verre and pauses animations when a fullscreen game or video runs on the primary monitor."
+        },
+        "clockFormat": {
+          "type": "string",
+          "default": "ddd, HH:mm",
+          "description": "Standard .NET DateTime format string for the right-side clock (e.g. 'ddd, HH:mm', 'h:mm tt', 'ddd d MMM, HH:mm')."
+        }
+      }
+    },
+    "notch": {
+      "type": "object",
+      "description": "Living Center Notch (SMTC media controls + LRCLIB synced lyrics).",
+      "properties": {
+        "idleMode": {
+          "type": "string",
+          "enum": ["MinimalPill", "HiddenUntilActive"],
+          "default": "MinimalPill",
+          "description": "Appearance when no media is playing. MinimalPill shows a calm tiny dot pill; HiddenUntilActive fades it nearly invisible until hovered or playing."
+        },
+        "enableSyncedLyrics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically fetch timestamped synced lyrics from LRCLIB for the active track."
+        },
+        "expandOnHover": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the media & lyrics notch automatically when hovering over the center pill."
+        },
+        "hoverExpandDelayMs": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 600,
+          "default": 140,
+          "description": "Delay in milliseconds before hover expands the notch (prevents accidental triggers when crossing the top edge)."
+        }
+      }
+    },
+    "dock": {
+      "type": "object",
+      "description": "Minimal floating glass bottom dock replacing the native Windows 11 taskbar.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable or disable the floating bottom dock."
+        },
+        "replaceWindowsTaskbar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Cleanly hides the native Windows taskbar while Verre is running (always restored on exit, crash, tray menu, or Ctrl+Alt+Shift+T)."
+        },
+        "visibilityMode": {
+          "type": "string",
+          "enum": ["SmartDodge", "AlwaysVisible", "AlwaysAutoHide"],
+          "default": "SmartDodge",
+          "description": "SmartDodge hides when a window maximizes/overlaps the dock and reappears on bottom-edge hover; AlwaysVisible stays visible; AlwaysAutoHide stays hidden until bottom-edge hover."
+        },
+        "iconSizePx": {
+          "type": "integer",
+          "minimum": 28,
+          "maximum": 52,
+          "default": 36,
+          "description": "Dock icon size in device-independent pixels (28-52)."
+        },
+        "bottomMarginPx": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32,
+          "default": 8,
+          "description": "Gap between the bottom of the dock capsule and the bottom edge of the screen."
+        },
+        "enableHoverMagnification": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable spring-damped hover lift/magnification on dock icons (hitbox stays fixed so neighbors never shift)."
+        },
+        "pinnedApps": {
+          "type": "array",
+          "description": "Apps permanently pinned to the left side of the dock divider.",
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "executablePath"],
+            "properties": {
+              "id": { "type": "string", "description": "Unique identifier for the pinned app." },
+              "name": { "type": "string", "description": "Tooltip & context-menu label." },
+              "executablePath": { "type": "string", "description": "Full path to .exe or command on PATH." },
+              "arguments": { "type": ["string", "null"], "description": "Optional launch arguments." }
+            }
+          }
+        }
+      }
+    },
+    "theme": {
+      "type": "object",
+      "description": "Tahoe Liquid Rim glass material, adaptive wallpaper tinting, and motion accessibility.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["AdaptiveWallpaper", "DarkGlass", "LightGlass"],
+          "default": "AdaptiveWallpaper",
+          "description": "AdaptiveWallpaper samples your wallpaper luminance and accent automatically; DarkGlass and LightGlass lock the surface tone."
+        },
+        "glassOpacity": {
+          "type": "number",
+          "minimum": 0.35,
+          "maximum": 0.96,
+          "default": 0.76,
+          "description": "Opacity factor for tinted glass surfaces (0.35 = sheer, 0.96 = dense)."
+        },
+        "specularRimIntensity": {
+          "type": "number",
+          "minimum": 0.2,
+          "maximum": 1.5,
+          "default": 1.0,
+          "description": "Brightness multiplier for the 1px directional specular glass edge highlight."
+        },
+        "respectReduceMotion": {
+          "type": "boolean",
+          "default": true,
+          "description": "When enabled, honors Windows' Reduce Motion / Animation Effects preference and replaces springs with clean fades."
+        }
+      }
+    },
+    "enabledWidgets": {
+      "type": "object",
+      "description": "Enable or disable individual modular Top Bar widgets by ID.",
+      "additionalProperties": { "type": "boolean" },
+      "properties": {
+        "system-menu": { "type": "boolean", "default": true, "description": "Top-left Verre prism menu." },
+        "active-app": { "type": "boolean", "default": true, "description": "Foreground app title + quick actions flyout." },
+        "workspaces": { "type": "boolean", "default": true, "description": "Windows 11 Virtual Desktop dot switcher." },
+        "media-notch": { "type": "boolean", "default": true, "description": "Living center media & synced lyrics notch." },
+        "control-center": { "type": "boolean", "default": true, "description": "Right-side status tray + Control Center flyout." }
+      }
+    }
+  }
+}
