@@ -95,15 +95,28 @@ public sealed class CaptureSuiteCoordinator : IDisposable
         clip.Show();
     }
 
+    private bool _disposed;
+
     public void Dispose()
     {
-        Application.Current?.Dispatcher.Invoke(() =>
+        if (_disposed) return;
+        _disposed = true;
+
+        var disp = Application.Current?.Dispatcher;
+        if (disp is not null && !disp.HasShutdownStarted && !disp.HasShutdownFinished)
         {
-            _activeOverlay?.Close();
-            foreach (var p in _pinnedWindows.ToList())
-                p.Close();
-            _pinnedWindows.Clear();
-        });
+            try
+            {
+                disp.Invoke(() =>
+                {
+                    _activeOverlay?.Close();
+                    foreach (var p in _pinnedWindows.ToList())
+                        p.Close();
+                    _pinnedWindows.Clear();
+                });
+            }
+            catch { }
+        }
     }
 }
 

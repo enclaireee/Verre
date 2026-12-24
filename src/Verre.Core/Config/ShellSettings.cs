@@ -6,10 +6,35 @@ namespace Verre.Core.Config;
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum TopBarVisualStyle
 {
-    /// <summary>Ultra-minimal translucent strip with subtle wallpaper-adaptive tint and hairline bottom specular edge.</summary>
+    /// <summary>Modern Waybar/SketchyBar-inspired floating glass pills wrapping left, center, and right clusters.</summary>
+    FloatingIslands,
+    /// <summary>Ultra-minimal full-width translucent strip with subtle wallpaper-adaptive tint and hairline bottom specular edge.</summary>
     FrostedRail,
     /// <summary>Completely bare transparent top rail so only crisp text/icons and the center notch float over wallpaper.</summary>
     BareTransparent
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum DockVisualStyle
+{
+    /// <summary>Rounded concentric frosted glass pill floating above the bottom screen edge.</summary>
+    FloatingCapsule,
+    /// <summary>Low-profile edge-anchored glass shelf with soft rounded upper corners.</summary>
+    DockedGlass,
+    /// <summary>Ultra-minimal bare floating icons with subtle hover halos and zero container box.</summary>
+    MinimalIcons
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum AccentPreset
+{
+    AdaptiveWallpaper,
+    SkyBlue,
+    Indigo,
+    Sage,
+    Amber,
+    Rose,
+    Monochrome
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -74,7 +99,11 @@ public sealed class ShellSettings
 public sealed class TopBarSettings
 {
     public int HeightPx { get; set; } = 32;
-    public TopBarVisualStyle Style { get; set; } = TopBarVisualStyle.FrostedRail;
+    public TopBarVisualStyle Style { get; set; } = TopBarVisualStyle.FloatingIslands;
+    public int TopMarginPx { get; set; } = 4;
+    public int HorizontalPaddingPx { get; set; } = 10;
+    public int IslandCornerRadiusPx { get; set; } = 13;
+    public bool ShowBatteryPercent { get; set; } = true;
     public bool ReserveAppBarSpace { get; set; } = true;
     public bool HideOnFullscreen { get; set; } = true;
     public string ClockFormat { get; set; } = "ddd, HH:mm";
@@ -93,10 +122,18 @@ public sealed class DockSettings
     public bool Enabled { get; set; } = true;
     public bool ReplaceWindowsTaskbar { get; set; } = true;
     public bool RestoreTaskbarOnExitOrKill { get; set; } = true;
+    public DockVisualStyle Style { get; set; } = DockVisualStyle.FloatingCapsule;
     public DockVisibilityMode VisibilityMode { get; set; } = DockVisibilityMode.SmartDodge;
-    public int IconSizePx { get; set; } = 36;
+    public int IconSizePx { get; set; } = 38;
+    public int ItemSpacingPx { get; set; } = 8;
+    public int CornerRadiusPx { get; set; } = 18;
     public int BottomMarginPx { get; set; } = 8;
     public bool EnableHoverMagnification { get; set; } = true;
+    public double MagnificationStrength { get; set; } = 1.28;
+    public bool ShowRunningIndicators { get; set; } = true;
+    public bool ShowTooltips { get; set; } = true;
+    public bool ShowLauncherButton { get; set; } = true;
+    public bool ShowBorder { get; set; } = true;
     public List<PinnedAppEntry> PinnedApps { get; set; } = CreateDefaultPinnedApps();
 
     private static List<PinnedAppEntry> CreateDefaultPinnedApps()
@@ -138,7 +175,8 @@ public sealed record PinnedAppEntry(
 public sealed class ThemeSettings
 {
     public ThemeModePreference Mode { get; set; } = ThemeModePreference.AdaptiveWallpaper;
-    public double GlassOpacity { get; set; } = 0.76;
+    public AccentPreset Accent { get; set; } = AccentPreset.AdaptiveWallpaper;
+    public double GlassOpacity { get; set; } = 0.78;
     public double SpecularRimIntensity { get; set; } = 1.0;
     public bool RespectReduceMotion { get; set; } = true;
 }
@@ -164,8 +202,10 @@ public sealed class JsonSettingsStore : ISettingsStore
 
     private readonly FileSystemWatcher? _watcher;
     private readonly object _sync = new();
+    private readonly Timer _debounceTimer;
     private DateTime _lastSelfWriteUtc = DateTime.MinValue;
-    private Timer? _debounceTimer;
+    private string? _lastCorruptFingerprint;
+    private bool _disposed;
 
     public string SettingsFilePath { get; }
     public ShellSettings Current { get; private set; }
@@ -182,15 +222,28 @@ public sealed class JsonSettingsStore : ISettingsStore
         EnsureSchemaCopied(dir);
         Current = LoadOrCreateDefault();
 
+        _debounceTimer = new Timer(_ =>
+        {
+            try
+            {
+                ReloadFromExternalChange();
+            }
+            catch
+            {
+                // Ignore transient file-lock during external editor save.
+            }
+        }, null, Timeout.Infinite, Timeout.Infinite);
+
         try
         {
             _watcher = new FileSystemWatcher(dir, Path.GetFileName(SettingsFilePath))
             {
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime,
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime | NotifyFilters.FileName,
                 EnableRaisingEvents = true
             };
             _watcher.Changed += OnFileChanged;
             _watcher.Created += OnFileChanged;
+            _watcher.Renamed += OnFileRenamed;
         }
         catch
         {
@@ -207,14 +260,77 @@ public sealed class JsonSettingsStore : ISettingsStore
             return defaults;
         }
 
+        if (TryReadSettingsFile(out var loaded))
+            return loaded;
+
+        BackupCorruptSettingsIfNeeded();
+        return new ShellSettings();
+    }
+
+    private bool TryReadSettingsFile(out ShellSettings settings)
+    {
+        settings = default!;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                using var stream = new FileStream(SettingsFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (stream.Length == 0)
+                {
+                    if (attempt < 2)
+                    {
+                        Thread.Sleep(25);
+                        continue;
+                    }
+                    return false;
+                }
+
+                var parsed = JsonSerializer.Deserialize<ShellSettings>(stream, SerializerOptions);
+                if (parsed is null)
+                    return false;
+
+                settings = parsed;
+                return true;
+            }
+            catch (IOException) when (attempt < 2)
+            {
+                Thread.Sleep(30);
+            }
+            catch (UnauthorizedAccessException) when (attempt < 2)
+            {
+                Thread.Sleep(30);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private void BackupCorruptSettingsIfNeeded()
+    {
         try
         {
-            string json = File.ReadAllText(SettingsFilePath);
-            return JsonSerializer.Deserialize<ShellSettings>(json, SerializerOptions) ?? new ShellSettings();
+            if (!File.Exists(SettingsFilePath))
+                return;
+
+            var fi = new FileInfo(SettingsFilePath);
+            if (fi.Length == 0)
+                return;
+
+            string fp = $"{fi.Length}:{fi.LastWriteTimeUtc.Ticks}";
+            if (string.Equals(fp, _lastCorruptFingerprint, StringComparison.Ordinal))
+                return;
+
+            _lastCorruptFingerprint = fp;
+            string backupPath = $"{SettingsFilePath}.corrupt-{DateTime.Now:yyyyMMdd-HHmmss}.bak";
+            File.Copy(SettingsFilePath, backupPath, overwrite: true);
         }
         catch
         {
-            return new ShellSettings();
+            // Non-critical safety backup.
         }
     }
 
@@ -222,6 +338,7 @@ public sealed class JsonSettingsStore : ISettingsStore
     {
         lock (_sync)
         {
+            if (_disposed) return;
             Current = settings;
             SaveInternal(settings);
         }
@@ -232,7 +349,44 @@ public sealed class JsonSettingsStore : ISettingsStore
     {
         _lastSelfWriteUtc = DateTime.UtcNow;
         string json = JsonSerializer.Serialize(settings, SerializerOptions);
-        File.WriteAllText(SettingsFilePath, json);
+        string dir = Path.GetDirectoryName(SettingsFilePath) ?? ".";
+        string tempPath = Path.Combine(dir, $".{Path.GetFileName(SettingsFilePath)}.{Guid.NewGuid():N}.tmp");
+
+        try
+        {
+            File.WriteAllText(tempPath, json);
+
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    File.Move(tempPath, SettingsFilePath, overwrite: true);
+                    _lastSelfWriteUtc = DateTime.UtcNow;
+                    return;
+                }
+                catch (IOException) when (attempt < 3)
+                {
+                    Thread.Sleep(20 * (attempt + 1));
+                }
+                catch (UnauthorizedAccessException) when (attempt < 3)
+                {
+                    Thread.Sleep(20 * (attempt + 1));
+                }
+            }
+
+            // Final fallback if atomic rename is blocked by an exclusive lock from an external tool
+            File.WriteAllText(SettingsFilePath, json);
+            _lastSelfWriteUtc = DateTime.UtcNow;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+            }
+            catch { }
+        }
     }
 
     public void Reload()
@@ -240,29 +394,59 @@ public sealed class JsonSettingsStore : ISettingsStore
         ShellSettings loaded;
         lock (_sync)
         {
-            loaded = LoadOrCreateDefault();
+            if (_disposed) return;
+            if (!TryReadSettingsFile(out loaded))
+            {
+                // Preserve current in-memory settings if the file is transiently locked or mid-edit
+                if (File.Exists(SettingsFilePath))
+                {
+                    BackupCorruptSettingsIfNeeded();
+                    return;
+                }
+                loaded = LoadOrCreateDefault();
+            }
             Current = loaded;
         }
         SettingsChanged?.Invoke(this, loaded);
     }
 
-    private void OnFileChanged(object sender, FileSystemEventArgs e)
+    private void ReloadFromExternalChange()
     {
-        if ((DateTime.UtcNow - _lastSelfWriteUtc).TotalMilliseconds < 400)
-            return;
-
-        _debounceTimer?.Dispose();
-        _debounceTimer = new Timer(_ =>
+        ShellSettings loaded;
+        lock (_sync)
         {
-            try
-            {
-                Reload();
-            }
-            catch
-            {
-                // Ignore transient file-lock during external editor save.
-            }
-        }, null, 200, Timeout.Infinite);
+            if (_disposed) return;
+            if ((DateTime.UtcNow - _lastSelfWriteUtc).TotalMilliseconds < 400)
+                return;
+            if (!TryReadSettingsFile(out loaded))
+                return;
+            Current = loaded;
+        }
+        SettingsChanged?.Invoke(this, loaded);
+    }
+
+    private void OnFileChanged(object sender, FileSystemEventArgs e) => ScheduleExternalReload();
+
+    private void OnFileRenamed(object sender, RenamedEventArgs e)
+    {
+        if (string.Equals(e.FullPath, SettingsFilePath, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(Path.GetFileName(e.FullPath), Path.GetFileName(SettingsFilePath), StringComparison.OrdinalIgnoreCase))
+        {
+            ScheduleExternalReload();
+        }
+    }
+
+    private void ScheduleExternalReload()
+    {
+        lock (_sync)
+        {
+            if (_disposed) return;
+            if ((DateTime.UtcNow - _lastSelfWriteUtc).TotalMilliseconds < 400)
+                return;
+
+            try { _debounceTimer.Change(200, Timeout.Infinite); }
+            catch (ObjectDisposedException) { }
+        }
     }
 
     private static void EnsureSchemaCopied(string targetDir)
@@ -282,7 +466,19 @@ public sealed class JsonSettingsStore : ISettingsStore
 
     public void Dispose()
     {
-        _debounceTimer?.Dispose();
-        _watcher?.Dispose();
+        lock (_sync)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _debounceTimer.Dispose();
+            if (_watcher is not null)
+            {
+                _watcher.EnableRaisingEvents = false;
+                _watcher.Changed -= OnFileChanged;
+                _watcher.Created -= OnFileChanged;
+                _watcher.Renamed -= OnFileRenamed;
+                _watcher.Dispose();
+            }
+        }
     }
 }

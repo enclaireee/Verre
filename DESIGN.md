@@ -23,8 +23,8 @@ Per Impeccable's Operate discipline, the visual world supplies only these four p
 
 3. **Density & Concentric Geometry**
    - Base unit: **4px**.
-   - Top bar height: **32px** (`BareTransparent` or `FrostedRail`).
-   - Bottom dock: **48px** icon row inside a concentric floating capsule (`CornerRadius = 18`, inner tile `CornerRadius = 12`, `Padding = 6`).
+   - Top bar height: **32px** (`FloatingIslands`, `FrostedRail`, or `BareTransparent`, with subtle frozen `GlassNoiseBrush` optical micro-grain on floating pills).
+   - Bottom dock: **38px** default icon row inside a concentric floating capsule (`FloatingCapsule`, `DockedGlass`, or `MinimalIcons`; default `CornerRadius = 18`, inner tile `CornerRadius = 12`).
    - Flyouts: `CornerRadius = 16`, inner row `CornerRadius = 10`, `Padding = 6`.
    - Formula: `OuterRadius = InnerRadius + Padding`.
 
@@ -35,7 +35,8 @@ Per Impeccable's Operate discipline, the visual world supplies only these four p
 | Interaction | Behavior | Timing / Physics |
 | :--- | :--- | :--- |
 | Hover highlight on bar/dock pills | Opacity & subtle background tint only (never shifts neighbors) | `120ms` ease-out |
-| Dock icon lift | Child visual translates `-4px` Y and scales `1.12x` (hitbox stays fixed) | Damped spring (`stiffness: 420, damping: 28`) |
+| Dock icon lift | Child visual translates `-Y` and scales via Gaussian wave (hitbox stays fixed) | Damped spring (`stiffness: 340, damping: 31`) |
+| Dock hover halo / tooltip glide | In-window liquid pill & label glide (`Precision: 0.05px`) | Damped spring (`stiffness: 440, damping: 36`) |
 | Center Notch / Flyout Open | Interruptible damped spring from trigger anchor | `stiffness: 320, damping: 26` (~280–320ms) |
 | Center Notch / Flyout Close | Faster retraction than entrance | `stiffness: 460, damping: 34` (~180ms) |
 | Dock Smart Dodge | Smooth vertical slide below bottom edge | `stiffness: 360, damping: 32` |

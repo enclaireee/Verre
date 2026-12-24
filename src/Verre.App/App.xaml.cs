@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Text;
 using System.Windows;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Win32;
@@ -18,12 +21,10 @@ namespace Verre.App;
 public partial class App : Application
 {
     private const string SingleInstanceMutexName = @"Local\Verre.Shell.SingleInstance";
-    private const string ActivateSignalName = @"Local\Verre.Shell.OpenSettings";
+    private const string SingleInstancePipeName = "Verre.Shell.IpcPipe.v2";
 
     private Mutex? _singleInstanceMutex;
     private bool _ownsSingleInstanceMutex;
-    private EventWaitHandle? _activateSignal;
-    private RegisteredWaitHandle? _activateWaitHandle;
     private ServiceProvider? _services;
     private ITrayIconService? _trayIcon;
     private CancellationTokenSource? _cts;
@@ -36,6 +37,19 @@ public partial class App : Application
     private ScratchpadWindow? _scratchpad;
     private CaptureSuiteCoordinator? _captureSuite;
     private SettingsWindow? _settingsWindow;
+
+    // Cached wallpaper sample so unrelated slider drags never re-decode wallpaper bitmaps from disk
+    private ThemeSample? _cachedWallpaperSample;
+
+    // Named handlers so static SystemEvents & service events are cleanly unsubscribed in OnExit
+    private UserPreferenceChangedEventHandler? _userPrefChangedHandler;
+    private EventHandler? _displaySettingsChangedHandler;
+    private SessionSwitchEventHandler? _sessionSwitchHandler;
+    private EventHandler<ShellSettings>? _settingsChangedHandler;
+    private EventHandler<bool>? _fullscreenChangedHandler;
+    private EventHandler<bool>? _capsLockChangedHandler;
+    private EventHandler? _audioStateChangedHandler;
+    private EventHandler<string>? _hotkeyTriggeredHandler;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -58,29 +72,16 @@ public partial class App : Application
             _singleInstanceMutex?.Dispose();
             _singleInstanceMutex = null;
 
-            try
-            {
-                string cmd = e.Args.FirstOrDefault(a => a.StartsWith("--", StringComparison.Ordinal))?.ToLowerInvariant() ?? "--settings";
-                System.IO.File.WriteAllText(GetSignalCommandPath(), cmd);
-                using var signal = EventWaitHandle.OpenExisting(ActivateSignalName);
-                signal.Set();
-            }
-            catch { }
+            string cmd = e.Args.FirstOrDefault(a => a.StartsWith("--", StringComparison.Ordinal))?.ToLowerInvariant() ?? "--settings";
+            SendIpcCommandToRunningInstance(cmd);
 
             Shutdown();
             return;
         }
 
         _ownsSingleInstanceMutex = true;
-        _activateSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateSignalName);
-        _activateWaitHandle = ThreadPool.RegisterWaitForSingleObject(
-            _activateSignal,
-            (_, _) => HandleActivateSignal(),
-            state: null,
-            millisecondsTimeOutInterval: -1,
-            executeOnlyOnce: false);
-
         _cts = new CancellationTokenSource();
+        _ = RunIpcServerLoopAsync(_cts.Token);
 
         // Guarantee native taskbar & workspace window restoration on any unhandled UI exception or OS logoff/shutdown
         DispatcherUnhandledException += (_, args) =>
@@ -99,6 +100,22 @@ public partial class App : Application
             _services?.GetService<ICaffeineService>()?.Disable();
         };
 
+        try
+        {
+            await InitializeShellAsync(e);
+        }
+        catch (Exception ex)
+        {
+            _services?.GetService<IWorkspaceService>()?.RestoreAllWindows();
+            _services?.GetService<ITaskbarGuard>()?.RestoreNativeTaskbar();
+            _services?.GetService<ICaffeineService>()?.Disable();
+            _services?.GetService<IShellLogger>()?.Error(nameof(App), "Fatal error during Verre startup", ex);
+            Shutdown(1);
+        }
+    }
+
+    private async Task InitializeShellAsync(StartupEventArgs e)
+    {
         _services = ServiceRegistration.Build(OpenSettingsWindow, RequestQuit);
 
         var windowEffects = _services.GetRequiredService<IWindowEffectsService>();
@@ -114,33 +131,42 @@ public partial class App : Application
         var logger = _services.GetRequiredService<IShellLogger>();
 
         // 1. Sample wallpaper and hydrate adaptive Tahoe Liquid Rim tokens
-        ApplyAdaptiveTheme(wallpaperSampler, settingsStore.Current);
-        settingsStore.SettingsChanged += (_, updated) =>
+        ApplyAdaptiveTheme(wallpaperSampler, settingsStore.Current, resampleWallpaper: true);
+
+        _settingsChangedHandler = (_, updated) =>
             Dispatcher.BeginInvoke(() =>
             {
-                ApplyAdaptiveTheme(wallpaperSampler, updated);
+                ApplyAdaptiveTheme(wallpaperSampler, updated, resampleWallpaper: false);
                 SyncTaskbarReplacement(taskbarGuard, updated);
                 ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService);
             });
+        settingsStore.SettingsChanged += _settingsChangedHandler;
 
-        SystemEvents.UserPreferenceChanged += (_, args) =>
+        _userPrefChangedHandler = (_, args) =>
         {
             if (args.Category is UserPreferenceCategory.Desktop or UserPreferenceCategory.Color or UserPreferenceCategory.General)
-                Dispatcher.BeginInvoke(() => ApplyAdaptiveTheme(wallpaperSampler, settingsStore.Current));
+                Dispatcher.BeginInvoke(() => ApplyAdaptiveTheme(wallpaperSampler, settingsStore.Current, resampleWallpaper: true));
         };
+        SystemEvents.UserPreferenceChanged += _userPrefChangedHandler;
 
-        SystemEvents.DisplaySettingsChanged += (_, _) =>
+        _displaySettingsChangedHandler = (_, _) =>
         {
             _topBar?.ReapplyLayout();
             _dock?.Dispatcher.BeginInvoke(() => _dock.RepositionCentered());
             Dispatcher.BeginInvoke(() => ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService));
         };
+        SystemEvents.DisplaySettingsChanged += _displaySettingsChangedHandler;
 
-        SystemEvents.SessionSwitch += (_, args) =>
+        _sessionSwitchHandler = (_, args) =>
         {
             if (args.Reason == SessionSwitchReason.SessionUnlock)
+            {
                 _topBar?.ReapplyLayout();
+                _dock?.Dispatcher.BeginInvoke(() => _dock.RepositionCentered());
+                taskbarGuard.ReapplyWorkAreaIfHidden();
+            }
         };
+        SystemEvents.SessionSwitch += _sessionSwitchHandler;
 
         // 2. Start Cloak Workspaces (with crash recovery), Clipboard Monitor & WinForms-free Win32 Tray
         workspaceService.Start();
@@ -150,10 +176,17 @@ public partial class App : Application
         // 3. Launch primary + secondary Top Bars, Floating Dock, and pre-warmed overlays
         _topBar = _services.GetRequiredService<TopBarWindow>();
         _topBar.Show();
-        await _topBar.MountAndStartWidgetsAsync(_cts.Token);
+        await _topBar.MountAndStartWidgetsAsync(_cts!.Token);
         ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService);
 
         _dock = _services.GetRequiredService<DockWindow>();
+        _dock.SetLauncherAction(() =>
+        {
+            _clipboardWindow?.HideIfOpen();
+            _scratchpad?.HideIfOpen();
+            clipboardService.RememberForegroundBeforePopup();
+            _spotlight?.Toggle();
+        });
         await _dock.StartAsync(_cts.Token);
 
         _altTab = _services.GetRequiredService<AltTabSwitcherWindow>();
@@ -174,24 +207,26 @@ public partial class App : Application
         SyncTaskbarReplacement(taskbarGuard, settingsStore.Current);
 
         // 5. Fullscreen game/video detector, OSD wiring & Global Input Hotkey Engine
-        fullscreenDetector.FullscreenStateChanged += (_, isFullscreen) =>
+        _fullscreenChangedHandler = (_, isFullscreen) =>
         {
             _topBar?.SetFullscreenHidden(isFullscreen);
             _dock?.SetFullscreenHidden(isFullscreen);
         };
+        fullscreenDetector.FullscreenStateChanged += _fullscreenChangedHandler;
         fullscreenDetector.Start();
 
         var osdBus = _services.GetRequiredService<IOsdBus>();
-        globalInput.CapsLockChanged += (_, isOn) =>
+        _capsLockChangedHandler = (_, isOn) =>
         {
             if (settingsStore.Current.Osd.Enabled && settingsStore.Current.Osd.ShowCapsLock)
                 osdBus.Publish(new OsdNotification(OsdKind.CapsLock, "\uE752", isOn ? "Caps Lock On" : "Caps Lock Off", DurationMs: 900));
         };
+        globalInput.CapsLockChanged += _capsLockChangedHandler;
 
         var audioService = _services.GetRequiredService<IAudioMixerService>();
         int lastVolPct = (int)Math.Round(audioService.MasterVolume * 100);
         bool lastMuted = audioService.IsMasterMuted;
-        audioService.AudioStateChanged += (_, _) =>
+        _audioStateChangedHandler = (_, _) =>
         {
             int pct = (int)Math.Round(audioService.MasterVolume * 100);
             bool muted = audioService.IsMasterMuted;
@@ -207,6 +242,7 @@ public partial class App : Application
                 Progress01: muted ? 0.0 : pct / 100.0,
                 DurationMs: settingsStore.Current.Osd.DurationMs));
         };
+        audioService.AudioStateChanged += _audioStateChangedHandler;
 
         WireGlobalHotkeys(globalInput, workspaceService, taskbarGuard, clipboardService);
         globalInput.Start();
@@ -222,17 +258,41 @@ public partial class App : Application
         ISettingsStore settingsStore,
         IWorkspaceService workspaces)
     {
-        foreach (var bar in _secondaryBars)
-            bar.Close();
-        _secondaryBars.Clear();
-
         if (!settingsStore.Current.Startup.MultiMonitorTopBar)
-            return;
-
-        foreach (var mon in effects.GetAllMonitors())
         {
-            if (mon.IsPrimary) continue;
-            var sec = new SecondaryTopBarWindow(mon, settingsStore, workspaces);
+            foreach (var bar in _secondaryBars)
+                bar.Close();
+            _secondaryBars.Clear();
+            return;
+        }
+
+        var desired = effects.GetAllMonitors()
+            .Where(m => !m.IsPrimary)
+            .ToDictionary(SecondaryTopBarWindow.BuildMonitorKey, m => m, StringComparer.Ordinal);
+
+        // Close bars for monitors that were disconnected or changed geometry/DPI
+        for (int i = _secondaryBars.Count - 1; i >= 0; i--)
+        {
+            if (!desired.ContainsKey(_secondaryBars[i].MonitorKey))
+            {
+                _secondaryBars[i].Close();
+                _secondaryBars.RemoveAt(i);
+            }
+        }
+
+        // Update existing bars in place (zero flicker on slider drag!)
+        var existingKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var bar in _secondaryBars)
+        {
+            existingKeys.Add(bar.MonitorKey);
+            bar.ApplySettings();
+        }
+
+        // Spawn bars only for newly discovered secondary monitors
+        foreach (var kv in desired)
+        {
+            if (existingKeys.Contains(kv.Key)) continue;
+            var sec = new SecondaryTopBarWindow(kv.Value, settingsStore, workspaces);
             sec.Show();
             _secondaryBars.Add(sec);
         }
@@ -244,7 +304,7 @@ public partial class App : Application
         ITaskbarGuard taskbarGuard,
         IClipboardHistoryService clipboardService)
     {
-        input.HotkeyTriggered += (_, actionId) =>
+        _hotkeyTriggeredHandler = (_, actionId) =>
         {
             if (actionId.StartsWith("workspace.switch.", StringComparison.Ordinal) &&
                 int.TryParse(actionId.AsSpan("workspace.switch.".Length), out int swIdx))
@@ -323,12 +383,15 @@ public partial class App : Application
                     break;
             }
         };
+        input.HotkeyTriggered += _hotkeyTriggeredHandler;
     }
 
-    private void ApplyAdaptiveTheme(IWallpaperSampler sampler, ShellSettings settings)
+    private void ApplyAdaptiveTheme(IWallpaperSampler sampler, ShellSettings settings, bool resampleWallpaper)
     {
-        var sample = sampler.SamplePrimaryMonitor();
-        AdaptiveThemeManager.Apply(Resources, sample, settings.Theme);
+        if (resampleWallpaper || _cachedWallpaperSample is null)
+            _cachedWallpaperSample = sampler.SamplePrimaryMonitor();
+
+        AdaptiveThemeManager.Apply(Resources, _cachedWallpaperSample, settings.Theme);
     }
 
     private static void SyncTaskbarReplacement(ITaskbarGuard guard, ShellSettings settings)
@@ -375,23 +438,59 @@ public partial class App : Application
             ]);
     }
 
-    private static string GetSignalCommandPath() =>
-        System.IO.Path.Combine(System.IO.Path.GetTempPath(), "verre-ipc-cmd.txt");
-
-    private void HandleActivateSignal()
+    private static void SendIpcCommandToRunningInstance(string cmd)
     {
-        string cmd = "--settings";
         try
         {
-            string p = GetSignalCommandPath();
-            if (System.IO.File.Exists(p))
+            using var client = new NamedPipeClientStream(".", SingleInstancePipeName, PipeDirection.Out);
+            client.Connect(timeout: 1000);
+            byte[] payload = Encoding.UTF8.GetBytes(cmd);
+            client.Write(payload, 0, payload.Length);
+            client.Flush();
+        }
+        catch
+        {
+            // Running instance may be exiting or busy; ignore cleanly.
+        }
+    }
+
+    private async Task RunIpcServerLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
             {
-                cmd = System.IO.File.ReadAllText(p).Trim().ToLowerInvariant();
-                System.IO.File.Delete(p);
+                await using var server = new NamedPipeServerStream(
+                    SingleInstancePipeName,
+                    PipeDirection.In,
+                    maxNumberOfServerInstances: 1,
+                    PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous);
+
+                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+
+                using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
+                string cmd = (await reader.ReadToEndAsync(ct).ConfigureAwait(false)).Trim().ToLowerInvariant();
+                if (string.IsNullOrEmpty(cmd))
+                    cmd = "--settings";
+
+                HandleActivateCommand(cmd);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch
+            {
+                // Transient pipe error — briefly yield and re-listen
+                try { await Task.Delay(150, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
             }
         }
-        catch { }
+    }
 
+    private void HandleActivateCommand(string cmd)
+    {
         switch (cmd)
         {
             case "--spotlight":
@@ -452,6 +551,22 @@ public partial class App : Application
                 return;
 
             _cts?.Cancel();
+
+            // Unsubscribe static SystemEvents & service handlers cleanly
+            if (_userPrefChangedHandler is not null) SystemEvents.UserPreferenceChanged -= _userPrefChangedHandler;
+            if (_displaySettingsChangedHandler is not null) SystemEvents.DisplaySettingsChanged -= _displaySettingsChangedHandler;
+            if (_sessionSwitchHandler is not null) SystemEvents.SessionSwitch -= _sessionSwitchHandler;
+            if (_settingsChangedHandler is not null && _services?.GetService<ISettingsStore>() is { } ss)
+                ss.SettingsChanged -= _settingsChangedHandler;
+            if (_fullscreenChangedHandler is not null && _services?.GetService<IFullscreenDetector>() is { } fd)
+                fd.FullscreenStateChanged -= _fullscreenChangedHandler;
+            if (_capsLockChangedHandler is not null && _services?.GetService<IGlobalInputService>() is { } gi1)
+                gi1.CapsLockChanged -= _capsLockChangedHandler;
+            if (_hotkeyTriggeredHandler is not null && _services?.GetService<IGlobalInputService>() is { } gi2)
+                gi2.HotkeyTriggered -= _hotkeyTriggeredHandler;
+            if (_audioStateChangedHandler is not null && _services?.GetService<IAudioMixerService>() is { } aud)
+                aud.AudioStateChanged -= _audioStateChangedHandler;
+
             _services?.GetService<IWorkspaceService>()?.RestoreAllWindows();
             _services?.GetService<ICaffeineService>()?.Disable();
             _captureSuite?.Dispose();
@@ -471,10 +586,8 @@ public partial class App : Application
         }
         finally
         {
-            _activateWaitHandle?.Unregister(null);
-            _activateWaitHandle = null;
-            _activateSignal?.Dispose();
-            _activateSignal = null;
+            _cts?.Dispose();
+            _cts = null;
 
             if (_ownsSingleInstanceMutex)
             {

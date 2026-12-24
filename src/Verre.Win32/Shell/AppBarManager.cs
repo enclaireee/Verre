@@ -92,5 +92,14 @@ public sealed class AppBarManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// Clears local registration state after explorer.exe restarts so the next RegisterTopBar
+    /// re-registers cleanly with the new Explorer shell.
+    /// </summary>
+    public void ResetAfterExplorerRestart()
+    {
+        _isRegistered = false;
+    }
+
     public void Dispose() => Unregister();
 }

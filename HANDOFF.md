@@ -2,7 +2,7 @@
 
 > **Date:** 2026-12-24  
 > **Canonical Local Path:** `C:\Users\muhfa\OneDrive\Documents\04_Proyek_dan_Teknis\Software_dan_Web\Verre`  
-> **Status:** v2.1.0 Super Utility Polish Release — Release build green (`0 warnings`, `0 errors`), `17/17` xUnit tests passing, zero WinForms dependency, zero-WPF `--watchdog` force-kill taskbar/workspace guard verified live, Start-on-Windows-Login enabled, Flow Launcher cleanly uninstalled (config backed up under `%APPDATA%\Verre\backups\`), visually verified on Windows 11 26H2 (Build 26300).
+> **Status:** v2.2.0 Liquid Glass & Reliability Release — Release build green (`0 warnings`, `0 errors`), `24/24` xUnit tests passing, zero WinForms dependency, standalone `Verre.Watchdog.exe` (shared `WatchdogRecovery` engine), Named-Pipe single-instance IPC, atomic settings/guard writes, `TaskbarCreated` Explorer-restart self-healing, Floating Islands Top Bar & GPU-composited Dock styles, Start-on-Windows-Login enabled, visually verified on Windows 11 26H2 (Build 26300).
 
 ---
 
@@ -18,24 +18,26 @@ Before editing code or UI, read these four short canonical documents in order:
 
 ## 2. What Is Already Built & Working
 
-Everything ships inside **one single application (`Verre.exe`)**, backed by a strictly decoupled 5-project `.NET 8` solution:
+Everything ships inside **one primary application (`Verre.exe`) + zero-UI detached watchdog (`Verre.Watchdog.exe`)**, backed by a strictly decoupled 6-project `.NET 8` solution:
 
 | Project | Target | Responsibilities |
 | :--- | :--- | :--- |
-| `src/Verre.Core` | `net8.0` (pure C#, zero UI/Win32 refs) | Contracts (`IShellModule`, `ITopBarWidget`, service interfaces), live-reloading `JsonSettingsStore` + `$schema` copy, `DampedSpring` interruptible physics, `LrcParser` + `LrcLibProvider` |
-| `src/Verre.Win32` | `net8.0-windows10.0.22621.0` | All P/Invoke / COM / WinRT isolated behind `Verre.Core.Contracts`: `AppBarManager` (`SHAppBarMessage`), triple-safe `TaskbarGuard`, `FullscreenDetector`, `SmtcMediaService`, `WasapiAudioService` (`NAudio.Wasapi`), `MonitorBrightnessService` (WMI + DDC/CI), `WallpaperColorSampler`, `ForegroundWindowService`, `VirtualDesktopService`, `RunningAppsService`, `ExecutableIconExtractor` (`WM_GETICON` + `SHGetFileInfo`) |
-| `src/Verre.DesignSystem` | `net8.0-windows10.0.22621.0` (WPF) | Centralized `Tokens.xaml` (sliders, pill toggle switches, bar/row buttons, adaptive brushes), `AdaptiveThemeManager`, `GlassSurface` (1px directional specular rim), `FluidFlyoutWindow`, 120Hz `SpringHost` (`0%` idle CPU, honors Reduce Motion) |
-| `src/Verre.Modules` | `net8.0-windows10.0.22621.0` (WPF) | Pluggable UI modules: `SystemMenu`, `ActiveApp`, `Workspaces`, `MediaNotch`, `ControlCenter`, `Dock`, `Settings` (`SettingsWindow`) |
-| `src/Verre.App` | `net8.0-windows10.0.22621.0` (WPF + WinForms tray) | Thin DI composition root (`ServiceRegistration.cs`), `TopBarWindow` (32px 3-zone bar + native DWM Acrylic blur + `Ctrl+Alt+Shift+T` hotkey), `App.xaml.cs` (tray icon, `--settings` flag, crash-safe exit) |
-| `tests/Verre.Core.Tests` | `net8.0` (xUnit) | Unit tests for `DampedSpring` convergence/interruption, `LrcParser` timestamp parsing & binary search, `JsonSettingsStore` + `$schema` serialization, and `RgbColor` luminance |
+| `src/Verre.Core` | `net8.0` (pure C#, zero UI/Win32 refs) | Contracts (`IShellModule`, `ITopBarWidget`, service interfaces), atomic live-reloading `JsonSettingsStore` + corrupt backup + `$schema` copy, `DampedSpring` interruptible physics, `LrcParser` + `LrcLibProvider`, `WorkspaceEngine`, `FocusTimerEngine`, `OsdBus`, `FuzzyMatcher`, `FrecencyStore`, `InlineToolEvaluator`, `SnippetStore` |
+| `src/Verre.Win32` | `net8.0-windows10.0.22621.0` | All P/Invoke / COM / WinRT isolated behind `Verre.Core.Contracts`: `AppBarManager`, quadruple-safe `TaskbarGuard`, `FullscreenDetector` (DWM extended bounds + maximized-frame exclusion), `GlobalInputService` (self-healing `WH_KEYBOARD_LL`), `Win32TrayIconService` (`TaskbarCreated` aware), `CloakWorkspaceService` + atomic `WorkspaceGuard`, `SmtcMediaService`, `WasapiAudioService`, `AudioOutputDeviceService`, `MonitorBrightnessService`, `WallpaperColorSampler`, `ForegroundWindowService`, `RunningAppsService`, `EverythingIpcService`, `InstalledAppsService`, `BrowserBookmarksService`, `ClipboardHistoryService`, `ScreenCaptureOcrService`, `CaffeineAndTelemetryServices`, `StartupRegistryService` |
+| `src/Verre.DesignSystem` | `net8.0-windows10.0.22621.0` (WPF) | Centralized `Tokens.xaml`, `AdaptiveThemeManager` (wallpaper adaptive + 6 accent presets), `GlassSurface`, `GlassNoiseBrush` (frozen optical micro-grain), `AcrylicGlassWindow`, `FluidFlyoutWindow`, VSync-paced re-entrancy-safe `SpringHost` (`0%` idle CPU, honors Reduce Motion) |
+| `src/Verre.Modules` | `net8.0-windows10.0.22621.0` (WPF) | Pluggable UI modules: `SystemMenu`, `ActiveApp`, `Workspaces`, `MediaNotch` (Media + Synced Lyrics + Unified OSD + File Drop Shelf + Pomodoro Focus), `ControlCenter` (WASAPI mixer, audio output switcher, brightness, Caffeine, telemetry), `Dock` (Floating Capsule / Docked Shelf / Minimal Icons, Gaussian wave magnification, in-window gliding glass tooltips, DPI-accurate Smart Dodge), `AltTab`, `Spotlight`, `Clipboard`, `Scratchpad`, `Capture`, `Settings` (`SettingsWindow`) |
+| `src/Verre.App` | `net8.0-windows10.0.22621.0` (WPF, zero WinForms) | Thin DI composition root (`ServiceRegistration.cs`), `TopBarWindow` (`FloatingIslands` / `FrostedRail` / `BareTransparent`, `TaskbarCreated` recovery), in-place updating `SecondaryTopBarWindow`, `App.xaml.cs` (Named-Pipe single-instance IPC, cached wallpaper sampling, crash-safe exit) |
+| `src/Verre.Watchdog` | `net8.0-windows10.0.22621.0` (zero WPF) | Standalone detached crash/kill recovery process (`Verre.Watchdog.exe`) sharing `WatchdogRecovery.cs` with `Verre.App`'s `--watchdog` / `--recover` CLI fallback |
+| `tests/Verre.Core.Tests` | `net8.0` (xUnit) | 24 unit tests covering `DampedSpring` physics/NaN guards, `LrcParser`, atomic `JsonSettingsStore` / corrupt-JSON backup & reload preservation, `WorkspaceEngine`, `FuzzyMatcher`, `InlineToolEvaluator`, `SnippetStore`, and `RgbColor` luminance |
 
 ### Implemented Features
-- **Top Bar (32px):** `FrostedRail` (native DWM Acrylic blur + wallpaper-adaptive tint + 1px bottom specular line) or `BareTransparent`, optional `AppBar` space reservation, fullscreen auto-hide.
-- **Left Zone:** Verre prism menu (`Settings…`, `Edit settings.json`, quick mode toggles, safe taskbar toggle, Lock/Sleep/Quit), active app label + quick actions (*Pin Always on Top*, *Mute App*, *Minimize*, *Close*), minimal Virtual Desktop dots (click or scroll).
-- **Center Zone (Living Media & Lyrics Notch):** Whisper-quiet idle pill (`MinimalPill` or `HiddenUntilActive`), live Windows SMTC album art + track label, hover/click damped-spring flyout with playback controls, interactive seek slider, and live LRCLIB synced lyrics.
-- **Right Zone (Status & Control Center):** Monochrome Wi-Fi, scroll-to-volume speaker, laptop battery, tabular clock → concentric Control Center flyout with Wi-Fi/BT/Night Light toggles, WMI + DDC/CI display brightness, master volume, and **WASAPI per-app audio mixer**.
-- **Bottom Dock Replacement:** Floating concentric glass capsule with smart-detected pinned apps + hairline divider + running apps + crisp icons (`WM_GETICON`), rounded active indicators, fixed-hitbox hover lift, `SmartDodge` / `AlwaysVisible` / `AlwaysAutoHide`, and triple-safe `TaskbarGuard`.
-- **In-App Settings UI + Documented Config:** Live-synced 6-section `SettingsWindow` (`Verre.exe --settings`) + `%APPDATA%\Verre\settings.json` + auto-copied `verre-settings.schema.json`.
+- **Top Bar (32px, Multi-Monitor):** `FloatingIslands` (default floating glass pills with micro-grain & directional specular rim), `FrostedRail` (native DWM Acrylic blur + adaptive tint + 1px bottom specular line), or `BareTransparent`, optional `AppBar` space reservation, fullscreen auto-hide, `TaskbarCreated` Explorer-restart recovery, and live in-place updating `SecondaryTopBarWindow` on secondary displays.
+- **Left Zone:** Verre prism menu (`Settings…`, `Edit settings.json`, Top Bar & Dock style cyclers, safe taskbar toggle, Lock/Sleep/Quit), active app label + quick actions (*Pin Always on Top*, *Mute App*, *Minimize*, *Close*), and Hyprland-style Linux Cloak Workspace pills (`Alt+1..9`, `Alt+Shift+1..9`, `Ctrl+Alt+←/→`).
+- **Center Zone (Living Media, OSD, Drop Shelf & Focus Notch):** Whisper-quiet idle pill (`MinimalPill` or `HiddenUntilActive`), live Windows SMTC album art + track label, hover/click damped-spring flyout with playback controls, interactive seek slider, live LRCLIB synced lyrics, unified OSD (Volume/Brightness/Workspaces/CapsLock), drag-and-drop File Drop Shelf, and Pomodoro Focus Timer.
+- **Right Zone (Status & Control Center):** Monochrome Caffeine dot, Wi-Fi, scroll-to-volume speaker, laptop battery (toggleable %), tabular clock → concentric Control Center flyout with Wi-Fi/BT/Night Light/Caffeine toggles, one-click Audio Output Device switcher, WMI + DDC/CI display brightness, master volume, **WASAPI per-app audio mixer**, and on-demand CPU/RAM/Net telemetry.
+- **Bottom Dock Replacement:** GPU-composited zero-DWM-lag `FloatingCapsule` / `DockedGlass` / `MinimalIcons` styles, optional Spotlight launcher button, smart-detected pinned apps + hairline divider + workspace-filtered running apps, crisp cached icons, Gaussian-wave hover magnification, gliding hover halo & in-window glass tooltip, DPI-accurate `SmartDodge` / `AlwaysVisible` / `AlwaysAutoHide`, and quadruple-safe `TaskbarGuard` + `Verre.Watchdog.exe`.
+- **Super Utility Suite:** Pre-warmed Tahoe Spotlight (`Alt+Space` + Everything IPC + Frecency + inline tools + `Ctrl+K` actions), Fluid Live-Thumbnail `Alt+Tab` / ``Alt+` `` switcher, Clipboard History & Snippets (`Alt+V`), Markdown Scratchpad (`Alt+N`), and Quick Screen Capture Suite (WinRT OCR `Alt+Shift+O`, 120Hz Color Picker `Alt+Shift+C`, Region Pin `Alt+Shift+S`).
+- **In-App Settings UI + Documented Config:** Live-synced 10-section `SettingsWindow` (`Verre.exe --settings`) + atomic `%APPDATA%\Verre\settings.json` + auto-copied `verre-settings.schema.json`.
 
 ---
 
@@ -71,11 +73,8 @@ dotnet publish src/Verre.App/Verre.App.csproj -c Release -r win-x64 --self-conta
 
 ## 5. Known Polish Opportunities & Next-Session Backlog
 
-Good high-impact follow-ups for the next agent session:
-1. **Start-on-Windows-Login Toggle:** Add a clean HKCU `Run` registry toggle inside `SettingsWindow → Config & Safety` (off by default, opt-in).
-2. **Spotlight-Style Quick Launcher (`Alt+Space`):** New self-contained module in `Verre.Modules/Launcher/` indexing Start Menu `.lnk` files + math evaluation + quick commands.
-3. **Notch Productivity Tab:** Optional Pomodoro timer and drag-and-drop **File Drop-Shelf** inside the expanded Center Notch (`MediaNotch` or sibling center module).
-4. **Multi-Monitor Support:** Spawn secondary `TopBarWindow` / `DockWindow` instances per active monitor in `Screen.AllScreens`.
-5. **Custom Alt+Tab Switcher:** Low-level keyboard hook + DWM live window thumbnails (`DwmRegisterThumbnail`).
-6. **Memory Trim & Single-File Installer:** Profile WPF working set (currently ~175 MB in Release due to WPF + WinForms + WinRT runtime), consider replacing WinForms `NotifyIcon` with pure Win32 `Shell_NotifyIcon` to drop the WinForms dependency completely.
-7. **GitHub First-Push Checklist:** `.gitignore` is already configured to exclude `bin/`, `obj/`, `publish/`, `.vs/`, and `TestResults/`. Run `git init`, review `git status`, add a `LICENSE` (e.g. MIT), and push to your repository.
+Good high-impact follow-ups for future sessions:
+1. **Secondary-Monitor Work Area Expansion:** Extend `TaskbarGuard` + `WatchdogRecovery` so secondary monitors also expand/restore their bottom work area when `Shell_SecondaryTrayWnd` is hidden.
+2. **Multi-Monitor Dock Option:** Optional setting to follow the active monitor or mirror `DockWindow` across secondary displays.
+3. **Additional Unit & Integration Tests:** Extract `HotkeyChord` into `Verre.Core` for full chord-parsing coverage, and add headless tests for `SpringHost` re-entrancy and `WatchdogRecovery` argument parsing.
+4. **Single-File Release Packaging & Installer:** Automate GitHub Releases workflow with self-contained single-file `Verre.exe` + `Verre.Watchdog.exe` + `LICENSE`.

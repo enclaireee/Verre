@@ -404,4 +404,128 @@ public sealed class Phase2SpotlightAndSnippetTests
         Assert.InRange(s, 0.95, 1.0);
         Assert.InRange(l, 0.66, 0.70);
     }
+
+    [Fact]
+    public void ShellSettings_NewDockAndTopBarCustomizationRoundTrips()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), $"verre-custom-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var store = new JsonSettingsStore(temp);
+            var s = store.Current;
+            Assert.Equal(TopBarVisualStyle.FloatingIslands, s.TopBar.Style);
+            Assert.Equal(DockVisualStyle.FloatingCapsule, s.Dock.Style);
+
+            s.TopBar.IslandCornerRadiusPx = 15;
+            s.TopBar.TopMarginPx = 6;
+            s.Dock.Style = DockVisualStyle.MinimalIcons;
+            s.Dock.MagnificationStrength = 1.35;
+            s.Dock.ShowLauncherButton = false;
+            s.Theme.Accent = AccentPreset.Sage;
+            store.Save(s);
+
+            using var reloaded = new JsonSettingsStore(temp);
+            Assert.Equal(15, reloaded.Current.TopBar.IslandCornerRadiusPx);
+            Assert.Equal(6, reloaded.Current.TopBar.TopMarginPx);
+            Assert.Equal(DockVisualStyle.MinimalIcons, reloaded.Current.Dock.Style);
+            Assert.Equal(1.35, reloaded.Current.Dock.MagnificationStrength, precision: 2);
+            Assert.False(reloaded.Current.Dock.ShowLauncherButton);
+            Assert.Equal(AccentPreset.Sage, reloaded.Current.Theme.Accent);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    [Fact]
+    public void JsonSettingsStore_CorruptJsonCreatesBackupAndFallsBackSafely()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"verre-corrupt-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "settings.json");
+        try
+        {
+            File.WriteAllText(path, "{ invalid json :::");
+            using var store = new JsonSettingsStore(path);
+
+            Assert.Equal(32, store.Current.TopBar.HeightPx);
+            var backups = Directory.GetFiles(dir, "settings.json.corrupt-*.bak");
+            Assert.Single(backups);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void JsonSettingsStore_ReloadPreservesCurrentSettingsWhenFileCorruptsMidSession()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"verre-reload-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "settings.json");
+        try
+        {
+            using var store = new JsonSettingsStore(path);
+            var custom = store.Current;
+            custom.TopBar.HeightPx = 40;
+            store.Save(custom);
+
+            // Simulate an external editor mid-write truncation/corruption
+            File.WriteAllText(path, "{ \"topBar\": ");
+            store.Reload();
+
+            Assert.Equal(40, store.Current.TopBar.HeightPx);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void JsonSettingsStore_RapidAtomicSavesLeaveNoTempFiles()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"verre-atomic-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "settings.json");
+        try
+        {
+            using var store = new JsonSettingsStore(path);
+            for (int h = 26; h <= 46; h += 2)
+            {
+                store.Current.TopBar.HeightPx = h;
+                store.Save(store.Current);
+            }
+
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+            using var reloaded = new JsonSettingsStore(path);
+            Assert.Equal(46, reloaded.Current.TopBar.HeightPx);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DampedSpring_IgnoresNonFiniteInputsSafely()
+    {
+        var spring = new DampedSpring(double.NaN, SpringConfig.DockGlide);
+        Assert.Equal(0.0, spring.Value);
+
+        spring.SetTarget(double.PositiveInfinity);
+        Assert.Equal(0.0, spring.Target);
+
+        spring.SnapTo(double.NegativeInfinity);
+        Assert.Equal(0.0, spring.Value);
+
+        spring.SetTarget(120.0);
+        for (int i = 0; i < 600; i++)
+            spring.Step(1.0 / 120.0);
+
+        Assert.True(spring.IsSettled);
+        Assert.Equal(120.0, spring.Value);
+    }
 }

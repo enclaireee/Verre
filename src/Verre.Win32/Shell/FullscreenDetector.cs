@@ -21,23 +21,41 @@ public sealed class FullscreenDetector : IFullscreenDetector
 
     private readonly int _ownProcessId = Environment.ProcessId;
     private Timer? _pollTimer;
-    private bool _isFullscreen;
+    private int _isChecking;
+    private volatile bool _isFullscreen;
+    private volatile bool _disposed;
 
     public bool IsFullscreenActive => _isFullscreen;
     public event EventHandler<bool>? FullscreenStateChanged;
 
     public void Start()
     {
+        if (_disposed) return;
         _pollTimer ??= new Timer(_ => Check(), null, TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(600));
     }
 
     private void Check()
     {
-        bool detected = EvaluateFullscreen();
-        if (detected != _isFullscreen)
+        if (_disposed || Interlocked.Exchange(ref _isChecking, 1) != 0)
+            return;
+
+        try
         {
-            _isFullscreen = detected;
-            FullscreenStateChanged?.Invoke(this, detected);
+            bool detected = EvaluateFullscreen();
+            if (detected != _isFullscreen)
+            {
+                _isFullscreen = detected;
+                try { FullscreenStateChanged?.Invoke(this, detected); }
+                catch { }
+            }
+        }
+        catch
+        {
+            // Ignore transient window destruction races.
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _isChecking, 0);
         }
     }
 
@@ -55,7 +73,20 @@ public sealed class FullscreenDetector : IFullscreenDetector
         if (IgnoredShellClasses.Contains(cls))
             return false;
 
-        if (!Win32Interop.GetWindowRect(fg, out var rect))
+        // A normal maximized desktop app with standard frame (caption + resize border) is NOT fullscreen,
+        // even when AppBar space reservation is disabled and the taskbar work area is expanded to monitor bottom.
+        int style = Win32Interop.GetWindowLong(fg, Win32Interop.GWL_STYLE);
+        if (Win32Interop.IsZoomed(fg) &&
+            (style & Win32Interop.WS_CAPTION) == Win32Interop.WS_CAPTION &&
+            (style & Win32Interop.WS_THICKFRAME) != 0)
+        {
+            return false;
+        }
+
+        // Use DWM extended frame bounds so Windows 11's invisible 8px maximized resize border
+        // does not falsely inflate a window's rectangle to match the monitor bounds.
+        if (!Win32Interop.TryGetExtendedFrameBounds(fg, out var rect) &&
+            !Win32Interop.GetWindowRect(fg, out rect))
             return false;
 
         nint monitor = Win32Interop.MonitorFromWindow(fg, Win32Interop.MONITOR_DEFAULTTONEAREST);
@@ -76,6 +107,7 @@ public sealed class FullscreenDetector : IFullscreenDetector
 
     public void Dispose()
     {
+        _disposed = true;
         _pollTimer?.Dispose();
     }
 }

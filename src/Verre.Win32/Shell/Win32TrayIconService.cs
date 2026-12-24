@@ -11,6 +11,7 @@ namespace Verre.Win32.Shell;
 /// </summary>
 public sealed class Win32TrayIconService : ITrayIconService
 {
+    private const uint WM_NULL = 0x0000;
     private const uint WM_TRAYICON = 0x8000 + 42;
     private const uint WM_LBUTTONDBLCLK = 0x0203;
     private const uint WM_RBUTTONUP = 0x0205;
@@ -30,8 +31,11 @@ public sealed class Win32TrayIconService : ITrayIconService
     private readonly IShellLogger _logger;
     private Thread? _trayThread;
     private uint _trayThreadId;
+    private uint _taskbarCreatedMsg;
     private nint _hwnd;
     private nint _hIcon;
+    private string? _windowClassName;
+    private nint _hInstance;
     private WndProcDelegate? _wndProc;
     private Action? _onDoubleClick;
     private Func<IReadOnlyList<TrayMenuEntry>>? _buildMenu;
@@ -61,21 +65,24 @@ public sealed class Win32TrayIconService : ITrayIconService
     {
         _trayThreadId = Win32Interop.GetCurrentThreadId();
         _wndProc = TrayWndProc;
+        _taskbarCreatedMsg = Win32Interop.RegisterWindowMessage("TaskbarCreated");
 
-        string className = $"VerreTrayWnd_{Environment.ProcessId}_{Guid.NewGuid():N}";
+        _windowClassName = $"VerreTrayWnd_{Environment.ProcessId}_{Guid.NewGuid():N}";
+        _hInstance = Win32Interop.GetModuleHandle(null);
         var wc = new WNDCLASSEX
         {
             cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
             lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
-            hInstance = Win32Interop.GetModuleHandle(null),
-            lpszClassName = className
+            hInstance = _hInstance,
+            lpszClassName = _windowClassName
         };
 
         RegisterClassEx(ref wc);
-        _hwnd = CreateWindowEx(0, className, "VerreTray", 0, 0, 0, 0, 0, 0, 0, wc.hInstance, 0);
+        _hwnd = CreateWindowEx(0, _windowClassName, "VerreTray", 0, 0, 0, 0, 0, 0, 0, _hInstance, 0);
         if (_hwnd == 0)
         {
             _logger.Warn(nameof(Win32TrayIconService), "Failed creating native tray host window.");
+            UnregisterClass(_windowClassName, _hInstance);
             return;
         }
 
@@ -92,16 +99,33 @@ public sealed class Win32TrayIconService : ITrayIconService
         if (_hIcon != 0) { DestroyIcon(_hIcon); _hIcon = 0; }
         DestroyWindow(_hwnd);
         _hwnd = 0;
+        if (!string.IsNullOrEmpty(_windowClassName))
+            UnregisterClass(_windowClassName, _hInstance);
     }
 
     private nint TrayWndProc(nint hwnd, uint msg, nint wParam, nint lParam)
     {
+        if (_taskbarCreatedMsg != 0 && msg == _taskbarCreatedMsg)
+        {
+            // Explorer restarted — re-register tray icon so Verre stays accessible
+            if (_hIcon != 0)
+            {
+                AddTrayIcon(hwnd, _hIcon, _tooltip);
+                _logger.Info(nameof(Win32TrayIconService), "Re-added native tray icon after Explorer restart.");
+            }
+            return 0;
+        }
+
         if (msg == WM_TRAYICON)
         {
             uint mouseMsg = (uint)(lParam.ToInt64() & 0xFFFF);
             if (mouseMsg == WM_LBUTTONDBLCLK)
             {
-                ThreadPool.QueueUserWorkItem(_ => _onDoubleClick?.Invoke());
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try { _onDoubleClick?.Invoke(); }
+                    catch (Exception ex) { _logger.Error(nameof(Win32TrayIconService), "Tray double-click handler failed", ex); }
+                });
             }
             else if (mouseMsg is WM_RBUTTONUP or WM_CONTEXTMENU)
             {
@@ -144,9 +168,15 @@ public sealed class Win32TrayIconService : ITrayIconService
             Win32Interop.GetCursorPos(out var pt);
             Win32Interop.SetForegroundWindow(hwnd);
             uint cmd = TrackPopupMenuEx(hMenu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.X, pt.Y, hwnd, 0);
+            // Required by Win32 TrackPopupMenuEx docs so subsequent menu dismissals work cleanly
+            PostMessage(hwnd, WM_NULL, 0, 0);
             if (cmd != 0 && actions.TryGetValue(cmd, out var act))
             {
-                ThreadPool.QueueUserWorkItem(_ => act());
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try { act(); }
+                    catch (Exception ex) { _logger.Error(nameof(Win32TrayIconService), "Tray menu action failed", ex); }
+                });
             }
         }
         finally
@@ -251,6 +281,12 @@ public sealed class Win32TrayIconService : ITrayIconService
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern ushort RegisterClassEx(ref WNDCLASSEX lpwcx);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool UnregisterClass(string lpClassName, nint hInstance);
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(nint hWnd, uint msg, nint wParam, nint lParam);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern nint CreateWindowEx(

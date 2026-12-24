@@ -87,9 +87,18 @@ public sealed class SystemMenuWidget : ITopBarWidget
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
+    private bool _disposed;
+
     public void Dispose()
     {
-        _flyout?.Dispatcher.Invoke(() => _flyout?.Close());
+        if (_disposed) return;
+        _disposed = true;
+
+        if (_flyout is { } flyout && !flyout.Dispatcher.HasShutdownStarted && !flyout.Dispatcher.HasShutdownFinished)
+        {
+            try { flyout.Dispatcher.Invoke(() => { if (flyout.IsLoaded) flyout.Close(); }); } catch { }
+        }
+        _flyout = null;
     }
 
     private sealed class SystemMenuFlyout : FluidFlyoutWindow
@@ -135,12 +144,30 @@ public sealed class SystemMenuWidget : ITopBarWidget
 
             stack.Children.Add(MakeRow(
                 "\uE771",
-                cur.TopBar.Style == TopBarVisualStyle.FrostedRail ? "Top Bar: Bare Transparent" : "Top Bar: Frosted Rail",
+                $"Top Bar: {NextTopBarLabel(cur.TopBar.Style)}",
                 () =>
                 {
-                    cur.TopBar.Style = cur.TopBar.Style == TopBarVisualStyle.FrostedRail
-                        ? TopBarVisualStyle.BareTransparent
-                        : TopBarVisualStyle.FrostedRail;
+                    cur.TopBar.Style = cur.TopBar.Style switch
+                    {
+                        TopBarVisualStyle.FloatingIslands => TopBarVisualStyle.FrostedRail,
+                        TopBarVisualStyle.FrostedRail => TopBarVisualStyle.BareTransparent,
+                        _ => TopBarVisualStyle.FloatingIslands
+                    };
+                    settingsStore.Save(cur);
+                    AnimateClose();
+                }));
+
+            stack.Children.Add(MakeRow(
+                "\uE737",
+                $"Dock Style: {DockStyleLabel(cur.Dock.Style)}",
+                () =>
+                {
+                    cur.Dock.Style = cur.Dock.Style switch
+                    {
+                        DockVisualStyle.FloatingCapsule => DockVisualStyle.DockedGlass,
+                        DockVisualStyle.DockedGlass => DockVisualStyle.MinimalIcons,
+                        _ => DockVisualStyle.FloatingCapsule
+                    };
                     settingsStore.Save(cur);
                     AnimateClose();
                 }));
@@ -168,6 +195,20 @@ public sealed class SystemMenuWidget : ITopBarWidget
 
             SetFlyoutContent(stack, new CornerRadius(14), new Thickness(6));
         }
+
+        private static string NextTopBarLabel(TopBarVisualStyle style) => style switch
+        {
+            TopBarVisualStyle.FloatingIslands => "Floating Islands",
+            TopBarVisualStyle.FrostedRail => "Frosted Rail",
+            _ => "Bare"
+        };
+
+        private static string DockStyleLabel(DockVisualStyle style) => style switch
+        {
+            DockVisualStyle.FloatingCapsule => "Capsule",
+            DockVisualStyle.DockedGlass => "Docked Shelf",
+            _ => "Minimal Icons"
+        };
 
         private static string CycleDockLabel(DockVisibilityMode mode) => mode switch
         {

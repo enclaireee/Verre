@@ -1411,13 +1411,25 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         }
     }
 
+    private bool _disposed;
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
         CancelAsyncSearch();
         _springHost.Dispose();
-        Dispatcher.Invoke(() =>
+        if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
         {
-            if (IsLoaded) Close();
-        });
+            try
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    if (IsLoaded) Close();
+                });
+            }
+            catch { }
+        }
     }
 }

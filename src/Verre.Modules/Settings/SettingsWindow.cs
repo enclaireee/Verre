@@ -283,17 +283,32 @@ public sealed class SettingsWindow : AcrylicGlassWindow
     private void RenderTopBarSection()
     {
         var s = _settingsStore.Current.TopBar;
-        AddHeading("Top Bar", "Minimal macOS-style top strip anchored to your primary display.");
+        AddHeading("Top Bar", "Customizable top bar anchored cleanly to your primary display.");
 
-        AddRow("Visual Style", "Switch between native Acrylic frosted glass and a bare transparent rail.",
+        AddRow("Visual Style", "Floating Islands uses Waybar/SketchyBar-inspired pills; Frosted Rail spans edge-to-edge.",
             MakeSegmented(
-                [("Frosted Rail", TopBarVisualStyle.FrostedRail), ("Bare Transparent", TopBarVisualStyle.BareTransparent)],
+                [("Islands", TopBarVisualStyle.FloatingIslands), ("Rail", TopBarVisualStyle.FrostedRail), ("Bare", TopBarVisualStyle.BareTransparent)],
                 s.Style,
                 v => Mutate(c => c.TopBar.Style = v)));
 
         AddRow("Bar Height", "Device-independent height in pixels (default 32px).",
             MakeSliderWithReadout(26, 48, s.HeightPx, v => $"{(int)Math.Round(v)} px",
                 v => Mutate(c => c.TopBar.HeightPx = (int)Math.Round(v))));
+
+        AddRow("Top Floating Margin", "Gap above Floating Islands from the top screen edge.",
+            MakeSliderWithReadout(2, 12, s.TopMarginPx, v => $"{(int)Math.Round(v)} px",
+                v => Mutate(c => c.TopBar.TopMarginPx = (int)Math.Round(v))));
+
+        AddRow("Side Edge Padding", "Breathing room between bar clusters and screen edges.",
+            MakeSliderWithReadout(2, 24, s.HorizontalPaddingPx, v => $"{(int)Math.Round(v)} px",
+                v => Mutate(c => c.TopBar.HorizontalPaddingPx = (int)Math.Round(v))));
+
+        AddRow("Island Corner Radius", "Pill roundness for Floating Islands (default 13px).",
+            MakeSliderWithReadout(6, 18, s.IslandCornerRadiusPx, v => $"{(int)Math.Round(v)} px",
+                v => Mutate(c => c.TopBar.IslandCornerRadiusPx = (int)Math.Round(v))));
+
+        AddRow("Show Battery Percentage", "Display numeric percentage next to the battery glyph.",
+            MakeToggle(s.ShowBatteryPercent, v => Mutate(c => c.TopBar.ShowBatteryPercent = v)));
 
         AddRow("Reserve Screen Space (AppBar)", "Maximized windows snap cleanly below the top bar instead of hiding under it.",
             MakeToggle(s.ReserveAppBarSpace, v => Mutate(c => c.TopBar.ReserveAppBarSpace = v)));
@@ -476,16 +491,16 @@ public sealed class SettingsWindow : AcrylicGlassWindow
     private void RenderDockSection()
     {
         var s = _settingsStore.Current.Dock;
-        AddHeading("Bottom Dock", "Minimal floating glass capsule replacing the native Windows 11 taskbar.");
+        AddHeading("Bottom Dock", "Zero-lag GPU-composited dock with smooth wave physics and gliding tooltips.");
 
         AddRow("Enable Bottom Dock", "Show Verre's floating app dock at the bottom of your screen.",
             MakeToggle(s.Enabled, v => Mutate(c => c.Dock.Enabled = v)));
 
-        AddRow("Replace Windows Taskbar", "Hides the native taskbar while Verre runs (emergency toggle: Ctrl+Alt+Shift+T).",
-            MakeToggle(s.ReplaceWindowsTaskbar, v => Mutate(c => c.Dock.ReplaceWindowsTaskbar = v)));
-
-        AddRow("Auto-Restore Taskbar on Close or Kill", "Automatically unhides the Windows taskbar even if Verre is force-killed via Task Manager.",
-            MakeToggle(s.RestoreTaskbarOnExitOrKill, v => Mutate(c => c.Dock.RestoreTaskbarOnExitOrKill = v)));
+        AddRow("Dock Style", "Switch between a floating glass capsule, bottom shelf, or bare minimal icons.",
+            MakeSegmented(
+                [("Capsule", DockVisualStyle.FloatingCapsule), ("Shelf", DockVisualStyle.DockedGlass), ("Minimal", DockVisualStyle.MinimalIcons)],
+                s.Style,
+                v => Mutate(c => c.Dock.Style = v)));
 
         AddRow("Visibility Mode", "Smart Dodge hides gracefully when any window maximizes or overlaps the dock.",
             MakeSegmented(
@@ -493,16 +508,46 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 s.VisibilityMode,
                 v => Mutate(c => c.Dock.VisibilityMode = v)));
 
-        AddRow("Icon Size", "Adjusts floating dock icon dimensions.",
-            MakeSliderWithReadout(28, 52, s.IconSizePx, v => $"{(int)Math.Round(v)} px",
+        AddRow("Icon Size", "Adjusts dock icon dimensions (auto-scales smoothly on narrow displays).",
+            MakeSliderWithReadout(28, 56, s.IconSizePx, v => $"{(int)Math.Round(v)} px",
                 v => Mutate(c => c.Dock.IconSizePx = (int)Math.Round(v))));
 
-        AddRow("Bottom Margin", "Floating gap above the bottom monitor edge.",
-            MakeSliderWithReadout(0, 32, s.BottomMarginPx, v => $"{(int)Math.Round(v)} px",
+        AddRow("Icon Spacing", "Horizontal breathing room between dock icons.",
+            MakeSliderWithReadout(4, 18, s.ItemSpacingPx, v => $"{(int)Math.Round(v)} px",
+                v => Mutate(c => c.Dock.ItemSpacingPx = (int)Math.Round(v))));
+
+        AddRow("Corner Radius", "Roundness of the floating capsule or shelf corners.",
+            MakeSliderWithReadout(6, 28, s.CornerRadiusPx, v => $"{(int)Math.Round(v)} px",
+                v => Mutate(c => c.Dock.CornerRadiusPx = (int)Math.Round(v))));
+
+        AddRow("Bottom Margin", "Floating gap above the bottom monitor edge (Capsule & Minimal modes).",
+            MakeSliderWithReadout(0, 28, s.BottomMarginPx, v => $"{(int)Math.Round(v)} px",
                 v => Mutate(c => c.Dock.BottomMarginPx = (int)Math.Round(v))));
 
-        AddRow("Hover Magnification", "Spring-damped hover lift without shifting neighboring dock icons.",
+        AddRow("Hover Wave Magnification", "Smooth Gaussian pop-out wave without clipping or shifting neighboring icons.",
             MakeToggle(s.EnableHoverMagnification, v => Mutate(c => c.Dock.EnableHoverMagnification = v)));
+
+        AddRow("Magnification Strength", "Peak hover zoom factor (default 1.28x).",
+            MakeSliderWithReadout(105, 145, s.MagnificationStrength * 100.0, v => $"{(v / 100.0):0.00}×",
+                v => Mutate(c => c.Dock.MagnificationStrength = Math.Round(v / 100.0, 2))));
+
+        AddRow("Show Spotlight Search Icon", "Adds a quick Search button on the left side of the dock.",
+            MakeToggle(s.ShowLauncherButton, v => Mutate(c => c.Dock.ShowLauncherButton = v)));
+
+        AddRow("Show Running Indicators", "Crisp accent pills under open/focused apps (twin dots for multiple windows).",
+            MakeToggle(s.ShowRunningIndicators, v => Mutate(c => c.Dock.ShowRunningIndicators = v)));
+
+        AddRow("Show Gliding Tooltips", "Smooth in-window frosted label pill gliding above the hovered icon.",
+            MakeToggle(s.ShowTooltips, v => Mutate(c => c.Dock.ShowTooltips = v)));
+
+        AddRow("Show Specular Glass Border", "Subtle 1px bevel highlight rim around the dock capsule.",
+            MakeToggle(s.ShowBorder, v => Mutate(c => c.Dock.ShowBorder = v)));
+
+        AddRow("Replace Windows Taskbar", "Hides the native taskbar while Verre runs (emergency toggle: Ctrl+Alt+Shift+T).",
+            MakeToggle(s.ReplaceWindowsTaskbar, v => Mutate(c => c.Dock.ReplaceWindowsTaskbar = v)));
+
+        AddRow("Auto-Restore Taskbar on Close or Kill", "Automatically unhides the Windows taskbar even if Verre is force-killed via Task Manager.",
+            MakeToggle(s.RestoreTaskbarOnExitOrKill, v => Mutate(c => c.Dock.RestoreTaskbarOnExitOrKill = v)));
 
         // Pinned Apps Manager
         var pinHeader = new Grid { Margin = new Thickness(0, 18, 0, 8) };
@@ -607,13 +652,79 @@ public sealed class SettingsWindow : AcrylicGlassWindow
     private void RenderAppearanceSection()
     {
         var s = _settingsStore.Current.Theme;
-        AddHeading("Appearance & Glass", "Tahoe Liquid Rim material, wallpaper adaptation, and motion accessibility.");
+        AddHeading("Appearance & Glass", "One-click layout presets, Tahoe Liquid Rim material, accent tint, and motion accessibility.");
+
+        // One-click tasteful shell presets
+        var presetsLabel = new TextBlock { Text = "Quick Look Presets", FontSize = 12, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 2, 0, 6) };
+        presetsLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        _contentHost.Children.Add(presetsLabel);
+
+        var presetRow = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+        presetRow.Children.Add(MakeActionChip("Floating Islands", () =>
+        {
+            Mutate(c =>
+            {
+                c.TopBar.Style = TopBarVisualStyle.FloatingIslands;
+                c.TopBar.TopMarginPx = 4;
+                c.TopBar.IslandCornerRadiusPx = 13;
+                c.Dock.Style = DockVisualStyle.FloatingCapsule;
+                c.Dock.CornerRadiusPx = 18;
+                c.Dock.BottomMarginPx = 8;
+                c.Dock.ShowBorder = true;
+                c.Theme.GlassOpacity = 0.78;
+            });
+            SelectSection("appearance", animate: false);
+        }));
+        presetRow.Children.Add(MakeActionChip("Tahoe Classic", () =>
+        {
+            Mutate(c =>
+            {
+                c.TopBar.Style = TopBarVisualStyle.FrostedRail;
+                c.Dock.Style = DockVisualStyle.FloatingCapsule;
+                c.Dock.CornerRadiusPx = 20;
+                c.Dock.BottomMarginPx = 10;
+                c.Dock.ShowBorder = true;
+                c.Theme.GlassOpacity = 0.80;
+            });
+            SelectSection("appearance", animate: false);
+        }));
+        presetRow.Children.Add(MakeActionChip("Sleek Shelf", () =>
+        {
+            Mutate(c =>
+            {
+                c.TopBar.Style = TopBarVisualStyle.FrostedRail;
+                c.Dock.Style = DockVisualStyle.DockedGlass;
+                c.Dock.CornerRadiusPx = 14;
+                c.Dock.ShowBorder = true;
+                c.Theme.GlassOpacity = 0.84;
+            });
+            SelectSection("appearance", animate: false);
+        }));
+        presetRow.Children.Add(MakeActionChip("Stealth Minimal", () =>
+        {
+            Mutate(c =>
+            {
+                c.TopBar.Style = TopBarVisualStyle.BareTransparent;
+                c.Dock.Style = DockVisualStyle.MinimalIcons;
+                c.Dock.BottomMarginPx = 6;
+                c.Dock.ShowBorder = false;
+            });
+            SelectSection("appearance", animate: false);
+        }));
+        _contentHost.Children.Add(presetRow);
+
+        var div = new Border { Height = 1, Margin = new Thickness(0, 0, 0, 4) };
+        div.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+        _contentHost.Children.Add(div);
 
         AddRow("Theme Mode", "Adaptive samples your wallpaper luminance and accent automatically.",
             MakeSegmented(
                 [("Adaptive", ThemeModePreference.AdaptiveWallpaper), ("Dark Glass", ThemeModePreference.DarkGlass), ("Light Glass", ThemeModePreference.LightGlass)],
                 s.Mode,
                 v => Mutate(c => c.Theme.Mode = v)));
+
+        AddRow("Accent Color", "Choose wallpaper-adaptive tint or a crisp curated accent.",
+            MakeAccentSwatches(s.Accent, v => Mutate(c => c.Theme.Accent = v)));
 
         AddRow("Glass Opacity", "Controls tint density behind the top bar, dock, and flyouts.",
             MakeSliderWithReadout(35, 96, s.GlassOpacity * 100.0, v => $"{(int)Math.Round(v)}%",
@@ -832,6 +943,62 @@ public sealed class SettingsWindow : AcrylicGlassWindow
 
         wrap.Child = strip;
         return wrap;
+    }
+
+    private static UIElement MakeAccentSwatches(AccentPreset current, Action<AccentPreset> onSelect)
+    {
+        var specs = new (AccentPreset Preset, string Label, Brush Swatch)[]
+        {
+            (AccentPreset.AdaptiveWallpaper, "Adaptive (wallpaper)", new LinearGradientBrush(Color.FromRgb(91, 164, 255), Color.FromRgb(164, 128, 255), 45)),
+            (AccentPreset.SkyBlue, "Sky Blue", new SolidColorBrush(Color.FromRgb(91, 164, 255))),
+            (AccentPreset.Indigo, "Indigo", new SolidColorBrush(Color.FromRgb(142, 132, 255))),
+            (AccentPreset.Sage, "Sage", new SolidColorBrush(Color.FromRgb(64, 214, 164))),
+            (AccentPreset.Amber, "Amber", new SolidColorBrush(Color.FromRgb(255, 184, 77))),
+            (AccentPreset.Rose, "Rose", new SolidColorBrush(Color.FromRgb(255, 118, 152))),
+            (AccentPreset.Monochrome, "Monochrome", new SolidColorBrush(Color.FromRgb(212, 220, 232)))
+        };
+
+        var strip = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var rings = new List<(Border Ring, AccentPreset Preset)>();
+
+        foreach (var spec in specs)
+        {
+            var dot = new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(9),
+                Background = spec.Swatch,
+                Cursor = Cursors.Hand
+            };
+
+            var ring = new Border
+            {
+                Width = 24,
+                Height = 24,
+                CornerRadius = new CornerRadius(12),
+                Margin = new Thickness(3, 0, 3, 0),
+                BorderThickness = new Thickness(spec.Preset == current ? 1.5 : 0),
+                Padding = new Thickness(1.5),
+                ToolTip = spec.Label,
+                Child = dot
+            };
+            ring.SetResourceReference(Border.BorderBrushProperty, "TextPrimaryBrush");
+
+            var captured = spec.Preset;
+            ring.MouseLeftButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                foreach (var item in rings)
+                    item.Ring.BorderThickness = new Thickness(item.Preset == captured ? 1.5 : 0);
+                onSelect(captured);
+            };
+
+            rings.Add((ring, spec.Preset));
+            strip.Children.Add(ring);
+        }
+
+        return strip;
     }
 
     private static Button MakeSmallIconButton(string glyph, string tooltip, bool enabled, Action onClick, bool danger = false)

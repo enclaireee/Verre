@@ -111,10 +111,19 @@ public sealed class ActiveAppWidget : ITopBarWidget
         _flyout.ShowAnchoredBelow(screenPt.X * dpiX, (screenPt.Y * dpiY) + 4);
     }
 
+    private bool _disposed;
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
         _foreground.ForegroundChanged -= OnForegroundChanged;
-        _flyout?.Dispatcher.Invoke(() => _flyout?.Close());
+        if (_flyout is { } flyout && !flyout.Dispatcher.HasShutdownStarted && !flyout.Dispatcher.HasShutdownFinished)
+        {
+            try { flyout.Dispatcher.Invoke(() => { if (flyout.IsLoaded) flyout.Close(); }); } catch { }
+        }
+        _flyout = null;
     }
 
     private sealed class ActiveAppFlyout : FluidFlyoutWindow

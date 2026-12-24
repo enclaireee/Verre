@@ -14,9 +14,13 @@ Verre can be configured in two synchronized ways:
 | Key | Type | Default | Allowed Values / Notes |
 | :--- | :--- | :--- | :--- |
 | `heightPx` | `integer` | `32` | `26`–`48`. Height of the top bar in device-independent pixels. |
-| `style` | `enum` | `"FrostedRail"` | `"FrostedRail"` (native Windows 11 Acrylic blur + adaptive tint + 1px specular bottom line) or `"BareTransparent"` (completely transparent strip with floating text/icons). |
+| `style` | `enum` | `"FloatingIslands"` | `"FloatingIslands"` (SketchyBar/Waybar-inspired floating glass pills with micro-grain & directional specular rim), `"FrostedRail"` (full-width Windows 11 Acrylic blur rail + adaptive tint + 1px specular bottom line), or `"BareTransparent"` (completely transparent strip with floating text/icons). |
+| `topMarginPx` | `integer` | `4` | `2`–`12`. Top breathing margin above `FloatingIslands` pills. |
+| `horizontalPaddingPx` | `integer` | `10` | `2`–`24`. Left/right screen-edge padding for the top bar clusters. |
+| `islandCornerRadiusPx` | `integer` | `13` | `6`–`18`. Corner radius for `FloatingIslands` glass pills. |
+| `showBatteryPercent` | `boolean` | `true` | Displays numeric battery percentage beside the battery icon (full details stay in tooltip when disabled). |
 | `reserveAppBarSpace` | `boolean` | `true` | Registers a Win32 `AppBar` so maximized windows snap cleanly below the top bar instead of being covered. |
-| `hideOnFullscreen` | `boolean` | `true` | Automatically hides the top bar and dock when a fullscreen game or video runs on the primary monitor. |
+| `hideOnFullscreen` | `boolean` | `true` | Automatically hides the top bar and dock when a true fullscreen game or video runs on the primary monitor (normal maximized windows are excluded). |
 | `clockFormat` | `string` | `"ddd, HH:mm"` | Any standard [.NET DateTime format string](https://learn.microsoft.com/en-us/dotnet/standard/base-types/custom-date-and-time-format-strings) (e.g., `"HH:mm"`, `"h:mm tt"`, `"ddd d MMM, HH:mm"`). |
 
 ---
@@ -35,12 +39,20 @@ Verre can be configured in two synchronized ways:
 | Key | Type | Default | Allowed Values / Notes |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `boolean` | `true` | Turns the floating bottom dock on or off. |
-| `replaceWindowsTaskbar` | `boolean` | `true` | Cleanly hides the native Windows taskbar while Verre runs (emergency hotkey **`Ctrl+Alt+Shift+T`**). |
-| `restoreTaskbarOnExitOrKill` | `boolean` | `true` | Optional zero-CPU crash/kill watchdog: automatically unhides the native Windows taskbar whenever Verre is closed OR force-killed via Task Manager. |
-| `visibilityMode` | `enum` | `"SmartDodge"` | `"SmartDodge"` (visible on desktop, glides away when any window maximizes/overlaps it, pops back on bottom-edge hover), `"AlwaysVisible"`, or `"AlwaysAutoHide"`. |
-| `iconSizePx` | `integer` | `36` | `28`–`52`. Icon size inside the floating dock capsule. |
-| `bottomMarginPx` | `integer` | `8` | `0`–`32`. Gap in pixels above the bottom screen edge. |
-| `enableHoverMagnification` | `boolean` | `true` | Spring-damped hover lift/scale on dock icons (fixed hitbox—neighboring icons never shift). |
+| `replaceWindowsTaskbar` | `boolean` | `true` | Cleanly hides the native Windows taskbar while Verre runs (emergency hotkey **`Ctrl+Alt+Shift+T`**; auto-resyncs if `explorer.exe` restarts). |
+| `restoreTaskbarOnExitOrKill` | `boolean` | `true` | Optional zero-CPU detached watchdog (`Verre.Watchdog.exe`): automatically unhides the native Windows taskbar and restores cloaked workspace windows whenever Verre is closed OR force-killed via Task Manager. |
+| `style` | `enum` | `"FloatingCapsule"` | `"FloatingCapsule"` (concentric floating glass pill), `"DockedGlass"` (edge-anchored glass shelf with rounded upper corners), or `"MinimalIcons"` (bare floating icons with subtle hover halo and no container box). |
+| `visibilityMode` | `enum` | `"SmartDodge"` | `"SmartDodge"` (visible on desktop, glides away when any window overlaps it, pops back on bottom-edge hover), `"AlwaysVisible"`, or `"AlwaysAutoHide"`. |
+| `iconSizePx` | `integer` | `38` | `28`–`56`. Icon size inside the bottom dock. |
+| `itemSpacingPx` | `integer` | `8` | `3`–`18`. Horizontal spacing between dock icons. |
+| `cornerRadiusPx` | `integer` | `18` | `6`–`28`. Outer corner radius of the dock container. |
+| `bottomMarginPx` | `integer` | `8` | `0`–`28`. Gap in pixels above the bottom screen edge (for floating styles). |
+| `enableHoverMagnification` | `boolean` | `true` | Spring-damped macOS-style Gaussian wave hover lift/scale on dock icons (fixed hitbox—neighboring icons never jitter). |
+| `magnificationStrength` | `number` | `1.28` | `1.05`–`1.45`. Peak icon scale multiplier during hover wave magnification. |
+| `showRunningIndicators` | `boolean` | `true` | Shows subtle glowing indicator pills/dots under running and focused apps. |
+| `showTooltips` | `boolean` | `true` | Shows an in-window gliding glass label pill above hovered dock icons. |
+| `showLauncherButton` | `boolean` | `true` | Shows a minimal Spotlight search launcher button on the left side of the dock. |
+| `showBorder` | `boolean` | `true` | Renders the 1px directional specular rim and top catch-light line around the dock glass. |
 | `pinnedApps` | `array` | Auto-detected | Array of `{ "id", "name", "executablePath", "arguments" }` entries pinned left of the hairline divider. |
 
 ---
@@ -48,10 +60,11 @@ Verre can be configured in two synchronized ways:
 ### `theme` — Tahoe Liquid Rim Material & Motion
 | Key | Type | Default | Allowed Values / Notes |
 | :--- | :--- | :--- | :--- |
-| `mode` | `enum` | `"AdaptiveWallpaper"` | `"AdaptiveWallpaper"` (samples wallpaper top/bottom luminance & accent automatically), `"DarkGlass"`, or `"LightGlass"`. |
-| `glassOpacity` | `number` | `0.76` | `0.35`–`0.96`. Tinted glass density. |
+| `mode` | `enum` | `"AdaptiveWallpaper"` | `"AdaptiveWallpaper"` (samples wallpaper luminance & accent automatically, cached across unrelated setting edits), `"DarkGlass"`, or `"LightGlass"`. |
+| `accent` | `enum` | `"AdaptiveWallpaper"` | `"AdaptiveWallpaper"`, `"SkyBlue"`, `"Indigo"`, `"Sage"`, `"Amber"`, `"Rose"`, or `"Monochrome"`. |
+| `glassOpacity` | `number` | `0.78` | `0.35`–`0.96`. Tinted glass density. |
 | `specularRimIntensity` | `number` | `1.0` | `0.2`–`1.5`. Brightness multiplier for the 1px directional glass edge highlight. |
-| `respectReduceMotion` | `boolean` | `true` | Honors Windows' *Animation Effects / Reduce Motion* setting by replacing spring travel with clean fades. |
+| `respectReduceMotion` | `boolean` | `true` | Honors Windows' *Animation Effects / Reduce Motion* setting by replacing spring travel with clean snaps/fades. |
 
 ---
 
@@ -157,5 +170,7 @@ You can either click **Verre Settings → Bottom Dock → + Add App (.exe)**, ri
 ## Safety & Recovery
 - **Emergency Taskbar Toggle:** Press **`Ctrl + Alt + Shift + T`** at any time.
 - **Emergency Workspace Uncloak:** Press **`Ctrl + Alt + Shift + W`** to restore every background workspace window immediately.
-- **Invalid JSON Protection:** If you save a typo in `settings.json`, Verre safely falls back to defaults instead of crashing.
+- **Explorer Restart Self-Healing:** If `explorer.exe` restarts, Verre automatically re-adds its native tray icon, re-hides the recreated taskbar (when enabled), and re-registers its top AppBar.
+- **Atomic Config & Corrupt JSON Backup:** Saves write atomically via a temporary file. If `settings.json` becomes corrupted on disk, Verre backs it up (`settings.json.corrupt-*.bak`) and falls back safely without losing your live session during mid-edit typos.
+- **CLI Recovery Flags:** Run `Verre.exe --restore-taskbar` or `Verre.exe --recover` to unconditionally uncloak workspace windows and restore the native Windows taskbar without launching the shell.
 - **Logs:** Diagnostic logs are written to `%APPDATA%\Verre\verre.log`.

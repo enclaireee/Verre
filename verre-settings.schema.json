@@ -22,9 +22,35 @@
         },
         "style": {
           "type": "string",
-          "enum": ["FrostedRail", "BareTransparent"],
-          "default": "FrostedRail",
-          "description": "FrostedRail = native Acrylic blur + adaptive tint + 1px bottom specular line. BareTransparent = completely transparent rail with floating icons/text."
+          "enum": ["FloatingIslands", "FrostedRail", "BareTransparent"],
+          "default": "FloatingIslands",
+          "description": "FloatingIslands = SketchyBar/Waybar-inspired floating glass pills. FrostedRail = full-width Acrylic blur rail. BareTransparent = completely transparent rail with floating icons/text."
+        },
+        "topMarginPx": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 12,
+          "default": 4,
+          "description": "Top breathing margin above FloatingIslands pills."
+        },
+        "horizontalPaddingPx": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 24,
+          "default": 10,
+          "description": "Left/right screen-edge padding for the top bar clusters."
+        },
+        "islandCornerRadiusPx": {
+          "type": "integer",
+          "minimum": 6,
+          "maximum": 18,
+          "default": 13,
+          "description": "Corner radius for FloatingIslands glass pills."
+        },
+        "showBatteryPercent": {
+          "type": "boolean",
+          "default": true,
+          "description": "Display numeric battery percentage beside the battery icon."
         },
         "reserveAppBarSpace": {
           "type": "boolean",
@@ -91,6 +117,12 @@
           "default": true,
           "description": "Optional crash/kill watchdog: automatically unhides the native Windows taskbar whenever Verre is closed OR force-killed in Task Manager."
         },
+        "style": {
+          "type": "string",
+          "enum": ["FloatingCapsule", "DockedGlass", "MinimalIcons"],
+          "default": "FloatingCapsule",
+          "description": "FloatingCapsule = rounded glass pill off the bottom edge. DockedGlass = flush bottom shelf. MinimalIcons = bare icons with hover halo."
+        },
         "visibilityMode": {
           "type": "string",
           "enum": ["SmartDodge", "AlwaysVisible", "AlwaysAutoHide"],
@@ -100,21 +132,62 @@
         "iconSizePx": {
           "type": "integer",
           "minimum": 28,
-          "maximum": 52,
-          "default": 36,
-          "description": "Dock icon size in device-independent pixels (28-52)."
+          "maximum": 56,
+          "default": 38,
+          "description": "Dock icon size in device-independent pixels (28-56)."
+        },
+        "itemSpacingPx": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 18,
+          "default": 8,
+          "description": "Horizontal spacing between dock icons in DIPs."
+        },
+        "cornerRadiusPx": {
+          "type": "integer",
+          "minimum": 6,
+          "maximum": 28,
+          "default": 18,
+          "description": "Corner radius of the floating dock capsule or docked shelf."
         },
         "bottomMarginPx": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 32,
+          "maximum": 28,
           "default": 8,
           "description": "Gap between the bottom of the dock capsule and the bottom edge of the screen."
         },
         "enableHoverMagnification": {
           "type": "boolean",
           "default": true,
-          "description": "Enable spring-damped hover lift/magnification on dock icons (hitbox stays fixed so neighbors never shift)."
+          "description": "Enable spring-damped Gaussian hover wave magnification on dock icons."
+        },
+        "magnificationStrength": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 1.45,
+          "default": 1.28,
+          "description": "Peak hover magnification multiplier (1.0 = off, 1.28 = balanced)."
+        },
+        "showRunningIndicators": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show accent indicator pills under running and focused apps."
+        },
+        "showTooltips": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show in-window gliding glass tooltip pill above hovered dock icons."
+        },
+        "showLauncherButton": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a quick Spotlight search button on the left side of the dock."
+        },
+        "showBorder": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the 1px specular glass edge rim around the dock capsule."
         },
         "pinnedApps": {
           "type": "array",
@@ -141,6 +214,12 @@
           "enum": ["AdaptiveWallpaper", "DarkGlass", "LightGlass"],
           "default": "AdaptiveWallpaper",
           "description": "AdaptiveWallpaper samples your wallpaper luminance and accent automatically; DarkGlass and LightGlass lock the surface tone."
+        },
+        "accent": {
+          "type": "string",
+          "enum": ["AdaptiveWallpaper", "SkyBlue", "Indigo", "Sage", "Amber", "Rose", "Monochrome"],
+          "default": "AdaptiveWallpaper",
+          "description": "Curated accent color preset or AdaptiveWallpaper."
         },
         "glassOpacity": {
           "type": "number",

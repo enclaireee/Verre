@@ -23,18 +23,25 @@ Verre.sln
 │   │
 │   ├── Verre.DesignSystem/    # Reusable WPF Design Tokens, Glass Primitives & Motion Host
 │   │   ├── Tokens/            # Tokens.xaml (spacing, radii, typography, adaptive glass brushes)
-│   │   ├── Controls/          # GlassSurface, LiquidPill, FluidFlyoutWindow, AdaptiveThemeManager
-│   │   └── Motion/            # SpringHost (120Hz CompositionTarget.Rendering driver + Reduce Motion)
+│   │   ├── Controls/          # GlassSurface, GlassNoiseBrush, AcrylicGlassWindow, FluidFlyoutWindow, AdaptiveThemeManager
+│   │   └── Motion/            # SpringHost (VSync-aligned re-entrancy-safe CompositionTarget.Rendering driver)
 │   │
 │   ├── Verre.Modules/         # Pluggable Self-Contained Feature Modules (Views + ViewModels)
-│   │   ├── SystemMenu/        # Left zone: minimal system glyph + safe taskbar restore menu
+│   │   ├── SystemMenu/        # Left zone: minimal system glyph, style cyclers & safe taskbar restore menu
 │   │   ├── ActiveApp/         # Left zone: active window label + quick actions flyout
-│   │   ├── Workspaces/        # Left zone: Windows 11 virtual desktop dots/pills
-│   │   ├── MediaNotch/        # Center zone: living island + expanded media & synced lyrics flyout
-│   │   ├── ControlCenter/     # Right zone: monochrome status tray + WASAPI mixer/brightness flyout
-│   │   └── Dock/              # Bottom zone: floating concentric glass dock + Smart Dodge
+│   │   ├── Workspaces/        # Left zone: Linux-style Cloak Workspace pills
+│   │   ├── MediaNotch/        # Center zone: living island + media/lyrics, Unified OSD, Drop Shelf & Focus Timer
+│   │   ├── ControlCenter/     # Right zone: monochrome status tray + WASAPI mixer/output/brightness/telemetry flyout
+│   │   ├── Dock/              # Bottom zone: GPU-composited glass dock (Capsule/Shelf/Minimal) + Smart Dodge
+│   │   ├── AltTab/            # Fluid live-thumbnail Alt+Tab & Alt+` window switcher
+│   │   ├── Spotlight/         # Pre-warmed Tahoe Spotlight launcher (Everything IPC, Frecency, inline tools)
+│   │   ├── Clipboard/         # Local Clipboard History & Snippets overlay
+│   │   ├── Scratchpad/        # Quick auto-saved Markdown scratchpad
+│   │   ├── Capture/           # WinRT Screen OCR, 120Hz Color Picker, Region Capture & Pin-to-Screen
+│   │   └── Settings/          # Live-synced 10-section Tahoe Settings UI
 │   │
-│   └── Verre.App/             # Thin Composition Root (DI, TopBarWindow, TrayIcon, crash-safe lifecycle)
+│   ├── Verre.App/             # Thin Composition Root (DI, TopBarWindow, SecondaryTopBarWindow, Named-Pipe IPC)
+│   └── Verre.Watchdog/        # Standalone zero-WPF detached crash/kill recovery executable (shared WatchdogRecovery.cs)
 │
 └── tests/
     └── Verre.Core.Tests/      # xUnit tests for physics, LRC lyrics, config, and module contracts
@@ -75,11 +82,11 @@ Verre.App
 `TopBarWindow` discovers all `ITopBarWidget` registrations via DI, mounts them into Left/Center/Right zones sorted by `Order`, and wraps every lifecycle hook in an isolated error boundary.
 
 ## 4. Live Configuration (`settings.json`)
-Settings are stored at `%APPDATA%\Verre\settings.json` and hot-reloaded on save via `JsonSettingsStore`:
-- Top bar height, bare-transparent vs. frosted rail mode, AppBar space reservation.
-- Center notch idle mode (`MinimalPill` or `HiddenUntilActive`), lyrics toggle.
-- Bottom dock mode (`SmartDodge`, `AlwaysVisible`, `AlwaysAutoHide`), icon size, pinned apps, `ReplaceWindowsTaskbar` toggle.
-- Adaptive wallpaper tinting & theme overrides.
+Settings are stored at `%APPDATA%\Verre\settings.json`, written atomically via temp-file replace (with automatic `.corrupt-*.bak` backups on parse failure), and hot-reloaded on external save/rename via `JsonSettingsStore`:
+- Top bar height, visual style (`FloatingIslands`, `FrostedRail`, `BareTransparent`), island radius/margins, AppBar space reservation, and multi-monitor mirror bars.
+- Center notch idle mode (`MinimalPill` or `HiddenUntilActive`), lyrics toggle, Unified OSD, Drop Shelf, and Focus Timer.
+- Bottom dock style (`FloatingCapsule`, `DockedGlass`, `MinimalIcons`), visibility mode (`SmartDodge`, `AlwaysVisible`, `AlwaysAutoHide`), icon size/spacing/radius, hover magnification, launcher button, pinned apps, and `ReplaceWindowsTaskbar` toggle.
+- Adaptive wallpaper tinting, accent presets (`AdaptiveWallpaper`, `SkyBlue`, `Indigo`, `Sage`, `Amber`, `Rose`, `Monochrome`), and theme overrides.
 
 ## 5. Build & Test Commands
 

@@ -76,14 +76,14 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _focusTimer = focusTimer;
         _settingsStore = settingsStore;
 
-        _miniArt = new Image { Width = 16, Height = 16, Stretch = Stretch.UniformToFill };
+        _miniArt = new Image { Width = 18, Height = 18, Stretch = Stretch.UniformToFill };
         RenderOptions.SetBitmapScalingMode(_miniArt, BitmapScalingMode.HighQuality);
 
         _miniArtHost = new Border
         {
-            Width = 16,
-            Height = 16,
-            CornerRadius = new CornerRadius(4),
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(5),
             ClipToBounds = true,
             Margin = new Thickness(0, 0, 7, 0),
             Child = _miniArt,
@@ -170,10 +170,10 @@ public sealed class MediaNotchWidget : ITopBarWidget
 
         _pillBorder = new Border
         {
-            MinWidth = 44,
-            Height = 22,
-            Padding = new Thickness(10, 0, 10, 0),
-            CornerRadius = new CornerRadius(11),
+            MinWidth = 48,
+            Height = 26,
+            Padding = new Thickness(12, 0, 12, 0),
+            CornerRadius = new CornerRadius(13),
             BorderThickness = new Thickness(1),
             Cursor = Cursors.Hand,
             AllowDrop = true,
@@ -499,18 +499,28 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _flyout.ShowAnchoredBelow(screenPt.X * dpiX, (screenPt.Y * dpiY) + 4, SpringConfig.NotchOpen);
     }
 
+    private bool _disposed;
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
         _hoverOpenTimer.Stop();
         _osdHideTimer.Stop();
         _focusTickTimer.Stop();
         _pillSpringHost.Dispose();
-        _lyricsCts?.Cancel();
+        try { _lyricsCts?.Cancel(); } catch { }
         _lyricsCts?.Dispose();
+        _lyricsCts = null;
         _media.MediaChanged -= OnMediaChanged;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
         _osd.Notified -= OnOsdNotified;
-        _flyout?.Dispatcher.Invoke(() => _flyout?.Close());
+        if (_flyout is { } flyout && !flyout.Dispatcher.HasShutdownStarted && !flyout.Dispatcher.HasShutdownFinished)
+        {
+            try { flyout.Dispatcher.Invoke(() => { if (flyout.IsLoaded) flyout.Close(); }); } catch { }
+        }
+        _flyout = null;
     }
 
     private sealed class MediaNotchFlyout : FluidFlyoutWindow

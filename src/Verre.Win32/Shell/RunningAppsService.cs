@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Verre.Core.Config;
@@ -22,7 +23,10 @@ public sealed class RunningAppsService : IRunningAppsService
     private readonly IWorkspaceService _workspaces;
     private readonly ISettingsStore _settingsStore;
     private readonly IShellLogger _logger;
+    private readonly ConcurrentDictionary<string, string> _friendlyNameCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Timer _pollTimer;
+    private int _isPolling;
+    private volatile bool _disposed;
     private string _lastSignature = string.Empty;
 
     public event EventHandler? AppsChanged;
@@ -36,15 +40,24 @@ public sealed class RunningAppsService : IRunningAppsService
         _settingsStore = settingsStore;
         _logger = logger;
 
-        _workspaces.WorkspaceChanged += (_, _) => AppsChanged?.Invoke(this, EventArgs.Empty);
+        _workspaces.WorkspaceChanged += OnWorkspaceChanged;
         _pollTimer = new Timer(_ => PollWindows(), null, TimeSpan.FromMilliseconds(500), TimeSpan.FromMilliseconds(750));
+    }
+
+    private void OnWorkspaceChanged(object? sender, WorkspaceSnapshot snap)
+    {
+        if (!_disposed)
+            AppsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     private void PollWindows()
     {
+        if (_disposed || Interlocked.Exchange(ref _isPolling, 1) != 0)
+            return;
+
         try
         {
-            var running = EnumerateTopLevelApps(includeOtherWorkspaces: false);
+            var running = EnumerateTopLevelApps(includeOtherWorkspaces: false, resolveFriendlyNames: false);
             nint fg = Win32Interop.GetForegroundWindow();
             string sig = $"{_workspaces.ActiveWorkspace}|{fg}|" + string.Join(";", running.Select(r => $"{r.Key}:{r.Handles.Count}"));
             if (!string.Equals(sig, _lastSignature, StringComparison.Ordinal))
@@ -57,6 +70,10 @@ public sealed class RunningAppsService : IRunningAppsService
         {
             // Ignore transient process exit races.
         }
+        finally
+        {
+            Interlocked.Exchange(ref _isPolling, 0);
+        }
     }
 
     public IReadOnlyList<DockAppInfo> GetDockItems(IReadOnlyList<PinnedAppEntry> pinnedApps)
@@ -64,7 +81,7 @@ public sealed class RunningAppsService : IRunningAppsService
         bool filterWorkspace = _settingsStore.Current.Workspaces.Enabled &&
                                _settingsStore.Current.Workspaces.DockFilterCurrentWorkspace;
 
-        var activeRunning = EnumerateTopLevelApps(includeOtherWorkspaces: !filterWorkspace);
+        var activeRunning = EnumerateTopLevelApps(includeOtherWorkspaces: !filterWorkspace, resolveFriendlyNames: true);
         var allWorkspaceWindows = filterWorkspace
             ? _workspaces.GetSnapshot().AllWindows
             : Array.Empty<WorkspaceWindowInfo>();
@@ -156,23 +173,38 @@ public sealed class RunningAppsService : IRunningAppsService
     {
         if (app.IsRunningOnOtherWorkspace && app.WindowHandles.Count > 0)
         {
-            _workspaces.ActivateWindow(app.WindowHandles[0]);
-            return;
+            foreach (nint h in app.WindowHandles)
+            {
+                if (Win32Interop.IsWindow(h))
+                {
+                    _workspaces.ActivateWindow(h);
+                    return;
+                }
+            }
         }
 
         if (app.IsRunning && app.WindowHandles.Count > 0)
         {
-            nint target = app.WindowHandles[0];
             nint fg = Win32Interop.GetForegroundWindow();
-            if (fg == target && !Win32Interop.IsIconic(target))
+            nint firstValid = 0;
+            foreach (nint h in app.WindowHandles)
             {
-                Win32Interop.ShowWindow(target, Win32Interop.SW_MINIMIZE);
+                if (!Win32Interop.IsWindow(h))
+                    continue;
+                if (firstValid == 0)
+                    firstValid = h;
+                if (h == fg && !Win32Interop.IsIconic(h))
+                {
+                    Win32Interop.ShowWindow(h, Win32Interop.SW_MINIMIZE);
+                    return;
+                }
             }
-            else
+
+            if (firstValid != 0)
             {
-                _workspaces.ActivateWindow(target);
+                _workspaces.ActivateWindow(firstValid);
+                return;
             }
-            return;
         }
 
         LaunchNewInstance(app);
@@ -216,7 +248,8 @@ public sealed class RunningAppsService : IRunningAppsService
         if (IgnoredClasses.Contains(cls))
             return false;
 
-        if (!Win32Interop.GetWindowRect(fg, out var rect))
+        if (!Win32Interop.TryGetExtendedFrameBounds(fg, out var rect) &&
+            !Win32Interop.GetWindowRect(fg, out rect))
             return false;
 
         nint monitor = Win32Interop.MonitorFromWindow(fg, Win32Interop.MONITOR_DEFAULTTONEAREST);
@@ -243,10 +276,11 @@ public sealed class RunningAppsService : IRunningAppsService
 
         return pt.X >= info.rcMonitor.Left &&
                pt.X <= info.rcMonitor.Right &&
-               pt.Y >= info.rcMonitor.Bottom - thresholdPx;
+               pt.Y >= info.rcMonitor.Bottom - thresholdPx &&
+               pt.Y <= info.rcMonitor.Bottom;
     }
 
-    private List<RunningGroup> EnumerateTopLevelApps(bool includeOtherWorkspaces)
+    private List<RunningGroup> EnumerateTopLevelApps(bool includeOtherWorkspaces, bool resolveFriendlyNames)
     {
         var groups = new Dictionary<string, RunningGroup>(StringComparer.OrdinalIgnoreCase);
 
@@ -277,7 +311,7 @@ public sealed class RunningAppsService : IRunningAppsService
 
             if (!groups.TryGetValue(key, out var group))
             {
-                string displayName = GetFriendlyName(exePath, hwnd);
+                string displayName = resolveFriendlyNames ? GetFriendlyName(exePath, hwnd) : exeNameKey;
                 group = new RunningGroup(key, exeNameKey, displayName, exePath, new List<nint>());
                 groups[key] = group;
             }
@@ -328,27 +362,41 @@ public sealed class RunningAppsService : IRunningAppsService
     private static string NormalizeExeKey(string path) =>
         Path.GetFileNameWithoutExtension(path).Trim().ToLowerInvariant();
 
-    private static string GetFriendlyName(string exePath, nint hwnd)
+    private string GetFriendlyName(string exePath, nint hwnd)
     {
+        if (_friendlyNameCache.TryGetValue(exePath, out string? cached))
+            return cached;
+
+        string resolved = string.Empty;
         try
         {
             var ver = FileVersionInfo.GetVersionInfo(exePath);
             if (!string.IsNullOrWhiteSpace(ver.FileDescription) && ver.FileDescription.Length <= 28)
-                return ver.FileDescription.Trim();
-            if (!string.IsNullOrWhiteSpace(ver.ProductName) && ver.ProductName.Length <= 28)
-                return ver.ProductName.Trim();
+                resolved = ver.FileDescription.Trim();
+            else if (!string.IsNullOrWhiteSpace(ver.ProductName) && ver.ProductName.Length <= 28)
+                resolved = ver.ProductName.Trim();
         }
         catch { }
 
-        string name = Path.GetFileNameWithoutExtension(exePath);
-        if (string.IsNullOrWhiteSpace(name))
-            return Win32Interop.GetWindowTitle(hwnd);
+        if (string.IsNullOrWhiteSpace(resolved))
+        {
+            string name = Path.GetFileNameWithoutExtension(exePath);
+            resolved = string.IsNullOrWhiteSpace(name)
+                ? Win32Interop.GetWindowTitle(hwnd)
+                : char.ToUpperInvariant(name[0]) + name[1..];
+        }
 
-        return char.ToUpperInvariant(name[0]) + name[1..];
+        if (_friendlyNameCache.Count > 256)
+            _friendlyNameCache.Clear();
+        _friendlyNameCache[exePath] = resolved;
+        return resolved;
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _workspaces.WorkspaceChanged -= OnWorkspaceChanged;
         _pollTimer.Dispose();
     }
 

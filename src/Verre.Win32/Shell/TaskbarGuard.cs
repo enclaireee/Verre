@@ -182,6 +182,18 @@ public sealed class TaskbarGuard : ITaskbarGuard
         }
     }
 
+    public void ResyncAfterExplorerRestart()
+    {
+        lock (_sync)
+        {
+            if (_disposed || !_hidden) return;
+            SetAllTaskbarsVisible(false);
+            ExpandPrimaryWorkAreaToMonitorBottom();
+            EnsureWatchdogStartedUnsafe();
+            _logger.Info(nameof(TaskbarGuard), "Re-hid native taskbar and work area after Explorer restart.");
+        }
+    }
+
     private static void SetAllTaskbarsVisible(bool visible)
     {
         int cmd = visible ? Win32Interop.SW_SHOW : Win32Interop.SW_HIDE;

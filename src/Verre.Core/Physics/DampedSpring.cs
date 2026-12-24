@@ -14,11 +14,17 @@ public readonly record struct SpringConfig(double Stiffness, double Damping, dou
     /// <summary>Snappy dismissal for flyouts.</summary>
     public static SpringConfig FlyoutClose { get; } = new(Stiffness: 520, Damping: 38);
 
-    /// <summary>Tactile micro-lift for Dock icon hover magnification.</summary>
-    public static SpringConfig DockLift { get; } = new(Stiffness: 420, Damping: 28);
+    /// <summary>Tactile micro-lift for Dock icon hover magnification (silky, responsive, zero jitter).</summary>
+    public static SpringConfig DockLift { get; } = new(Stiffness: 380, Damping: 29, Precision: 0.0005);
 
-    /// <summary>Smooth slide for Dock Smart Dodge hide/show.</summary>
-    public static SpringConfig DockSlide { get; } = new(Stiffness: 340, Damping: 31);
+    /// <summary>Fluid macOS-style Gaussian wave follow for Dock icon magnification.</summary>
+    public static SpringConfig DockWave { get; } = new(Stiffness: 340, Damping: 31, Precision: 0.0005);
+
+    /// <summary>Critically damped silky slide for Dock Smart Dodge hide/show.</summary>
+    public static SpringConfig DockSlide { get; } = new(Stiffness: 300, Damping: 33, Precision: 0.0005);
+
+    /// <summary>Silky liquid glide for the in-dock hover pill and tooltip (pixel coordinates).</summary>
+    public static SpringConfig DockGlide { get; } = new(Stiffness: 440, Damping: 36, Precision: 0.05);
 
     /// <summary>Snappy entrance for Alt+Tab switcher (~140ms).</summary>
     public static SpringConfig SwitcherOpen { get; } = new(Stiffness: 520, Damping: 34);
@@ -26,8 +32,8 @@ public readonly record struct SpringConfig(double Stiffness, double Damping, dou
     /// <summary>Ultra-crisp dismissal for Alt+Tab switcher (~90ms).</summary>
     public static SpringConfig SwitcherClose { get; } = new(Stiffness: 720, Damping: 42);
 
-    /// <summary>Silky liquid selection halo glide across Alt+Tab / Spotlight / Workspace pills.</summary>
-    public static SpringConfig SelectionGlide { get; } = new(Stiffness: 560, Damping: 36);
+    /// <summary>Silky liquid selection halo glide across Alt+Tab / Spotlight / Workspace pills (pixel coordinates).</summary>
+    public static SpringConfig SelectionGlide { get; } = new(Stiffness: 560, Damping: 36, Precision: 0.05);
 
     /// <summary>Fast confident arrival for Spotlight & Clipboard overlays.</summary>
     public static SpringConfig SpotlightOpen { get; } = new(Stiffness: 460, Damping: 34);
@@ -58,13 +64,16 @@ public sealed class DampedSpring
 
     public DampedSpring(double initialValue, SpringConfig config)
     {
-        Value = initialValue;
-        Target = initialValue;
+        double safe = double.IsFinite(initialValue) ? initialValue : 0.0;
+        Value = safe;
+        Target = safe;
         Config = config;
     }
 
     public void SetTarget(double target, SpringConfig? overrideConfig = null)
     {
+        if (!double.IsFinite(target))
+            return;
         Target = target;
         if (overrideConfig is { } cfg)
             Config = cfg;
@@ -72,6 +81,8 @@ public sealed class DampedSpring
 
     public void SnapTo(double value)
     {
+        if (!double.IsFinite(value))
+            return;
         Value = value;
         Target = value;
         Velocity = 0;

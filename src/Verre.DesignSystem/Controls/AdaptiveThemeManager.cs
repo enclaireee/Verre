@@ -92,18 +92,31 @@ public static class AdaptiveThemeManager
                 Color.FromArgb(ClampByte(20 * rimScale), 255, 255, 255));
         }
 
-        // Accent color tuned for legibility against glass ground
-        var acc = sample.AccentColor;
-        Color accentColor = useLight
-            ? Color.FromRgb((byte)(acc.R * 0.72), (byte)(acc.G * 0.72), (byte)(acc.B * 0.72))
-            : Color.FromRgb(
-                (byte)Math.Min(255, acc.R + 40),
-                (byte)Math.Min(255, acc.G + 40),
-                (byte)Math.Min(255, acc.B + 40));
+        // Accent color tuned for legibility against glass ground (supports presets + wallpaper adaptive)
+        Color accentColor = ResolveAccentColor(sample.AccentColor, settings.Accent, useLight);
 
         SetBrush(resources, "AccentBrush", accentColor);
-        SetBrush(resources, "AccentSoftFill", Color.FromArgb(48, accentColor.R, accentColor.G, accentColor.B));
-        SetBrush(resources, "AccentBorderBrush", Color.FromArgb(115, accentColor.R, accentColor.G, accentColor.B));
+        SetBrush(resources, "AccentSoftFill", Color.FromArgb(useLight ? (byte)38 : (byte)48, accentColor.R, accentColor.G, accentColor.B));
+        SetBrush(resources, "AccentBorderBrush", Color.FromArgb(useLight ? (byte)110 : (byte)118, accentColor.R, accentColor.G, accentColor.B));
+    }
+
+    private static Color ResolveAccentColor(RgbColor sampled, AccentPreset preset, bool useLight)
+    {
+        return preset switch
+        {
+            AccentPreset.SkyBlue => useLight ? Color.FromRgb(14, 108, 214) : Color.FromRgb(91, 164, 255),
+            AccentPreset.Indigo => useLight ? Color.FromRgb(88, 72, 214) : Color.FromRgb(142, 132, 255),
+            AccentPreset.Sage => useLight ? Color.FromRgb(22, 138, 104) : Color.FromRgb(64, 214, 164),
+            AccentPreset.Amber => useLight ? Color.FromRgb(194, 118, 14) : Color.FromRgb(255, 184, 77),
+            AccentPreset.Rose => useLight ? Color.FromRgb(204, 58, 96) : Color.FromRgb(255, 118, 152),
+            AccentPreset.Monochrome => useLight ? Color.FromRgb(36, 42, 52) : Color.FromRgb(228, 234, 244),
+            _ => useLight
+                ? Color.FromRgb((byte)(sampled.R * 0.72), (byte)(sampled.G * 0.72), (byte)(sampled.B * 0.72))
+                : Color.FromRgb(
+                    (byte)Math.Min(255, sampled.R + 40),
+                    (byte)Math.Min(255, sampled.G + 40),
+                    (byte)Math.Min(255, sampled.B + 40))
+        };
     }
 
     private static void SetBrush(ResourceDictionary resources, string key, Color color)

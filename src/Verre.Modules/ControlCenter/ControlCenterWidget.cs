@@ -128,10 +128,22 @@ public sealed class ControlCenterWidget : ITopBarWidget
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center
         };
+        var clockSep = new Border
+        {
+            Width = 1,
+            Height = 12,
+            Margin = new Thickness(1, 0, 9, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Opacity = 0.65,
+            IsHitTestVisible = false
+        };
+        clockSep.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+
         _rightCluster.Children.Add(_caffeineDot);
         _rightCluster.Children.Add(_wifiGlyph);
         _rightCluster.Children.Add(volumeWrapper);
         _rightCluster.Children.Add(_batteryPanel);
+        _rightCluster.Children.Add(clockSep);
         _rightCluster.Children.Add(_clockText);
 
         _triggerButton = new Button
@@ -196,7 +208,11 @@ public sealed class ControlCenterWidget : ITopBarWidget
     }
 
     private void OnSettingsChanged(object? sender, ShellSettings settings) =>
-        _triggerButton.Dispatcher.BeginInvoke(UpdateClock);
+        _triggerButton.Dispatcher.BeginInvoke(() =>
+        {
+            UpdateClock();
+            UpdateSystemIcons(_systemStatus.Current);
+        });
 
     private void UpdateClock()
     {
@@ -230,7 +246,10 @@ public sealed class ControlCenterWidget : ITopBarWidget
         if (snap.BatteryPresent)
         {
             _batteryPanel.Visibility = Visibility.Visible;
+            bool showPct = _settingsStore.Current.TopBar.ShowBatteryPercent;
+            _batteryText.Visibility = showPct ? Visibility.Visible : Visibility.Collapsed;
             _batteryText.Text = $"{snap.BatteryPercent}%";
+            _batteryPanel.ToolTip = $"Battery: {snap.BatteryPercent}%{(snap.IsCharging ? " (Charging)" : string.Empty)}";
             _batteryGlyph.Text = snap.IsCharging ? "\uE83E" : "\uE83F";
             _batteryGlyph.SetResourceReference(TextBlock.ForegroundProperty,
                 snap.IsCharging ? "StateSuccessBrush" : snap.BatteryPercent <= 15 ? "StateDangerBrush" : "TextPrimaryBrush");
@@ -274,14 +293,23 @@ public sealed class ControlCenterWidget : ITopBarWidget
         return tb;
     }
 
+    private bool _disposed;
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
         _clockTimer.Stop();
         _audio.AudioStateChanged -= OnAudioChanged;
         _systemStatus.StatusChanged -= OnSystemStatusChanged;
         _caffeine.StateChanged -= OnCaffeineChanged;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
-        _flyout?.Dispatcher.Invoke(() => _flyout?.Close());
+        if (_flyout is { } flyout && !flyout.Dispatcher.HasShutdownStarted && !flyout.Dispatcher.HasShutdownFinished)
+        {
+            try { flyout.Dispatcher.Invoke(() => { if (flyout.IsLoaded) flyout.Close(); }); } catch { }
+        }
+        _flyout = null;
     }
 
     private sealed class ControlCenterFlyout : FluidFlyoutWindow

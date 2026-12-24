@@ -1,8 +1,11 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Effects;
 using Verre.Core.Config;
 using Verre.Core.Contracts;
+using Verre.DesignSystem.Controls;
 using Verre.Win32.Native;
 using Verre.Win32.Shell;
 using WpfBrushes = System.Windows.Media.Brushes;
@@ -12,13 +15,16 @@ using WpfOrientation = System.Windows.Controls.Orientation;
 namespace Verre.App;
 
 /// <summary>
-/// Minimal 32px 3-zone macOS-style Top Bar shell host.
-/// Dynamically mounts DI-registered ITopBarWidget modules with isolated error boundaries,
-/// manages AppBar screen reservation, and listens for the Ctrl+Alt+Shift+T taskbar safety hotkey.
+/// Minimal, customizable 3-zone Top Bar shell host supporting:
+/// - FloatingIslands (SketchyBar / Waybar-inspired floating glass pills)
+/// - FrostedRail (classic edge-to-edge macOS frosted DWM Acrylic rail)
+/// - BareTransparent (floating text, icons, and center notch directly over wallpaper)
+/// Caches AppBar &amp; DWM blur state to eliminate slider-drag lag and SPI_SETWORKAREA storms.
 /// </summary>
 public sealed class TopBarWindow : Window
 {
     private const int HotkeyToggleTaskbarId = 0x5645; // 'VE'
+    private const double IslandShadowAllowance = 8;
 
     private readonly ISettingsStore _settingsStore;
     private readonly ITaskbarGuard _taskbarGuard;
@@ -26,16 +32,40 @@ public sealed class TopBarWindow : Window
     private readonly IShellLogger _logger;
     private readonly IReadOnlyList<ITopBarWidget> _widgets;
 
-    private readonly Border _barBackground;
+    private readonly Grid _rootGrid;
+    private readonly Border _railBackground;
+    private readonly Border _railSheen;
     private readonly Border _bottomSpecularLine;
+    private readonly Grid _layoutGrid;
+    private readonly Grid _leftIsland;
+    private readonly Grid _rightIsland;
+    private readonly Border _leftShadow;
+    private readonly Border _rightShadow;
+    private readonly Border _leftGlass;
+    private readonly Border _rightGlass;
+    private readonly Border _leftGrain;
+    private readonly Border _rightGrain;
+    private readonly Border _leftRim;
+    private readonly Border _rightRim;
+    private readonly Border _leftSheen;
+    private readonly Border _rightSheen;
     private readonly StackPanel _leftZone;
     private readonly StackPanel _centerZone;
     private readonly StackPanel _rightZone;
     private readonly Dictionary<string, UIElement> _mountedViews = new(StringComparer.OrdinalIgnoreCase);
 
     private HwndSource? _hwndSource;
+    private uint _taskbarCreatedMsg;
     private bool _isFullscreenHidden;
+    private bool _widgetsMounted;
+    private bool _isClosed;
     private long _lastAppBarReapplyTick;
+
+    // Cached OS state so dragging visual sliders never thrashes SHAppBarMessage / SPI_SETWORKAREA
+    private int _lastAppBarHeightPx = -1;
+    private int _lastAppBarWidthPx = -1;
+    private bool _lastAppBarActive;
+    private string _lastBlurKey = string.Empty;
 
     public TopBarWindow(
         ISettingsStore settingsStore,
@@ -56,13 +86,14 @@ public sealed class TopBarWindow : Window
         Topmost = true;
         ShowInTaskbar = false;
         ResizeMode = ResizeMode.NoResize;
+        UseLayoutRounding = true;
 
         _leftZone = new StackPanel
         {
             Orientation = WpfOrientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = WpfHorizontalAlignment.Left,
-            Margin = new Thickness(6, 0, 0, 0)
+            Margin = new Thickness(5, 0, 5, 0)
         };
 
         _centerZone = new StackPanel
@@ -77,20 +108,26 @@ public sealed class TopBarWindow : Window
             Orientation = WpfOrientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = WpfHorizontalAlignment.Right,
-            Margin = new Thickness(0, 0, 6, 0)
+            Margin = new Thickness(5, 0, 5, 0)
         };
 
-        var layoutGrid = new Grid();
-        layoutGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        layoutGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        layoutGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _leftIsland = CreateIsland(_leftZone, WpfHorizontalAlignment.Left, out _leftShadow, out _leftGlass, out _leftGrain, out _leftSheen, out _leftRim);
+        _rightIsland = CreateIsland(_rightZone, WpfHorizontalAlignment.Right, out _rightShadow, out _rightGlass, out _rightGrain, out _rightSheen, out _rightRim);
 
-        Grid.SetColumn(_leftZone, 0);
+        _layoutGrid = new Grid { VerticalAlignment = VerticalAlignment.Top };
+        _layoutGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _layoutGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _layoutGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        Grid.SetColumn(_leftIsland, 0);
         Grid.SetColumn(_centerZone, 1);
-        Grid.SetColumn(_rightZone, 2);
-        layoutGrid.Children.Add(_leftZone);
-        layoutGrid.Children.Add(_centerZone);
-        layoutGrid.Children.Add(_rightZone);
+        Grid.SetColumn(_rightIsland, 2);
+        _layoutGrid.Children.Add(_leftIsland);
+        _layoutGrid.Children.Add(_centerZone);
+        _layoutGrid.Children.Add(_rightIsland);
+
+        _railSheen = new Border { IsHitTestVisible = false };
+        _railSheen.SetResourceReference(Border.BackgroundProperty, "TopBarSheenBrush");
 
         _bottomSpecularLine = new Border
         {
@@ -100,28 +137,82 @@ public sealed class TopBarWindow : Window
         };
         _bottomSpecularLine.SetResourceReference(Border.BackgroundProperty, "SpecularBottomLineBrush");
 
-        var topSheen = new Border
+        _railBackground = new Border
         {
-            IsHitTestVisible = false
-        };
-        topSheen.SetResourceReference(Border.BackgroundProperty, "TopBarSheenBrush");
-
-        var rootGrid = new Grid();
-        rootGrid.Children.Add(topSheen);
-        rootGrid.Children.Add(layoutGrid);
-        rootGrid.Children.Add(_bottomSpecularLine);
-
-        _barBackground = new Border
-        {
-            Child = rootGrid,
+            VerticalAlignment = VerticalAlignment.Top,
+            IsHitTestVisible = false,
             SnapsToDevicePixels = true
         };
-        _barBackground.SetResourceReference(Border.BackgroundProperty, "GlassTopBarFill");
+        _railBackground.SetResourceReference(Border.BackgroundProperty, "GlassTopBarFill");
 
-        Content = _barBackground;
+        _rootGrid = new Grid { Background = null }; // null keeps gaps between islands click-through!
+        _rootGrid.Children.Add(_railBackground);
+        _rootGrid.Children.Add(_railSheen);
+        _rootGrid.Children.Add(_layoutGrid);
+        _rootGrid.Children.Add(_bottomSpecularLine);
+
+        Content = _rootGrid;
 
         SourceInitialized += OnSourceInitialized;
         _settingsStore.SettingsChanged += OnSettingsChanged;
+    }
+
+    private static Grid CreateIsland(
+        UIElement content,
+        WpfHorizontalAlignment alignment,
+        out Border shadowLayer,
+        out Border glassLayer,
+        out Border grainLayer,
+        out Border sheenLayer,
+        out Border rimLayer)
+    {
+        // Dedicated pure-rect shadow sibling so text inside the island stays razor-sharp (never blurred by DropShadowEffect!)
+        shadowLayer = new Border
+        {
+            IsHitTestVisible = false,
+            CacheMode = new BitmapCache(),
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                Direction = 270,
+                ShadowDepth = 2.5,
+                BlurRadius = 11,
+                Opacity = 0.28
+            }
+        };
+        shadowLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
+
+        glassLayer = new Border { IsHitTestVisible = false };
+        glassLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
+
+        grainLayer = new Border
+        {
+            IsHitTestVisible = false,
+            Background = GlassNoiseBrush.GetForTheme(AdaptiveThemeManager.IsCurrentlyLight)
+        };
+
+        sheenLayer = new Border { IsHitTestVisible = false };
+        sheenLayer.SetResourceReference(Border.BackgroundProperty, "TopBarSheenBrush");
+
+        rimLayer = new Border
+        {
+            BorderThickness = new Thickness(1),
+            IsHitTestVisible = false
+        };
+        rimLayer.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+
+        var island = new Grid
+        {
+            HorizontalAlignment = alignment,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        island.Children.Add(shadowLayer);
+        island.Children.Add(glassLayer);
+        island.Children.Add(grainLayer);
+        island.Children.Add(sheenLayer);
+        island.Children.Add(rimLayer);
+        island.Children.Add(content);
+        return island;
     }
 
     private void OnSourceInitialized(object? sender, EventArgs e)
@@ -131,6 +222,7 @@ public sealed class TopBarWindow : Window
 
         _hwndSource = HwndSource.FromHwnd(hwnd);
         _hwndSource?.AddHook(WndProc);
+        _taskbarCreatedMsg = Win32Interop.RegisterWindowMessage("TaskbarCreated");
 
         // Emergency global hotkey: Ctrl+Alt+Shift+T restores/toggles the native Windows taskbar immediately
         Win32Interop.RegisterHotKey(
@@ -139,7 +231,7 @@ public sealed class TopBarWindow : Window
             Win32Interop.MOD_CONTROL | Win32Interop.MOD_ALT | Win32Interop.MOD_SHIFT | Win32Interop.MOD_NOREPEAT,
             (uint)'T');
 
-        ApplyLayoutAndStyle(_settingsStore.Current);
+        ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: true);
     }
 
     private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
@@ -147,6 +239,21 @@ public sealed class TopBarWindow : Window
         if (msg == Win32Interop.WM_HOTKEY && wParam.ToInt32() == HotkeyToggleTaskbarId)
         {
             _taskbarGuard.ToggleNativeTaskbar();
+            handled = true;
+        }
+        else if (_taskbarCreatedMsg != 0 && msg == (int)_taskbarCreatedMsg)
+        {
+            // explorer.exe restarted: re-hide native taskbar (if configured), re-register AppBar, and reapply work area
+            _appBar.ResetAfterExplorerRestart();
+            _lastAppBarActive = false;
+            _lastAppBarHeightPx = -1;
+            _logger.Info(nameof(TopBarWindow), "Explorer restarted (TaskbarCreated) — re-syncing AppBar and taskbar state.");
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_isClosed) return;
+                _taskbarGuard.ResyncAfterExplorerRestart();
+                ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: true);
+            });
             handled = true;
         }
         else if (_appBar.CallbackMessageId != 0 &&
@@ -196,6 +303,9 @@ public sealed class TopBarWindow : Window
                 _logger.Error(nameof(TopBarWindow), $"Widget '{widget.Id}' failed to start", ex);
             }
         }
+
+        _widgetsMounted = true;
+        ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: false);
     }
 
     public void SetFullscreenHidden(bool hidden)
@@ -211,83 +321,198 @@ public sealed class TopBarWindow : Window
             else
             {
                 Show();
-                ApplyLayoutAndStyle(_settingsStore.Current);
+                ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: true);
             }
         });
     }
 
     public void ReapplyLayout()
     {
-        Dispatcher.BeginInvoke(() => ApplyLayoutAndStyle(_settingsStore.Current));
+        Dispatcher.BeginInvoke(() => ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: true));
     }
 
     private void OnSettingsChanged(object? sender, ShellSettings settings)
     {
-        Dispatcher.BeginInvoke(() => ApplyLayoutAndStyle(settings));
+        Dispatcher.BeginInvoke(() => ApplyLayoutAndStyle(settings, forceAppBarUpdate: false));
     }
 
-    private void ApplyLayoutAndStyle(ShellSettings settings)
+    private void ApplyLayoutAndStyle(ShellSettings settings, bool forceAppBarUpdate)
     {
+        if (_isClosed) return;
+
         foreach (var kv in _mountedViews)
         {
             kv.Value.Visibility = settings.IsWidgetEnabled(kv.Key) ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        int heightDip = Math.Clamp(settings.TopBar.HeightPx, 26, 48);
-        Height = heightDip;
-        Width = SystemParameters.PrimaryScreenWidth;
-        Left = 0;
-        Top = 0;
+        if (!settings.TopBar.HideOnFullscreen && _isFullscreenHidden && !IsVisible)
+            Show();
 
-        bool bare = settings.TopBar.Style == TopBarVisualStyle.BareTransparent;
-        if (bare)
+        var mon = WindowEffectsBridge.Current?.GetPrimaryMonitor();
+        double dpiScale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
+        double screenLeftDip = mon is not null ? mon.BoundsPx.Left / dpiScale : 0;
+        double screenTopDip = mon is not null ? mon.BoundsPx.Top / dpiScale : 0;
+        double screenWidthDip = mon is not null ? mon.BoundsPx.Width / dpiScale : SystemParameters.PrimaryScreenWidth;
+
+        var bar = settings.TopBar;
+        int heightDip = Math.Clamp(bar.HeightPx, 26, 48);
+        int edgePad = Math.Clamp(bar.HorizontalPaddingPx, 2, 24);
+        int topMargin = bar.Style == TopBarVisualStyle.FloatingIslands ? Math.Clamp(bar.TopMarginPx, 2, 12) : 0;
+        double islandCr = Math.Clamp(bar.IslandCornerRadiusPx, 6, 18);
+
+        bool isIslands = bar.Style == TopBarVisualStyle.FloatingIslands;
+        bool isBare = bar.Style == TopBarVisualStyle.BareTransparent;
+        bool isLight = AdaptiveThemeManager.IsCurrentlyLight;
+
+        Left = screenLeftDip;
+        Top = screenTopDip;
+        Width = screenWidthDip;
+        Height = isIslands ? heightDip + topMargin + IslandShadowAllowance : heightDip;
+
+        _layoutGrid.Height = heightDip;
+        _layoutGrid.Margin = new Thickness(edgePad, topMargin, edgePad, 0);
+
+        var grainBrush = GlassNoiseBrush.GetForTheme(isLight);
+        _leftGrain.Background = grainBrush;
+        _rightGrain.Background = grainBrush;
+
+        if (isIslands)
         {
-            _barBackground.Background = WpfBrushes.Transparent;
+            _railBackground.Visibility = Visibility.Collapsed;
+            _railSheen.Visibility = Visibility.Collapsed;
             _bottomSpecularLine.Visibility = Visibility.Collapsed;
+
+            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _leftZone, enabled: true, islandCr, heightDip - 2, isLight);
+            ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _rightZone, enabled: true, islandCr, heightDip - 2, isLight);
+        }
+        else if (isBare)
+        {
+            _railBackground.Visibility = Visibility.Collapsed;
+            _railSheen.Visibility = Visibility.Collapsed;
+            _bottomSpecularLine.Visibility = Visibility.Collapsed;
+
+            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _leftZone, enabled: false, 0, heightDip, isLight);
+            ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _rightZone, enabled: false, 0, heightDip, isLight);
+        }
+        else // FrostedRail
+        {
+            _railBackground.Visibility = Visibility.Visible;
+            _railBackground.Height = heightDip;
+            _railSheen.Visibility = Visibility.Visible;
+            _railSheen.Height = heightDip;
+            _bottomSpecularLine.Visibility = Visibility.Visible;
+            _bottomSpecularLine.VerticalAlignment = VerticalAlignment.Bottom;
+
+            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _leftZone, enabled: false, 0, heightDip, isLight);
+            ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _rightZone, enabled: false, 0, heightDip, isLight);
+        }
+
+        // Only collapse empty island shells AFTER widgets have actually mounted!
+        if (_widgetsMounted)
+        {
+            bool anyLeft = _leftZone.Children.Cast<UIElement>().Any(c => c.Visibility == Visibility.Visible);
+            bool anyRight = _rightZone.Children.Cast<UIElement>().Any(c => c.Visibility == Visibility.Visible);
+            _leftIsland.Visibility = anyLeft ? Visibility.Visible : Visibility.Collapsed;
+            _rightIsland.Visibility = anyRight ? Visibility.Visible : Visibility.Collapsed;
         }
         else
         {
-            _barBackground.SetResourceReference(Border.BackgroundProperty, "GlassTopBarFill");
-            _bottomSpecularLine.Visibility = Visibility.Visible;
+            _leftIsland.Visibility = Visibility.Visible;
+            _rightIsland.Visibility = Visibility.Visible;
         }
 
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == 0) return;
 
-        if (bare)
+        // Only update DWM blur policy when style or theme polarity actually changed
+        string blurKey = $"{bar.Style}|{isLight}";
+        if (forceAppBarUpdate || !string.Equals(blurKey, _lastBlurKey, StringComparison.Ordinal))
         {
-            Win32Interop.DisableBlur(hwnd);
+            _lastBlurKey = blurKey;
+            if (bar.Style == TopBarVisualStyle.FrostedRail)
+            {
+                byte tint = isLight ? (byte)236 : (byte)16;
+                Win32Interop.EnableAcrylicBlur(hwnd, alpha: 118, r: tint, g: tint, b: (byte)Math.Min(255, tint + 6));
+            }
+            else
+            {
+                Win32Interop.DisableBlur(hwnd);
+            }
+        }
+
+        // Only call SHAppBarMessage / SPI_SETWORKAREA when reserved height or active state actually changes!
+        int screenWidthPx = mon is not null ? mon.BoundsPx.Width : (int)Math.Round(screenWidthDip * dpiScale);
+        int reservedHeightDip = isIslands ? heightDip + topMargin + 2 : heightDip;
+        int barHeightPx = (int)Math.Round(reservedHeightDip * dpiScale);
+        bool shouldReserve = bar.ReserveAppBarSpace && !_isFullscreenHidden;
+
+        if (forceAppBarUpdate ||
+            shouldReserve != _lastAppBarActive ||
+            (shouldReserve && (barHeightPx != _lastAppBarHeightPx || screenWidthPx != _lastAppBarWidthPx)))
+        {
+            _lastAppBarActive = shouldReserve;
+            _lastAppBarHeightPx = barHeightPx;
+            _lastAppBarWidthPx = screenWidthPx;
+
+            if (shouldReserve)
+                _appBar.RegisterTopBar(hwnd, mon?.BoundsPx.Left ?? 0, mon?.BoundsPx.Top ?? 0, screenWidthPx, barHeightPx);
+            else
+                _appBar.Unregister();
+
+            _taskbarGuard.ReapplyWorkAreaIfHidden();
+        }
+    }
+
+    private static void ApplyIslandChrome(
+        Grid island,
+        Border shadowLayer,
+        Border glassLayer,
+        Border grainLayer,
+        Border sheenLayer,
+        Border rimLayer,
+        StackPanel zoneContent,
+        bool enabled,
+        double cornerRadius,
+        double height,
+        bool isLight)
+    {
+        island.Height = height;
+        if (enabled)
+        {
+            var cr = new CornerRadius(cornerRadius);
+            shadowLayer.CornerRadius = cr;
+            shadowLayer.Visibility = Visibility.Visible;
+            if (shadowLayer.Effect is DropShadowEffect fx)
+                fx.Opacity = isLight ? 0.16 : 0.30;
+
+            glassLayer.CornerRadius = cr;
+            glassLayer.Visibility = Visibility.Visible;
+
+            grainLayer.CornerRadius = cr;
+            grainLayer.Visibility = Visibility.Visible;
+
+            sheenLayer.CornerRadius = cr;
+            sheenLayer.Visibility = Visibility.Visible;
+
+            rimLayer.CornerRadius = cr;
+            rimLayer.Visibility = Visibility.Visible;
+
+            zoneContent.Margin = new Thickness(5, 0, 5, 0);
         }
         else
         {
-            // Subtle native Windows 11 DWM Acrylic blur behind the full-width top bar
-            byte tint = Verre.DesignSystem.Controls.AdaptiveThemeManager.IsCurrentlyLight ? (byte)236 : (byte)16;
-            Win32Interop.EnableAcrylicBlur(hwnd, alpha: 110, r: tint, g: tint, b: (byte)Math.Min(255, tint + 6));
+            shadowLayer.Visibility = Visibility.Collapsed;
+            glassLayer.Visibility = Visibility.Collapsed;
+            grainLayer.Visibility = Visibility.Collapsed;
+            sheenLayer.Visibility = Visibility.Collapsed;
+            rimLayer.Visibility = Visibility.Collapsed;
+            zoneContent.Margin = new Thickness(0);
         }
-
-        var source = PresentationSource.FromVisual(this);
-        double dpiScaleX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
-        double dpiScaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
-
-        int screenWidthPx = (int)Math.Round(SystemParameters.PrimaryScreenWidth * dpiScaleX);
-        int barHeightPx = (int)Math.Round(heightDip * dpiScaleY);
-
-        if (settings.TopBar.ReserveAppBarSpace && !_isFullscreenHidden)
-        {
-            _appBar.RegisterTopBar(hwnd, 0, 0, screenWidthPx, barHeightPx);
-        }
-        else
-        {
-            _appBar.Unregister();
-        }
-
-        // SHAppBarMessage recalculates work area from registered bars (including the hidden Windows taskbar).
-        // Re-expand the bottom edge whenever the native taskbar is hidden by Verre.
-        _taskbarGuard.ReapplyWorkAreaIfHidden();
     }
 
     protected override void OnClosed(EventArgs e)
     {
+        _isClosed = true;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != 0)

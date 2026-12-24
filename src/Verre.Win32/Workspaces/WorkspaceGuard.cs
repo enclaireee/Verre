@@ -177,7 +177,22 @@ public sealed class WorkspaceGuard : IDisposable
             var payload = new GuardState(
                 _cloakedHandles.Select(h => (long)h).ToList(),
                 _fallbackHiddenHandles.Select(h => (long)h).ToList());
-            File.WriteAllText(_guardFilePath, JsonSerializer.Serialize(payload));
+            string json = JsonSerializer.Serialize(payload);
+            string tempPath = $"{_guardFilePath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(tempPath, json);
+                File.Move(tempPath, _guardFilePath, overwrite: true);
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                        File.Delete(tempPath);
+                }
+                catch { }
+            }
         }
         catch
         {

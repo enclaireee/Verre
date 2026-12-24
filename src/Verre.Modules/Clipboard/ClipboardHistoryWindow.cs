@@ -664,13 +664,25 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         return $"{(int)diff.TotalDays}d ago";
     }
 
+    private bool _disposed;
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
         _springHost.Dispose();
-        Dispatcher.Invoke(() =>
+        if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
         {
-            if (IsLoaded) Close();
-        });
+            try
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    if (IsLoaded) Close();
+                });
+            }
+            catch { }
+        }
     }
 
     private sealed record DisplayRow(ClipboardEntry? Entry, SnippetItem? Snippet);

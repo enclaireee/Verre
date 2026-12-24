@@ -80,6 +80,19 @@ public sealed class WorkspacesWidget : ITopBarWidget
 
         _strip.Children.Clear();
 
+        // Subtle separator dot/hairline separating Active App label from Workspace pills
+        var leadingSep = new Border
+        {
+            Width = 1,
+            Height = 12,
+            Margin = new Thickness(2, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Opacity = 0.65,
+            IsHitTestVisible = false
+        };
+        leadingSep.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+        _strip.Children.Add(leadingSep);
+
         foreach (var ws in visible)
         {
             int targetIdx = ws.Index;
@@ -119,9 +132,9 @@ public sealed class WorkspacesWidget : ITopBarWidget
 
             var pill = new Border
             {
-                MinWidth = 20,
+                MinWidth = ws.IsActive ? 24 : 20,
                 Height = 20,
-                Padding = new Thickness(6.5, 0, 6.5, 0),
+                Padding = new Thickness(ws.IsActive ? 8 : 6, 0, ws.IsActive ? 8 : 6, 0),
                 Margin = new Thickness(1.5, 0, 1.5, 0),
                 CornerRadius = new CornerRadius(10),
                 BorderThickness = new Thickness(ws.IsActive ? 1 : 0),
@@ -135,12 +148,12 @@ public sealed class WorkspacesWidget : ITopBarWidget
             if (ws.IsActive)
             {
                 pill.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
-                pill.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+                pill.SetResourceReference(Border.BorderBrushProperty, "AccentBorderBrush");
             }
             else
             {
                 pill.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
-                pill.Opacity = 0.78;
+                pill.Opacity = 0.72;
             }
 
             pill.MouseEnter += (_, _) =>
@@ -149,7 +162,7 @@ public sealed class WorkspacesWidget : ITopBarWidget
             };
             pill.MouseLeave += (_, _) =>
             {
-                if (!ws.IsActive) pill.Opacity = 0.78;
+                if (!ws.IsActive) pill.Opacity = 0.72;
             };
             pill.MouseLeftButtonUp += (_, e) =>
             {

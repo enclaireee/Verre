@@ -864,15 +864,27 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         });
     }
 
+    private bool _disposed;
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+
         _input.SwitcherInput -= OnSwitcherInput;
         UnregisterAllDwmThumbnails();
         _springHost.Dispose();
-        Dispatcher.Invoke(() =>
+        if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
         {
-            if (IsLoaded) Close();
-        });
+            try
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    if (IsLoaded) Close();
+                });
+            }
+            catch { }
+        }
     }
 
     private sealed record CardSlot(Border Root, Border PreviewHost, WorkspaceWindowInfo Window, bool UseLiveDwm);

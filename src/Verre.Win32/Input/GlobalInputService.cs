@@ -59,13 +59,17 @@ public sealed class GlobalInputService : IGlobalInputService
         _logger = logger;
 
         ReloadBindings(settingsStore.Current);
-        _settingsStore.SettingsChanged += (_, s) => ReloadBindings(s);
-        _foreground.ForegroundChanged += (_, snap) =>
-        {
-            _activeProcessName = !string.IsNullOrWhiteSpace(snap.ExecutablePath)
-                ? Path.GetFileNameWithoutExtension(snap.ExecutablePath)
-                : snap.AppName;
-        };
+        _settingsStore.SettingsChanged += OnSettingsChanged;
+        _foreground.ForegroundChanged += OnForegroundChanged;
+    }
+
+    private void OnSettingsChanged(object? sender, ShellSettings settings) => ReloadBindings(settings);
+
+    private void OnForegroundChanged(object? sender, ActiveAppSnapshot snap)
+    {
+        _activeProcessName = !string.IsNullOrWhiteSpace(snap.ExecutablePath)
+            ? Path.GetFileNameWithoutExtension(snap.ExecutablePath)
+            : snap.AppName;
     }
 
     public void Start()
@@ -137,6 +141,19 @@ public sealed class GlobalInputService : IGlobalInputService
         if (nCode < 0)
             return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
 
+        try
+        {
+            return ProcessHookEvent(nCode, wParam, lParam);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(nameof(GlobalInputService), "WH_KEYBOARD_LL callback failed", ex);
+            return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+        }
+    }
+
+    private nint ProcessHookEvent(int nCode, nint wParam, nint lParam)
+    {
         var info = Marshal.PtrToStructure<Win32Interop.KBDLLHOOKSTRUCT>(lParam);
 
         // Ignore synthetic keystrokes injected by Verre itself (VK_NONAME, Ctrl+V paste, etc.)
@@ -153,8 +170,15 @@ public sealed class GlobalInputService : IGlobalInputService
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                bool on = (Win32Interop.GetKeyState(Win32Interop.VK_CAPITAL) & 0x0001) != 0;
-                CapsLockChanged?.Invoke(this, on);
+                try
+                {
+                    bool on = (Win32Interop.GetKeyState(Win32Interop.VK_CAPITAL) & 0x0001) != 0;
+                    CapsLockChanged?.Invoke(this, on);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Error(nameof(GlobalInputService), "CapsLock handler threw", ex);
+                }
             });
             return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
         }
@@ -170,8 +194,19 @@ public sealed class GlobalInputService : IGlobalInputService
                 return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
             }
 
+            // Self-heal if Alt key-up was missed (e.g. UAC prompt, elevated window, or lock screen)
             if (isKeyDown)
             {
+                bool altStillDown = (info.flags & LLKHF_ALTDOWN) != 0 ||
+                                    IsKeyDown(Win32Interop.VK_LMENU) ||
+                                    IsKeyDown(Win32Interop.VK_RMENU);
+                if (!altStillDown)
+                {
+                    _isSwitcherActive = false;
+                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.Commit));
+                    return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+                }
+
                 bool shift = IsKeyDown(Win32Interop.VK_LSHIFT) || IsKeyDown(Win32Interop.VK_RSHIFT);
                 if (vk == Win32Interop.VK_TAB)
                 {
@@ -403,6 +438,9 @@ public sealed class GlobalInputService : IGlobalInputService
     {
         if (_disposed) return;
         _disposed = true;
+
+        _settingsStore.SettingsChanged -= OnSettingsChanged;
+        _foreground.ForegroundChanged -= OnForegroundChanged;
 
         if (_hookThreadId != 0)
         {
