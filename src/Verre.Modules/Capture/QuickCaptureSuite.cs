@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using Verre.Core.Config;
@@ -132,7 +133,11 @@ internal sealed class RegionCaptureOverlayWindow : Window
     private readonly Action<byte[]> _pinClip;
 
     private readonly Canvas _canvas;
-    private readonly Rectangle _selectionBox;
+    private readonly Rectangle _dimTop;
+    private readonly Rectangle _dimBottom;
+    private readonly Rectangle _dimLeft;
+    private readonly Rectangle _dimRight;
+    private readonly Border _selectionBox;
     private readonly Border _dimLabel;
     private readonly TextBlock _dimText;
     private readonly Border _actionBar;
@@ -177,63 +182,86 @@ internal sealed class RegionCaptureOverlayWindow : Window
         if (frozenBmp is not null)
             root.Children.Add(new Image { Source = frozenBmp, Stretch = Stretch.Fill });
 
-        // Subtle dim scrim so the active capture mode is obvious
-        root.Children.Add(new Border { Background = new SolidColorBrush(Color.FromArgb(72, 6, 8, 14)) });
+        // 4-panel cutout dimming scrim (selected capture area stays 100% crisp un-dimmed pixels!)
+        var scrimBrush = new SolidColorBrush(Color.FromArgb(116, 6, 8, 14));
+        scrimBrush.Freeze();
+        _dimTop = new Rectangle { Fill = scrimBrush, Width = Width, Height = Height, IsHitTestVisible = false };
+        _dimBottom = new Rectangle { Fill = scrimBrush, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+        _dimLeft = new Rectangle { Fill = scrimBrush, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+        _dimRight = new Rectangle { Fill = scrimBrush, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
 
         _canvas = new Canvas();
-        _selectionBox = new Rectangle
+        Canvas.SetLeft(_dimTop, 0);
+        Canvas.SetTop(_dimTop, 0);
+        _canvas.Children.Add(_dimTop);
+        _canvas.Children.Add(_dimBottom);
+        _canvas.Children.Add(_dimLeft);
+        _canvas.Children.Add(_dimRight);
+
+        // Dual-contrast selection frame (1px dark outer + 1px bright accent inner) legible on any wallpaper
+        var innerFrame = new Border { BorderThickness = new Thickness(1) };
+        innerFrame.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+
+        _selectionBox = new Border
         {
-            StrokeThickness = 1.5,
-            Fill = new SolidColorBrush(Color.FromArgb(30, 91, 164, 255)),
-            Visibility = Visibility.Collapsed
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(180, 0, 0, 0)),
+            Background = Brushes.Transparent,
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+            Child = innerFrame
         };
-        _selectionBox.SetResourceReference(Shape.StrokeProperty, "AccentBrush");
 
         _dimText = new TextBlock { FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
+        _dimText.SetResourceReference(TextBlock.FontFamilyProperty, "FontMono");
         Typography.SetNumeralAlignment(_dimText, FontNumeralAlignment.Tabular);
         _dimLabel = new Border
         {
-            Padding = new Thickness(7, 2.5, 7, 2.5),
+            Padding = new Thickness(8, 3, 8, 3),
             CornerRadius = new CornerRadius(6),
-            Background = new SolidColorBrush(Color.FromArgb(205, 14, 16, 22)),
+            BorderThickness = new Thickness(1),
+            Background = new SolidColorBrush(Color.FromArgb(228, 14, 16, 22)),
             Child = _dimText,
             Visibility = Visibility.Collapsed
         };
+        _dimLabel.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
 
         // Top-center mode hint pill
         var modeBanner = new Border
         {
             Padding = new Thickness(12, 6, 12, 6),
-            CornerRadius = new CornerRadius(10),
-            Background = new SolidColorBrush(Color.FromArgb(215, 14, 16, 22)),
+            CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Color.FromArgb(232, 14, 16, 22)),
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, 44, 0, 0),
+            Effect = new DropShadowEffect { Color = Colors.Black, Direction = 270, ShadowDepth = 3, BlurRadius = 12, Opacity = 0.36 },
             Child = new TextBlock
             {
                 Text = ocrOnly ? "Screen OCR · Drag over text to extract & copy · Esc to cancel"
                                : "Region Capture · Drag area to Copy, Save, OCR, or Pin · Esc to cancel",
                 FontSize = 12,
-                Foreground = new SolidColorBrush(Color.FromRgb(242, 245, 250))
+                Foreground = new SolidColorBrush(Color.FromRgb(245, 247, 250))
             }
         };
         modeBanner.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
 
-        // Post-selection action bar (Region mode)
+        // Post-selection action bar (unified VerreIcons + keyboard shortcuts)
         var actionRow = new StackPanel { Orientation = Orientation.Horizontal };
-        actionRow.Children.Add(MakeBarBtn("\uE8C8", "Copy", () => FinishRegion(CopyAction)));
-        actionRow.Children.Add(MakeBarBtn("\uE74E", "Save", () => FinishRegion(SaveAction)));
-        actionRow.Children.Add(MakeBarBtn("\uE8D2", "OCR", () => FinishRegion(OcrAction)));
-        actionRow.Children.Add(MakeBarBtn("\uE718", "Pin", () => FinishRegion(PinAction)));
-        actionRow.Children.Add(MakeBarBtn("\uE711", "Cancel", Close));
+        actionRow.Children.Add(MakeBarBtn(VerreIcons.Copy, "Copy", "Enter", () => FinishRegion(CopyAction)));
+        actionRow.Children.Add(MakeBarBtn(VerreIcons.Save, "Save", "S", () => FinishRegion(SaveAction)));
+        actionRow.Children.Add(MakeBarBtn(VerreIcons.ScanText, "OCR", "O", () => FinishRegion(OcrAction)));
+        actionRow.Children.Add(MakeBarBtn(VerreIcons.Pin, "Pin", "P", () => FinishRegion(PinAction)));
+        actionRow.Children.Add(MakeBarBtn(VerreIcons.Close, "Cancel", "Esc", Close));
 
         _actionBar = new Border
         {
-            Padding = new Thickness(6, 4, 6, 4),
-            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(4),
+            CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
-            Background = new SolidColorBrush(Color.FromArgb(232, 16, 18, 26)),
+            Background = new SolidColorBrush(Color.FromArgb(238, 16, 19, 27)),
+            Effect = new DropShadowEffect { Color = Colors.Black, Direction = 270, ShadowDepth = 4, BlurRadius = 16, Opacity = 0.42 },
             Visibility = Visibility.Collapsed,
             Child = actionRow
         };
@@ -250,7 +278,15 @@ internal sealed class RegionCaptureOverlayWindow : Window
         MouseLeftButtonDown += OnMouseDown;
         MouseMove += OnMouseMove;
         MouseLeftButtonUp += OnMouseUp;
-        KeyDown += (_, e) => { if (e.Key == Key.Escape) Close(); };
+        KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape) { Close(); return; }
+            if (_actionBar.Visibility != Visibility.Visible) return;
+            if (e.Key == Key.Enter) FinishRegion(CopyAction);
+            else if (e.Key == Key.S) FinishRegion(SaveAction);
+            else if (e.Key == Key.O) FinishRegion(OcrAction);
+            else if (e.Key == Key.P) FinishRegion(PinAction);
+        };
         MouseRightButtonUp += (_, _) => Close();
     }
 
@@ -311,10 +347,36 @@ internal sealed class RegionCaptureOverlayWindow : Window
         _selectionBox.Width = w;
         _selectionBox.Height = h;
 
+        // Update 4-quadrant cutout mask so interior pixels stay 100% clear and bright
+        double totalW = ActualWidth > 0 ? ActualWidth : Width;
+        double totalH = ActualHeight > 0 ? ActualHeight : Height;
+        Canvas.SetLeft(_dimTop, 0);
+        Canvas.SetTop(_dimTop, 0);
+        _dimTop.Width = totalW;
+        _dimTop.Height = Math.Max(0, y);
+
+        Canvas.SetLeft(_dimBottom, 0);
+        Canvas.SetTop(_dimBottom, y + h);
+        _dimBottom.Width = totalW;
+        _dimBottom.Height = Math.Max(0, totalH - (y + h));
+        _dimBottom.Visibility = Visibility.Visible;
+
+        Canvas.SetLeft(_dimLeft, 0);
+        Canvas.SetTop(_dimLeft, y);
+        _dimLeft.Width = Math.Max(0, x);
+        _dimLeft.Height = Math.Max(0, h);
+        _dimLeft.Visibility = Visibility.Visible;
+
+        Canvas.SetLeft(_dimRight, x + w);
+        Canvas.SetTop(_dimRight, y);
+        _dimRight.Width = Math.Max(0, totalW - (x + w));
+        _dimRight.Height = Math.Max(0, h);
+        _dimRight.Visibility = Visibility.Visible;
+
         double scale = Math.Max(0.5, _monitor.DpiScale);
         _dimText.Text = $"{Math.Round(w * scale)} × {Math.Round(h * scale)}";
         Canvas.SetLeft(_dimLabel, x);
-        Canvas.SetTop(_dimLabel, Math.Max(8, y - 26));
+        Canvas.SetTop(_dimLabel, Math.Max(8, y - 28));
     }
 
     private void FinishRegion(Action<byte[]> handler)
@@ -369,16 +431,27 @@ internal sealed class RegionCaptureOverlayWindow : Window
         _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE718", "Pinned clip to screen", DurationMs: 1100));
     }
 
-    private static Button MakeBarBtn(string glyph, string label, Action click)
+    private static Button MakeBarBtn(string iconPath, string label, string shortcutTip, Action click)
     {
-        var sp = new StackPanel { Orientation = Orientation.Horizontal };
-        var ico = new TextBlock { Text = glyph, FontSize = 12, Margin = new Thickness(0, 0, 5, 0), Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
-        ico.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        var txt = new TextBlock { Text = label, FontSize = 11.5, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
+        var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var ico = new Border
+        {
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = VerreIcons.CreateFixed(iconPath, 12.5, Brushes.White)
+        };
+        var txt = new TextBlock { Text = label, FontSize = 12, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
+        txt.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
         sp.Children.Add(ico);
         sp.Children.Add(txt);
 
-        var btn = new Button { Content = sp, Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(2, 0, 2, 0) };
+        var btn = new Button
+        {
+            Content = sp,
+            Padding = new Thickness(10, 6, 10, 6),
+            Margin = new Thickness(2, 0, 2, 0),
+            ToolTip = $"{label} ({shortcutTip})"
+        };
         btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
         btn.Click += (_, _) => click();
         return btn;
@@ -442,39 +515,50 @@ internal sealed class LoupeColorPickerWindow : Window
             BorderBrush = Brushes.White,
             BorderThickness = new Thickness(1.5),
             HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new Border { BorderBrush = new SolidColorBrush(Color.FromArgb(160, 0, 0, 0)), BorderThickness = new Thickness(0.75) }
         };
 
-        var zoomHost = new Grid { Width = 110, Height = 110 };
+        var zoomHost = new Grid { Width = 112, Height = 112 };
         zoomHost.Children.Add(_zoomImage);
         zoomHost.Children.Add(centerCross);
+        // True circular EllipseGeometry clip fixes square pixel corners bleeding outside Border.CornerRadius!
+        VerreUiChrome.AttachCircularClip(zoomHost);
 
         var zoomClip = new Border
         {
-            Width = 110,
-            Height = 110,
-            CornerRadius = new CornerRadius(55),
-            ClipToBounds = true,
+            Width = 112,
+            Height = 112,
+            CornerRadius = new CornerRadius(56),
             BorderThickness = new Thickness(1.5),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(140, 255, 255, 255)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(156, 255, 255, 255)),
             Child = zoomHost
         };
 
-        _swatchDot = new Border { Width = 14, Height = 14, CornerRadius = new CornerRadius(4), Margin = new Thickness(0, 0, 6, 0) };
+        _swatchDot = new Border
+        {
+            Width = 14,
+            Height = 14,
+            CornerRadius = new CornerRadius(4),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(80, 255, 255, 255)),
+            Margin = new Thickness(0, 0, 6, 0)
+        };
         _colorLabel = new TextBlock { FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
+        _colorLabel.SetResourceReference(TextBlock.FontFamilyProperty, "FontMono");
         Typography.SetNumeralAlignment(_colorLabel, FontNumeralAlignment.Tabular);
 
-        var readout = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0) };
+        var readout = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 8, 0, 0) };
         readout.Children.Add(_swatchDot);
         readout.Children.Add(_colorLabel);
 
         _formatHint = new TextBlock
         {
             Text = "Click copy · Right-click format · Esc",
-            FontSize = 9.5,
+            FontSize = 10,
             Foreground = new SolidColorBrush(Color.FromRgb(165, 178, 198)),
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 2, 0, 0)
+            Margin = new Thickness(0, 4, 0, 0)
         };
 
         var loupeStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
@@ -484,11 +568,12 @@ internal sealed class LoupeColorPickerWindow : Window
 
         _loupeCard = new Border
         {
-            Padding = new Thickness(10, 10, 10, 8),
-            CornerRadius = new CornerRadius(14),
-            Background = new SolidColorBrush(Color.FromArgb(228, 14, 16, 24)),
+            Padding = new Thickness(12, 12, 12, 10),
+            CornerRadius = new CornerRadius(12),
+            Background = new SolidColorBrush(Color.FromArgb(236, 14, 16, 24)),
             BorderThickness = new Thickness(1),
             IsHitTestVisible = false,
+            Effect = new DropShadowEffect { Color = Colors.Black, Direction = 270, ShadowDepth = 4, BlurRadius = 16, Opacity = 0.42 },
             Child = loupeStack
         };
         _loupeCard.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
@@ -590,14 +675,41 @@ public sealed class PinnedClipWindow : Window
         };
         RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
 
+        var imgFrame = new Border { CornerRadius = new CornerRadius(8), Child = img };
+        VerreUiChrome.AttachRoundedClip(imgFrame, 8);
+
+        var closeBtn = new Border
+        {
+            Width = 22,
+            Height = 22,
+            CornerRadius = new CornerRadius(11),
+            Background = new SolidColorBrush(Color.FromArgb(215, 16, 18, 24)),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 6, 6, 0),
+            Cursor = Cursors.Hand,
+            Opacity = 0,
+            ToolTip = "Close clip (Esc or double-click)",
+            Child = VerreIcons.CreateFixed(VerreIcons.Close, 10, Brushes.White)
+        };
+        closeBtn.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+        closeBtn.MouseLeftButtonUp += (_, e) => { e.Handled = true; Close(); };
+
+        var clipGrid = new Grid();
+        clipGrid.Children.Add(imgFrame);
+        clipGrid.Children.Add(closeBtn);
+
         var surface = new GlassSurface
         {
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(4),
             Margin = new Thickness(12),
-            Content = new Border { CornerRadius = new CornerRadius(8), ClipToBounds = true, Child = img },
+            Content = clipGrid,
             ToolTip = "Drag to move · Scroll to zoom · Ctrl+Scroll opacity · Double-click or Esc to close"
         };
+        surface.MouseEnter += (_, _) => closeBtn.Opacity = 1.0;
+        surface.MouseLeave += (_, _) => closeBtn.Opacity = 0.0;
 
         Content = surface;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;

@@ -15,12 +15,13 @@ namespace Verre.Modules.Scratchpad;
 
 /// <summary>
 /// Pre-warmed Tahoe Liquid Rim floating scratchpad (Alt+N) auto-saved locally to
-/// %APPDATA%\Verre\scratchpad.md with monospace toggle, Pin-on-Top, and instant copy.
+/// %APPDATA%\Verre\scratchpad.md. Full-bleed borderless writing canvas (zero nested card-in-card),
+/// comfortable line height, subtle placeholder, sleek pill scrollbar, and unified VerreIcons.
 /// </summary>
 public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
 {
-    private const double PadWidth = 456;
-    private const double PadHeight = 360;
+    private const double PadWidth = 464;
+    private const double PadHeight = 368;
 
     private readonly ISettingsStore _settingsStore;
     private readonly IClipboardHistoryService _clipboard;
@@ -30,12 +31,16 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
     private readonly SpringHost _springHost = new();
     private readonly DampedSpring _openSpring = new(0, SpringConfig.SpotlightOpen);
     private readonly DispatcherTimer _saveDebounce;
+    private readonly EventHandler<ShellSettings> _settingsChangedHandler;
 
     private readonly TextBox _editor;
+    private readonly TextBlock _placeholderText;
     private readonly TextBlock _statsText;
     private readonly TextBlock _savedBadge;
     private readonly Button _pinBtn;
+    private readonly Border _pinIconHost;
     private readonly Button _monoBtn;
+    private readonly Border _monoIconHost;
 
     private bool _pinned;
     private bool _monospace;
@@ -66,22 +71,25 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         Opacity = 0;
 
         var root = new Grid();
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(40) });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(44) });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(28) });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) });
 
-        // Header bar (draggable!)
-        var header = new Grid { Background = Brushes.Transparent, Margin = new Thickness(12, 0, 8, 0) };
+        // 1. Draggable header bar
+        var header = new Grid { Background = Brushes.Transparent, Margin = new Thickness(16, 0, 10, 0) };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         header.MouseLeftButtonDown += (_, e) => { if (e.LeftButton == MouseButtonState.Pressed) DragMove(); };
 
         var titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        var ico = new TextBlock { Text = "\uE70B", FontSize = 13, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center };
-        ico.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        ico.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+        var ico = new Border
+        {
+            Margin = new Thickness(0, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = VerreIcons.Create(VerreIcons.Note, 14, "AccentBrush")
+        };
 
         var title = new TextBlock { Text = "Scratchpad", FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
         title.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
@@ -91,9 +99,9 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         header.Children.Add(titleStack);
 
         var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        _monoBtn = MakeToolBtn("\uE943", "Toggle Monospace Font", ToggleMonospace);
-        _pinBtn = MakeToolBtn("\uE718", "Keep Open When Unfocused", TogglePin);
-        var copyBtn = MakeToolBtn("\uE8C8", "Copy All Text", () =>
+        _monoBtn = MakeToolBtn(VerreIcons.Code, "Toggle Monospace Font", ToggleMonospace, out _monoIconHost);
+        _pinBtn = MakeToolBtn(VerreIcons.Pin, "Keep Open When Unfocused", TogglePin, out _pinIconHost);
+        var copyBtn = MakeToolBtn(VerreIcons.Copy, "Copy All Text", () =>
         {
             string txt = _editor?.Text ?? string.Empty;
             if (!string.IsNullOrEmpty(txt))
@@ -101,8 +109,9 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
                 _clipboard.CopyText(txt);
                 _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE8C8", "Scratchpad copied", DurationMs: 1000));
             }
-        });
-        var closeBtn = MakeToolBtn("\uE711", "Hide Scratchpad (Esc)", HideSmoothly);
+        }, out _);
+        var closeBtn = MakeToolBtn(VerreIcons.Close, "Hide Scratchpad (Esc)", HideSmoothly, out _);
+
         actions.Children.Add(_monoBtn);
         actions.Children.Add(_pinBtn);
         actions.Children.Add(copyBtn);
@@ -111,12 +120,24 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         header.Children.Add(actions);
         root.Children.Add(header);
 
-        var div1 = new Border { Height = 1, Margin = new Thickness(10, 0, 10, 0) };
-        div1.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+        var div1 = VerreUiChrome.MakeHairlineDivider(verticalMargin: 0, horizontalMargin: 12);
         Grid.SetRow(div1, 1);
         root.Children.Add(div1);
 
-        // Editor inside a clean subtle glass card surface with custom scrollbar
+        // 2. Full-bleed borderless writing canvas (zero nested card-inside-card, sleek implicit pill scrollbar!)
+        var editorHost = new Grid();
+
+        _placeholderText = new TextBlock
+        {
+            Text = "Write a quick note, snippet, or checklist…",
+            FontSize = 13,
+            Margin = new Thickness(20, 14, 20, 14),
+            IsHitTestVisible = false,
+            Opacity = 0.50
+        };
+        _placeholderText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        _placeholderText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+
         _editor = new TextBox
         {
             AcceptsReturn = true,
@@ -125,39 +146,33 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
-            Padding = new Thickness(14, 12, 14, 12),
+            Padding = new Thickness(20, 14, 20, 14),
             FontSize = 13
         };
+        TextBlock.SetLineHeight(_editor, 20);
         _editor.SetResourceReference(TextBox.ForegroundProperty, "TextPrimaryBrush");
         _editor.SetResourceReference(TextBox.CaretBrushProperty, "AccentBrush");
-        var editorCard = new Border
-        {
-            Margin = new Thickness(10, 8, 10, 8),
-            CornerRadius = new CornerRadius(10),
-            BorderThickness = new Thickness(1),
-            Child = _editor
-        };
-        editorCard.SetResourceReference(Border.BackgroundProperty, "GlassCardFill");
-        editorCard.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
-        Grid.SetRow(editorCard, 2);
-        root.Children.Add(editorCard);
 
-        var div2 = new Border { Height = 1, Margin = new Thickness(10, 0, 10, 0) };
-        div2.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+        editorHost.Children.Add(_placeholderText);
+        editorHost.Children.Add(_editor);
+        Grid.SetRow(editorHost, 2);
+        root.Children.Add(editorHost);
+
+        var div2 = VerreUiChrome.MakeHairlineDivider(verticalMargin: 0, horizontalMargin: 12);
         Grid.SetRow(div2, 3);
         root.Children.Add(div2);
 
-        // Footer with keycap hint
-        var footer = new Grid { Margin = new Thickness(14, 0, 14, 0) };
+        // 3. Footer
+        var footer = new Grid { Margin = new Thickness(16, 0, 16, 0) };
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        _statsText = new TextBlock { FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center };
+        _statsText = new TextBlock { FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
         _statsText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         Typography.SetNumeralAlignment(_statsText, FontNumeralAlignment.Tabular);
 
         var rightFooter = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        _savedBadge = new TextBlock { Text = "Saved locally", FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        _savedBadge = new TextBlock { Text = "Saved", FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
         _savedBadge.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
         rightFooter.Children.Add(_savedBadge);
         rightFooter.Children.Add(VerreUiChrome.MakeKeycapLegend(("Esc", "Hide")));
@@ -202,12 +217,17 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
             if (_isOpen && !_pinned)
                 HideSmoothly();
         };
+
+        _settingsChangedHandler = (_, s) =>
+            Dispatcher.BeginInvoke(() => _springHost.RespectReduceMotion = s.Theme.RespectReduceMotion);
+        _settingsStore.SettingsChanged += _settingsChangedHandler;
     }
 
     public void Prewarm()
     {
         if (_prewarmed) return;
         _prewarmed = true;
+        _springHost.RespectReduceMotion = _settingsStore.Current.Theme.RespectReduceMotion;
         Left = -10000;
         Top = -10000;
         Opacity = 0;
@@ -242,8 +262,8 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         _editor.CaretIndex = _editor.Text.Length;
 
         _openSpring.SnapTo(0);
-        ApplySpringPresence(0, slideDistanceDip: -8, minScale: 0.965);
-        _springHost.Animate(_openSpring, 1.0, p => ApplySpringPresence(p, slideDistanceDip: -8, minScale: 0.965), SpringConfig.SpotlightOpen);
+        ApplySpringPresence(0, slideDistanceDip: -8, minScale: 0.972);
+        _springHost.Animate(_openSpring, 1.0, p => ApplySpringPresence(p, slideDistanceDip: -8, minScale: 0.972), SpringConfig.SpotlightOpen);
     }
 
     private void HideSmoothly()
@@ -251,7 +271,7 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         if (!_isOpen) return;
         SaveNote();
         _isOpen = false;
-        _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -5, minScale: 0.975), SpringConfig.SpotlightClose, onCompleted: () =>
+        _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -5, minScale: 0.978), SpringConfig.SpotlightClose, onCompleted: () =>
         {
             if (!_isOpen) Hide();
         });
@@ -271,15 +291,15 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
 
     private void ApplyFontAndPinVisuals()
     {
-        if (_monospace)
-            _editor.FontFamily = new FontFamily("Cascadia Code, Consolas, Segoe UI");
-        else
-            _editor.SetResourceReference(TextBox.FontFamilyProperty, "FontPrimary");
+        _editor.SetResourceReference(TextBox.FontFamilyProperty, _monospace ? "FontMono" : "FontPrimary");
 
-        if (_pinBtn.Content is TextBlock ptb)
-            ptb.SetResourceReference(TextBlock.ForegroundProperty, _pinned ? "AccentBrush" : "TextSecondaryBrush");
-        if (_monoBtn.Content is TextBlock mtb)
-            mtb.SetResourceReference(TextBlock.ForegroundProperty, _monospace ? "AccentBrush" : "TextSecondaryBrush");
+        _pinIconHost.Child = VerreIcons.Create(VerreIcons.Pin, 13, _pinned ? "AccentBrush" : "TextSecondaryBrush");
+        if (_pinned) _pinBtn.SetResourceReference(Control.BackgroundProperty, "AccentSoftFill");
+        else _pinBtn.Background = Brushes.Transparent;
+
+        _monoIconHost.Child = VerreIcons.Create(VerreIcons.Code, 13, _monospace ? "AccentBrush" : "TextSecondaryBrush");
+        if (_monospace) _monoBtn.SetResourceReference(Control.BackgroundProperty, "AccentSoftFill");
+        else _monoBtn.Background = Brushes.Transparent;
     }
 
     private void LoadNote()
@@ -306,24 +326,28 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
     private void UpdateStats()
     {
         string text = _editor.Text ?? string.Empty;
+        _placeholderText.Visibility = string.IsNullOrEmpty(text) ? Visibility.Visible : Visibility.Collapsed;
         int words = string.IsNullOrWhiteSpace(text)
             ? 0
             : text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
         _statsText.Text = $"{words} word{(words == 1 ? "" : "s")} · {text.Length} chars";
     }
 
-    private static Button MakeToolBtn(string glyph, string tooltip, Action click)
+    private static Button MakeToolBtn(string iconPath, string tooltip, Action click, out Border iconHost)
     {
-        var tb = new TextBlock { Text = glyph, FontSize = 12 };
-        tb.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        tb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        iconHost = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = VerreIcons.Create(iconPath, 13, "TextSecondaryBrush")
+        };
         var btn = new Button
         {
-            Content = tb,
+            Content = iconHost,
             Width = 28,
-            Height = 26,
+            Height = 28,
             Padding = new Thickness(0),
-            Margin = new Thickness(2, 0, 0, 0),
+            Margin = new Thickness(4, 0, 0, 0),
             ToolTip = tooltip
         };
         btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
@@ -338,6 +362,7 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        _settingsStore.SettingsChanged -= _settingsChangedHandler;
         _saveDebounce.Stop();
         SaveNote();
         _springHost.Dispose();

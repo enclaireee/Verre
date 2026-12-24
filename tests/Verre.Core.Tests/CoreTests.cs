@@ -130,6 +130,39 @@ public sealed class SettingsAndThemeTests
         Assert.True(dark.RelativeLuminance < 0.05);
         Assert.True(light.RelativeLuminance > 0.85);
     }
+
+    [Fact]
+    public void RgbColor_IdealForegroundGuaranteesHighContrastOnLightAndDarkAccents()
+    {
+        var monochromeLight = new RgbColor(232, 238, 248);
+        var amber = new RgbColor(255, 184, 77);
+        var deepBlue = new RgbColor(14, 108, 214);
+
+        var monoFg = monochromeLight.IdealForeground();
+        var amberFg = amber.IdealForeground();
+        var blueFg = deepBlue.IdealForeground();
+
+        Assert.True(monoFg.RelativeLuminance < 0.05);
+        Assert.True(monochromeLight.ContrastRatioWith(monoFg) > 12.0);
+        Assert.True(amber.ContrastRatioWith(amberFg) > 8.0);
+        Assert.True(blueFg.RelativeLuminance > 0.9);
+        Assert.True(deepBlue.ContrastRatioWith(blueFg) > 5.0);
+    }
+
+    [Fact]
+    public void RgbColor_TuneAccentForSurfaceClampsExtremesAndNearGreyWallpapers()
+    {
+        var nearBlack = new RgbColor(10, 11, 12);
+        var neonYellow = new RgbColor(255, 250, 20);
+
+        var darkSurfaceFromBlack = nearBlack.TuneAccentForSurface(isLightSurface: false);
+        var lightSurfaceFromYellow = neonYellow.TuneAccentForSurface(isLightSurface: true);
+
+        // Near-achromatic falls back to legible SkyBlue, never muddy grey
+        Assert.Equal(new RgbColor(91, 164, 255), darkSurfaceFromBlack);
+        // Bright yellow clamped to legible luminance on light surface
+        Assert.True(lightSurfaceFromYellow.RelativeLuminance < 0.45);
+    }
 }
 
 public sealed class Phase1WorkspaceAndInputTests

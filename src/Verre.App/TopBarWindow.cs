@@ -87,13 +87,15 @@ public sealed class TopBarWindow : Window
         ShowInTaskbar = false;
         ResizeMode = ResizeMode.NoResize;
         UseLayoutRounding = true;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
 
         _leftZone = new StackPanel
         {
             Orientation = WpfOrientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = WpfHorizontalAlignment.Left,
-            Margin = new Thickness(5, 0, 5, 0)
+            Margin = new Thickness(4, 0, 4, 0)
         };
 
         _centerZone = new StackPanel
@@ -108,7 +110,7 @@ public sealed class TopBarWindow : Window
             Orientation = WpfOrientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = WpfHorizontalAlignment.Right,
-            Margin = new Thickness(5, 0, 5, 0)
+            Margin = new Thickness(4, 0, 4, 0)
         };
 
         _leftIsland = CreateIsland(_leftZone, WpfHorizontalAlignment.Left, out _leftShadow, out _leftGlass, out _leftGrain, out _leftSheen, out _leftRim);
@@ -155,6 +157,13 @@ public sealed class TopBarWindow : Window
 
         SourceInitialized += OnSourceInitialized;
         _settingsStore.SettingsChanged += OnSettingsChanged;
+        AdaptiveThemeManager.ThemeApplied += OnThemeApplied;
+    }
+
+    private void OnThemeApplied(object? sender, EventArgs e)
+    {
+        if (_isClosed) return;
+        Dispatcher.BeginInvoke(() => ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: false));
     }
 
     private static Grid CreateIsland(
@@ -166,7 +175,7 @@ public sealed class TopBarWindow : Window
         out Border sheenLayer,
         out Border rimLayer)
     {
-        // Dedicated pure-rect shadow sibling so text inside the island stays razor-sharp (never blurred by DropShadowEffect!)
+        // Single cached glass + elevation shadow sibling (prevents double-stacked alpha opacity while keeping text razor-sharp)
         shadowLayer = new Border
         {
             IsHitTestVisible = false,
@@ -176,30 +185,35 @@ public sealed class TopBarWindow : Window
                 Color = Colors.Black,
                 Direction = 270,
                 ShadowDepth = 2,
-                BlurRadius = 8,
-                Opacity = 0.18
+                BlurRadius = 10,
+                Opacity = 0.20
             }
         };
         shadowLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
 
-        glassLayer = new Border { IsHitTestVisible = false };
-        glassLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
+        glassLayer = new Border { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
 
         grainLayer = new Border
         {
             IsHitTestVisible = false,
+            Opacity = 0.55,
             Visibility = Visibility.Collapsed
         };
 
         sheenLayer = new Border
         {
+            Height = 1,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(12, 0, 12, 0),
             IsHitTestVisible = false,
             Visibility = Visibility.Collapsed
         };
+        sheenLayer.SetResourceReference(Border.BackgroundProperty, "SpecularTopCatchBrush");
 
         rimLayer = new Border
         {
             BorderThickness = new Thickness(1),
+            SnapsToDevicePixels = true,
             IsHitTestVisible = false
         };
         rimLayer.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
@@ -297,6 +311,7 @@ public sealed class TopBarWindow : Window
                     var slot = new Border
                     {
                         Child = view,
+                        Margin = new Thickness(1, 0, 1, 0),
                         VerticalAlignment = VerticalAlignment.Center,
                         Visibility = IsWidgetSlotVisible(settings, widget.Id) ? Visibility.Visible : Visibility.Collapsed
                     };
@@ -406,8 +421,8 @@ public sealed class TopBarWindow : Window
             _railSheen.Visibility = Visibility.Collapsed;
             _bottomSpecularLine.Visibility = Visibility.Collapsed;
 
-            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _leftZone, enabled: false, 0, heightDip, isLight);
-            ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _rightZone, enabled: false, 0, heightDip, isLight);
+            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _leftZone, enabled: false, 0, heightDip, isLight, bareReadabilityShadow: true);
+            ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _rightZone, enabled: false, 0, heightDip, isLight, bareReadabilityShadow: true);
         }
         else // FrostedRail (authentic macOS real-blur menu bar)
         {
@@ -417,8 +432,8 @@ public sealed class TopBarWindow : Window
             _bottomSpecularLine.Visibility = Visibility.Visible;
             _bottomSpecularLine.VerticalAlignment = VerticalAlignment.Bottom;
 
-            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _leftZone, enabled: false, 0, heightDip, isLight);
-            ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _rightZone, enabled: false, 0, heightDip, isLight);
+            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _leftZone, enabled: false, 0, heightDip, isLight, bareReadabilityShadow: false);
+            ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _rightZone, enabled: false, 0, heightDip, isLight, bareReadabilityShadow: false);
         }
 
         // Only collapse empty island shells AFTER widgets have actually mounted!
@@ -489,7 +504,8 @@ public sealed class TopBarWindow : Window
         bool enabled,
         double cornerRadius,
         double height,
-        bool isLight)
+        bool isLight,
+        bool bareReadabilityShadow = false)
     {
         island.Height = height;
         if (enabled)
@@ -498,18 +514,21 @@ public sealed class TopBarWindow : Window
             shadowLayer.CornerRadius = cr;
             shadowLayer.Visibility = Visibility.Visible;
             if (shadowLayer.Effect is DropShadowEffect fx)
-                fx.Opacity = isLight ? 0.16 : 0.30;
+                fx.Opacity = isLight ? 0.14 : 0.28;
 
-            glassLayer.CornerRadius = cr;
-            glassLayer.Visibility = Visibility.Visible;
+            glassLayer.Visibility = Visibility.Collapsed;
 
-            grainLayer.Visibility = Visibility.Collapsed;
-            sheenLayer.Visibility = Visibility.Collapsed;
+            grainLayer.CornerRadius = cr;
+            grainLayer.Background = GlassNoiseBrush.GetForTheme(isLight);
+            grainLayer.Visibility = Visibility.Visible;
+
+            sheenLayer.Visibility = Visibility.Visible;
 
             rimLayer.CornerRadius = cr;
             rimLayer.Visibility = Visibility.Visible;
 
-            zoneContent.Margin = new Thickness(5, 0, 5, 0);
+            zoneContent.Effect = null;
+            zoneContent.Margin = new Thickness(4, 0, 4, 0);
         }
         else
         {
@@ -519,6 +538,15 @@ public sealed class TopBarWindow : Window
             sheenLayer.Visibility = Visibility.Collapsed;
             rimLayer.Visibility = Visibility.Collapsed;
             zoneContent.Margin = new Thickness(0);
+            zoneContent.Effect = bareReadabilityShadow
+                ? new DropShadowEffect
+                {
+                    Color = isLight ? Colors.White : Colors.Black,
+                    ShadowDepth = 1,
+                    BlurRadius = 6,
+                    Opacity = isLight ? 0.35 : 0.45
+                }
+                : null;
         }
     }
 
@@ -526,6 +554,7 @@ public sealed class TopBarWindow : Window
     {
         _isClosed = true;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
+        AdaptiveThemeManager.ThemeApplied -= OnThemeApplied;
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != 0)
             Win32Interop.UnregisterHotKey(hwnd, HotkeyToggleTaskbarId);

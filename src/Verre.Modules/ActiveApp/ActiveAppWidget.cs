@@ -87,7 +87,7 @@ public sealed class ActiveAppWidget : ITopBarWidget
         _button = new Button
         {
             Content = panel,
-            Padding = new Thickness(7, 3, 7, 3),
+            Padding = new Thickness(8, 0, 8, 0),
             ToolTip = "Active window actions & snapping"
         };
         _button.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
@@ -144,11 +144,8 @@ public sealed class ActiveAppWidget : ITopBarWidget
 
         _flyout?.Close();
         _flyout = new ActiveAppFlyout(_foreground.Current, _foreground, _audio, _workspaces);
-        var screenPt = _button.PointToScreen(new Point(_button.ActualWidth / 2.0, _button.ActualHeight));
-        var source = PresentationSource.FromVisual(_button);
-        double dpiX = source?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
-        double dpiY = source?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
-        _flyout.ShowAnchoredBelow((screenPt.X * dpiX) + 52, (screenPt.Y * dpiY) + 4);
+        var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_button, FlyoutAnchorAlignment.Left);
+        _flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Left);
     }
 
     public void Dispose()
@@ -178,8 +175,8 @@ public sealed class ActiveAppWidget : ITopBarWidget
             {
                 Text = snap.AppName,
                 FontWeight = FontWeights.SemiBold,
-                FontSize = 12.5,
-                Margin = new Thickness(8, 2, 8, 1),
+                FontSize = 13,
+                Margin = new Thickness(8, 2, 8, 2),
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
             header.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
@@ -192,7 +189,7 @@ public sealed class ActiveAppWidget : ITopBarWidget
                 {
                     Text = snap.WindowTitle,
                     FontSize = 11,
-                    Margin = new Thickness(8, 0, 8, 6),
+                    Margin = new Thickness(8, 0, 8, 8),
                     TextTrimming = TextTrimming.CharacterEllipsis
                 };
                 sub.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -200,7 +197,7 @@ public sealed class ActiveAppWidget : ITopBarWidget
             }
 
             // 1-Click Window Snap Bar (Left / Center / Maximize / Right)
-            var snapGrid = new Grid { Margin = new Thickness(4, 2, 4, 6) };
+            var snapGrid = new Grid { Margin = new Thickness(4, 2, 4, 8) };
             (string Icon, string Tip, WindowSnapDirection Dir)[] snaps =
             [
                 (VerreIcons.SnapLeft, "Snap Left Half", WindowSnapDirection.Left),
@@ -252,13 +249,23 @@ public sealed class ActiveAppWidget : ITopBarWidget
                     Content = targetWs.ToString(),
                     Width = 24,
                     Height = 22,
+                    MinHeight = 22,
                     FontSize = 11,
+                    FontWeight = targetWs == curWs ? FontWeights.SemiBold : FontWeights.Normal,
                     Padding = new Thickness(0),
-                    Margin = new Thickness(2, 0, 0, 0),
+                    Margin = new Thickness(4, 0, 0, 0),
                     HorizontalContentAlignment = HorizontalAlignment.Center
                 };
                 wb.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
-                wb.SetResourceReference(Control.BackgroundProperty, targetWs == curWs ? "AccentSoftFill" : "SubtleControlFill");
+                if (targetWs == curWs)
+                {
+                    wb.SetResourceReference(Control.BackgroundProperty, "AccentBrush");
+                    wb.SetResourceReference(Control.ForegroundProperty, "AccentForegroundBrush");
+                }
+                else
+                {
+                    wb.SetResourceReference(Control.BackgroundProperty, "SubtleControlFill");
+                }
                 wb.Click += (_, _) =>
                 {
                     workspaces.MoveWindowToWorkspace(snap.WindowHandle, targetWs, follow: false);
@@ -296,7 +303,7 @@ public sealed class ActiveAppWidget : ITopBarWidget
             }
 
             stack.Children.Add(MakeAction(
-                VerreIcons.ChevronRight,
+                VerreIcons.Minimize,
                 "Minimize",
                 () => { foreground.MinimizeWindow(snap.WindowHandle); AnimateClose(); }));
 
@@ -315,7 +322,12 @@ public sealed class ActiveAppWidget : ITopBarWidget
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            var icon = VerreIcons.Create(iconPath, 12.5, danger ? "StateDangerBrush" : "TextSecondaryBrush");
+            var icon = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = VerreIcons.Create(iconPath, 13, danger ? "StateDangerBrush" : "TextSecondaryBrush")
+            };
             var lbl = new TextBlock { Text = text, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
             lbl.SetResourceReference(TextBlock.ForegroundProperty, danger ? "StateDangerBrush" : "TextPrimaryBrush");
             Grid.SetColumn(lbl, 1);
@@ -323,17 +335,12 @@ public sealed class ActiveAppWidget : ITopBarWidget
             grid.Children.Add(icon);
             grid.Children.Add(lbl);
 
-            var btn = new Button { Content = grid, Padding = new Thickness(8, 6, 8, 6) };
+            var btn = new Button { Content = grid, Padding = new Thickness(8, 6, 8, 6), HorizontalContentAlignment = HorizontalAlignment.Stretch };
             btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
             btn.Click += (_, _) => click();
             return btn;
         }
 
-        private static Border MakeDivider()
-        {
-            var b = new Border { Height = 1, Margin = new Thickness(6, 4, 6, 4) };
-            b.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
-            return b;
-        }
+        private static Border MakeDivider() => VerreUiChrome.MakeHairlineDivider(verticalMargin: 4, horizontalMargin: 8);
     }
 }

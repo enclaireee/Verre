@@ -4,8 +4,6 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shell;
 using Verre.Core.Contracts;
-using Verre.Core.Physics;
-using Verre.DesignSystem.Motion;
 
 namespace Verre.DesignSystem.Controls;
 
@@ -22,8 +20,8 @@ public static class WindowEffectsBridge
 
 /// <summary>
 /// Hardware-accelerated non-layered Tahoe Liquid Rim overlay window (AllowsTransparency=False + WindowChrome
-/// + Windows 11 native DWMWCP_ROUND + Acrylic blur + optical top sheen + 1px directional specular rim
-/// + built-in 120Hz SpringHost entrance/exit scale &amp; slide transforms).
+/// + Windows 11 native DWMWCP_ROUND 8px corners + live-adaptive Acrylic blur + 1px directional specular rim
+/// + subtle top catch-light + built-in 120Hz spring presence transforms).
 /// </summary>
 public abstract class AcrylicGlassWindow : Window
 {
@@ -36,10 +34,11 @@ public abstract class AcrylicGlassWindow : Window
     protected bool ApplyNoActivateStyle { get; init; }
     protected bool ClickThrough { get; init; }
     protected bool HideFromTaskSwitcher { get; init; } = true;
-    protected byte DarkAcrylicAlpha { get; init; } = 212;
-    protected byte LightAcrylicAlpha { get; init; } = 226;
+    protected byte DarkAcrylicAlpha { get; init; } = 216;
+    protected byte LightAcrylicAlpha { get; init; } = 228;
     protected byte DarkVeilAlpha { get; init; } = 74;
-    protected byte LightVeilAlpha { get; init; } = 62;
+    protected byte LightVeilAlpha { get; init; } = 60;
+    // Matches Windows 11 DWMWCP_ROUND exact 8px hardware corner radius
     protected CornerRadius GlassCornerRadius { get; init; } = new(8);
 
     protected AcrylicGlassWindow()
@@ -50,6 +49,9 @@ public abstract class AcrylicGlassWindow : Window
         ShowInTaskbar = false;
         Topmost = true;
         Background = Brushes.Transparent;
+        UseLayoutRounding = true;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
 
         WindowChrome.SetWindowChrome(this, new WindowChrome
         {
@@ -70,17 +72,7 @@ public abstract class AcrylicGlassWindow : Window
             RenderTransformOrigin = new Point(0.5, 0.35)
         };
 
-        // Subtle optical glass sheen along the upper edge
-        var sheen = new Border
-        {
-            Height = 72,
-            VerticalAlignment = VerticalAlignment.Top,
-            CornerRadius = new CornerRadius(8, 8, 0, 0),
-            IsHitTestVisible = false
-        };
-        sheen.SetResourceReference(Border.BackgroundProperty, "OverlaySheenBrush");
-
-        // 1px directional top catch-light reflection
+        // Crisp 1px directional top catch-light (no artificial vertical glare band)
         var topCatch = new Border
         {
             Height = 1,
@@ -91,7 +83,6 @@ public abstract class AcrylicGlassWindow : Window
         topCatch.SetResourceReference(Border.BackgroundProperty, "SpecularTopCatchBrush");
 
         _chromeGrid = new Grid { ClipToBounds = true };
-        _chromeGrid.Children.Add(sheen);
         _chromeGrid.Children.Add(_contentHost);
         _chromeGrid.Children.Add(topCatch);
 
@@ -107,21 +98,18 @@ public abstract class AcrylicGlassWindow : Window
 
         Content = _rimBorder;
         SourceInitialized += OnGlassSourceInitialized;
+        AdaptiveThemeManager.ThemeApplied += OnAdaptiveThemeApplied;
     }
 
     protected void SetGlassContent(UIElement content, Thickness? padding = null)
     {
-        _rimBorder.Padding = padding ?? new Thickness(10);
+        _rimBorder.Padding = padding ?? new Thickness(12);
         _contentHost.Content = content;
     }
 
-    /// <summary>
-    /// Applies a lush 120Hz macOS Tahoe spring entrance/exit transform (scale + vertical glide + opacity)
-    /// driven by progress p in [0..1] (allows slight organic overshoot).
-    /// </summary>
-    protected void ApplySpringPresence(double p, double slideDistanceDip = -10.0, double minScale = 0.968)
+    protected void ApplySpringPresence(double p, double slideDistanceDip = -8.0, double minScale = 0.972)
     {
-        double clamped = Math.Clamp(p, 0.0, 1.05);
+        double clamped = Math.Clamp(p, 0.0, 1.04);
         Opacity = Math.Clamp(clamped, 0.0, 1.0);
         double s = minScale + ((1.0 - minScale) * clamped);
         _contentScale.ScaleX = s;
@@ -141,6 +129,16 @@ public abstract class AcrylicGlassWindow : Window
         RefreshAcrylicBackdrop();
     }
 
+    private void OnAdaptiveThemeApplied(object? sender, EventArgs e)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (IsLoaded)
+                RefreshAcrylicBackdrop();
+        });
+    }
+
     protected void ForceForegroundActivate()
     {
         var hwnd = new WindowInteropHelper(this).Handle;
@@ -155,15 +153,27 @@ public abstract class AcrylicGlassWindow : Window
         if (hwnd == 0 || WindowEffectsBridge.Current is null) return;
 
         bool light = AdaptiveThemeManager.IsCurrentlyLight;
-        if (light)
-            WindowEffectsBridge.Current.EnableAcrylicBlur(hwnd, LightAcrylicAlpha, 240, 244, 250);
-        else
-            WindowEffectsBridge.Current.EnableAcrylicBlur(hwnd, DarkAcrylicAlpha, 14, 17, 24);
+        double opacityFactor = Math.Clamp(AdaptiveThemeManager.CurrentGlassOpacity / 0.78, 0.55, 1.22);
+        Color tint = AdaptiveThemeManager.CurrentGlassTint;
 
-        // Rich obsidian / pearl veil so text and icons stay crisp over any busy wallpaper or window
-        _rimBorder.Background = light
-            ? new SolidColorBrush(Color.FromArgb(LightVeilAlpha, 248, 250, 255))
-            : new SolidColorBrush(Color.FromArgb(DarkVeilAlpha, 10, 13, 20));
+        if (light)
+        {
+            byte acAlpha = (byte)Math.Clamp((int)Math.Round(LightAcrylicAlpha * opacityFactor), 156, 248);
+            byte veilAlpha = (byte)Math.Clamp((int)Math.Round(LightVeilAlpha * opacityFactor), 36, 130);
+            WindowEffectsBridge.Current.EnableAcrylicBlur(hwnd, acAlpha, tint.R, tint.G, tint.B);
+            var brush = new SolidColorBrush(Color.FromArgb(veilAlpha, tint.R, tint.G, tint.B));
+            brush.Freeze();
+            _rimBorder.Background = brush;
+        }
+        else
+        {
+            byte acAlpha = (byte)Math.Clamp((int)Math.Round(DarkAcrylicAlpha * opacityFactor), 144, 246);
+            byte veilAlpha = (byte)Math.Clamp((int)Math.Round(DarkVeilAlpha * opacityFactor), 42, 145);
+            WindowEffectsBridge.Current.EnableAcrylicBlur(hwnd, acAlpha, tint.R, tint.G, tint.B);
+            var brush = new SolidColorBrush(Color.FromArgb(veilAlpha, tint.R, tint.G, tint.B));
+            brush.Freeze();
+            _rimBorder.Background = brush;
+        }
     }
 
     protected void PositionOnCursorMonitor(double widthDip, double heightDip, double verticalBias = 0.44)
@@ -171,8 +181,8 @@ public abstract class AcrylicGlassWindow : Window
         var mon = WindowEffectsBridge.Current?.GetMonitorForCursor();
         if (mon is null)
         {
-            Left = (SystemParameters.PrimaryScreenWidth - widthDip) / 2.0;
-            Top = Math.Max(40, (SystemParameters.PrimaryScreenHeight - heightDip) * verticalBias);
+            Left = Math.Round((SystemParameters.PrimaryScreenWidth - widthDip) / 2.0);
+            Top = Math.Round(Math.Max(40, (SystemParameters.PrimaryScreenHeight - heightDip) * verticalBias));
             return;
         }
 
@@ -182,7 +192,13 @@ public abstract class AcrylicGlassWindow : Window
         double workWidth = mon.WorkAreaPx.Width / scale;
         double workHeight = mon.WorkAreaPx.Height / scale;
 
-        Left = workLeft + Math.Max(8, (workWidth - widthDip) / 2.0);
-        Top = workTop + Math.Max(12, (workHeight - heightDip) * verticalBias);
+        Left = Math.Round(workLeft + Math.Max(8, (workWidth - widthDip) / 2.0));
+        Top = Math.Round(workTop + Math.Max(12, (workHeight - heightDip) * verticalBias));
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        AdaptiveThemeManager.ThemeApplied -= OnAdaptiveThemeApplied;
+        base.OnClosed(e);
     }
 }

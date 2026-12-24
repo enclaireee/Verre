@@ -15,13 +15,14 @@ namespace Verre.Modules.Clipboard;
 
 /// <summary>
 /// Pre-warmed Tahoe Liquid Rim Clipboard History &amp; Quick Snippets manager (Alt+V).
-/// Supports text, code, URLs, file drops, and PNG images with fuzzy search, pinning,
-/// privacy pause toggle, and instant Ctrl+V paste-back into the active window.
+/// Features 120Hz gliding selection pill, intentional hover tracking, auto-scrolling keyboard nav,
+/// unified segmented filter bar, unified VerreIcons, preview quick actions, and true rounded image clipping.
 /// </summary>
 public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 {
-    private const double PopupWidth = 760;
-    private const double PopupHeight = 468;
+    private const double PopupWidth = 768;
+    private const double PopupHeight = 472;
+    private const double RowHeight = 52;
 
     private enum FilterTab { All, Text, Images, Pinned, Snippets }
 
@@ -32,11 +33,15 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 
     private readonly SpringHost _springHost = new();
     private readonly DampedSpring _openSpring = new(0, SpringConfig.SpotlightOpen);
+    private readonly DampedSpring _selectionYSpring = new(0, SpringConfig.SelectionGlide);
+    private readonly TranslateTransform _selectionPillTransform = new(0, 0);
 
     private readonly TextBox _searchBox;
     private readonly TextBlock _placeholder;
     private readonly StackPanel _tabsPanel;
     private readonly Button _pauseBtn;
+    private readonly Border _pauseIconHost;
+    private readonly Border _selectionPill;
     private readonly StackPanel _listPanel;
     private readonly ScrollViewer _listScroller;
     private readonly StackPanel _previewPanel;
@@ -47,6 +52,8 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     private int _selectedIndex;
     private bool _isOpen;
     private bool _prewarmed;
+    private Point _lastMousePos = new(-1, -1);
+    private bool _mouseMovedSinceRender;
 
     public ClipboardHistoryWindow(
         IClipboardHistoryService clipboard,
@@ -59,7 +66,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         _settingsStore = settingsStore;
         _osd = osd;
 
-        DarkAcrylicAlpha = 222;
+        DarkAcrylicAlpha = 224;
         LightAcrylicAlpha = 236;
         GlassCornerRadius = new CornerRadius(8);
         Width = PopupWidth;
@@ -68,30 +75,33 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 
         var root = new Grid();
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(48) }); // search bar
-        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(36) }); // filter pills
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(36) }); // segmented filter bar
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });  // divider
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // split pane
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });  // footer divider
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) }); // footer
 
         // 1. Search header
-        var searchRow = new Grid { Margin = new Thickness(14, 0, 12, 0) };
-        searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+        var searchRow = new Grid { Margin = new Thickness(16, 0, 12, 0) };
+        searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var clipGlyph = new TextBlock { Text = "\uE77F", FontSize = 15, VerticalAlignment = VerticalAlignment.Center };
-        clipGlyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        clipGlyph.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+        var clipIcon = new Border
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = VerreIcons.Create(VerreIcons.Clipboard, 15.5, "AccentBrush")
+        };
 
         var inputHost = new Grid { VerticalAlignment = VerticalAlignment.Center };
         _placeholder = new TextBlock
         {
             Text = "Search clipboard history & snippets…",
-            FontSize = 14.5,
+            FontSize = 15,
             VerticalAlignment = VerticalAlignment.Center,
             IsHitTestVisible = false,
-            Opacity = 0.6
+            Opacity = 0.56
         };
         _placeholder.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
         _placeholder.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -102,7 +112,8 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
-            VerticalContentAlignment = VerticalAlignment.Center
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Padding = new Thickness(0)
         };
         _searchBox.SetResourceReference(TextBox.FontFamilyProperty, "FontDisplay");
         _searchBox.SetResourceReference(TextBox.ForegroundProperty, "TextPrimaryBrush");
@@ -118,8 +129,20 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         Grid.SetColumn(inputHost, 1);
 
         var headerActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        _pauseBtn = MakeMiniIconButton("\uE769", "Pause / Resume Clipboard Capture", TogglePause);
-        var clearBtn = MakeMiniIconButton("\uE74D", "Clear Unpinned History", () =>
+        _pauseIconHost = new Border { Child = VerreIcons.Create(VerreIcons.PauseOutline, 13, "TextSecondaryBrush") };
+        _pauseBtn = new Button
+        {
+            Content = _pauseIconHost,
+            Width = 28,
+            Height = 28,
+            Padding = new Thickness(0),
+            Margin = new Thickness(4, 0, 0, 0),
+            ToolTip = "Pause / Resume Clipboard Capture"
+        };
+        _pauseBtn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
+        _pauseBtn.Click += (_, _) => TogglePause();
+
+        var clearBtn = MakeMiniIconButton(VerreIcons.Trash, "Clear Unpinned History", () =>
         {
             _clipboard.ClearUnpinned();
             RebuildList();
@@ -128,35 +151,62 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         headerActions.Children.Add(clearBtn);
         Grid.SetColumn(headerActions, 2);
 
-        searchRow.Children.Add(clipGlyph);
+        searchRow.Children.Add(clipIcon);
         searchRow.Children.Add(inputHost);
         searchRow.Children.Add(headerActions);
         root.Children.Add(searchRow);
 
-        // 2. Filter Tabs
-        _tabsPanel = new StackPanel
+        // 2. Unified Segmented Filter Track
+        _tabsPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var tabsTrack = new Border
         {
-            Orientation = Orientation.Horizontal,
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(2),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(12, 0, 12, 4)
+            Margin = new Thickness(12, 0, 12, 6),
+            Child = _tabsPanel
         };
-        Grid.SetRow(_tabsPanel, 1);
-        root.Children.Add(_tabsPanel);
+        tabsTrack.SetResourceReference(Border.BackgroundProperty, "GlassCardFill");
+        tabsTrack.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+        Grid.SetRow(tabsTrack, 1);
+        root.Children.Add(tabsTrack);
 
         // 3. Top Divider
-        var topDiv = new Border { Height = 1, Margin = new Thickness(10, 0, 10, 0) };
-        topDiv.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+        var topDiv = VerreUiChrome.MakeHairlineDivider(verticalMargin: 0, horizontalMargin: 12);
         Grid.SetRow(topDiv, 2);
         root.Children.Add(topDiv);
 
-        // 4. Split Pane (Left list + Right Preview)
+        // 4. Split Pane (Left list with 120Hz gliding pill + Right Preview)
         var split = new Grid();
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(332) });
+        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(336) });
         split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1) });
         split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
+        _selectionPill = new Border
+        {
+            Height = RowHeight - 4,
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Top,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(8, 8, 8, 0),
+            IsHitTestVisible = false,
+            SnapsToDevicePixels = true,
+            RenderTransform = _selectionPillTransform,
+            Visibility = Visibility.Collapsed
+        };
+        _selectionPill.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
+        _selectionPill.SetResourceReference(Border.BorderBrushProperty, "AccentBorderBrush");
+
         _listPanel = new StackPanel { Margin = new Thickness(8, 6, 8, 6) };
-        _listScroller = new ScrollViewer { Content = _listPanel };
+
+        var listLayer = new Grid();
+        listLayer.Children.Add(_selectionPill);
+        listLayer.Children.Add(_listPanel);
+
+        _listScroller = new ScrollViewer { Content = listLayer, CanContentScroll = false };
         _listScroller.SetResourceReference(FrameworkElement.StyleProperty, "LiquidThinScrollViewer");
         split.Children.Add(_listScroller);
 
@@ -165,7 +215,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         Grid.SetColumn(vDiv, 1);
         split.Children.Add(vDiv);
 
-        _previewPanel = new StackPanel { Margin = new Thickness(14, 12, 14, 12) };
+        _previewPanel = new StackPanel { Margin = new Thickness(16, 12, 16, 12) };
         var previewScroller = new ScrollViewer { Content = _previewPanel };
         previewScroller.SetResourceReference(FrameworkElement.StyleProperty, "LiquidThinScrollViewer");
         Grid.SetColumn(previewScroller, 2);
@@ -175,12 +225,11 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         root.Children.Add(split);
 
         // 5. Footer
-        var footDiv = new Border { Height = 1, Margin = new Thickness(10, 0, 10, 0) };
-        footDiv.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+        var footDiv = VerreUiChrome.MakeHairlineDivider(verticalMargin: 0, horizontalMargin: 12);
         Grid.SetRow(footDiv, 4);
         root.Children.Add(footDiv);
 
-        var footerGrid = new Grid { Margin = new Thickness(14, 0, 14, 0) };
+        var footerGrid = new Grid { Margin = new Thickness(16, 0, 16, 0) };
         footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -203,6 +252,16 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         SetGlassContent(root, new Thickness(0));
 
         PreviewKeyDown += OnPopupKeyDown;
+        PreviewMouseMove += (_, e) =>
+        {
+            Point pos = e.GetPosition(this);
+            if (_lastMousePos.X >= 0 &&
+                (Math.Abs(pos.X - _lastMousePos.X) > 2 || Math.Abs(pos.Y - _lastMousePos.Y) > 2))
+            {
+                _mouseMovedSinceRender = true;
+            }
+            _lastMousePos = pos;
+        };
         Deactivated += (_, _) => { if (_isOpen) HideSmoothly(); };
         _clipboard.HistoryChanged += (_, _) =>
         {
@@ -242,6 +301,8 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     private void OpenPopup()
     {
         _isOpen = true;
+        _mouseMovedSinceRender = false;
+        _lastMousePos = new Point(-1, -1);
         RefreshAcrylicBackdrop();
         _searchBox.Text = string.Empty;
         _placeholder.Visibility = Visibility.Visible;
@@ -260,15 +321,15 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         Keyboard.Focus(_searchBox);
 
         _openSpring.SnapTo(0);
-        ApplySpringPresence(0, slideDistanceDip: -10, minScale: 0.968);
-        _springHost.Animate(_openSpring, 1.0, p => ApplySpringPresence(p, slideDistanceDip: -10, minScale: 0.968), SpringConfig.SpotlightOpen);
+        ApplySpringPresence(0, slideDistanceDip: -8, minScale: 0.972);
+        _springHost.Animate(_openSpring, 1.0, p => ApplySpringPresence(p, slideDistanceDip: -8, minScale: 0.972), SpringConfig.SpotlightOpen);
     }
 
     private void HideSmoothly()
     {
         if (!_isOpen) return;
         _isOpen = false;
-        _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -6, minScale: 0.975), SpringConfig.SpotlightClose, onCompleted: () =>
+        _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -6, minScale: 0.978), SpringConfig.SpotlightClose, onCompleted: () =>
         {
             if (!_isOpen) Hide();
         });
@@ -277,11 +338,10 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     private void TogglePause()
     {
         _clipboard.IsPaused = !_clipboard.IsPaused;
-        if (_pauseBtn.Content is TextBlock tb)
-        {
-            tb.Text = _clipboard.IsPaused ? "\uE768" : "\uE769";
-            tb.SetResourceReference(TextBlock.ForegroundProperty, _clipboard.IsPaused ? "StateDangerBrush" : "TextSecondaryBrush");
-        }
+        _pauseIconHost.Child = VerreIcons.Create(
+            _clipboard.IsPaused ? VerreIcons.PlayOutline : VerreIcons.PauseOutline,
+            13,
+            _clipboard.IsPaused ? "StateDangerBrush" : "TextSecondaryBrush");
         _osd.Publish(new OsdNotification(
             OsdKind.Toast,
             _clipboard.IsPaused ? "\uE769" : "\uE77F",
@@ -303,17 +363,29 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
                 FontSize = 11.5,
                 FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal
             };
+            lbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
             lbl.SetResourceReference(TextBlock.ForegroundProperty, active ? "TextPrimaryBrush" : "TextSecondaryBrush");
 
             var pill = new Border
             {
                 Padding = new Thickness(10, 4, 10, 4),
-                Margin = new Thickness(0, 0, 6, 0),
-                CornerRadius = new CornerRadius(8),
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1),
+                BorderBrush = Brushes.Transparent,
+                Background = Brushes.Transparent,
                 Cursor = Cursors.Hand,
                 Child = lbl
             };
-            pill.SetResourceReference(Border.BackgroundProperty, active ? "AccentSoftFill" : "SubtleControlFill");
+            if (active)
+            {
+                pill.SetResourceReference(Border.BackgroundProperty, "SurfaceElevatedBrush");
+                pill.SetResourceReference(Border.BorderBrushProperty, "SurfaceElevatedBorderBrush");
+            }
+            else
+            {
+                pill.MouseEnter += (_, _) => pill.SetResourceReference(Border.BackgroundProperty, "HoverPillFill");
+                pill.MouseLeave += (_, _) => pill.Background = Brushes.Transparent;
+            }
             pill.MouseLeftButtonUp += (_, e) =>
             {
                 e.Handled = true;
@@ -330,6 +402,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         string q = (_searchBox.Text ?? string.Empty).Trim();
         _rows.Clear();
         _listPanel.Children.Clear();
+        _mouseMovedSinceRender = false;
 
         if (_activeTab == FilterTab.Snippets)
         {
@@ -367,10 +440,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         _selectedIndex = Math.Clamp(_selectedIndex, 0, Math.Max(0, _rows.Count - 1));
 
         for (int i = 0; i < _rows.Count; i++)
-        {
-            int idx = i;
-            _listPanel.Children.Add(BuildListCard(_rows[i], idx));
-        }
+            _listPanel.Children.Add(BuildListCard(_rows[i], i));
 
         if (_rows.Count == 0)
         {
@@ -380,6 +450,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
                     ? "No snippets found"
                     : "No matching clipboard entries yet · Copy text or images anywhere",
                 FontSize = 12,
+                LineHeight = 18,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(12, 24, 12, 12)
             };
@@ -387,48 +458,50 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
             _listPanel.Children.Add(empty);
         }
 
-        HighlightSelectedAndPreview();
+        HighlightSelectedAndPreview(snapSelection: true);
         UpdateFooter();
     }
 
     private Border BuildListCard(DisplayRow row, int index)
     {
-        var g = new Grid();
+        var g = new Grid { VerticalAlignment = VerticalAlignment.Center };
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        string glyph = row.Snippet is not null ? "\uE943"
+        string iconPath = row.Snippet is not null ? VerreIcons.Code
             : row.Entry!.Kind switch
             {
-                ClipboardContentKind.Image => "\uEB9F",
-                ClipboardContentKind.Url => "\uE774",
-                ClipboardContentKind.Code => "\uE943",
-                ClipboardContentKind.Files => "\uE8B7",
-                _ => "\uE8C8"
+                ClipboardContentKind.Image => VerreIcons.ImageFrame,
+                ClipboardContentKind.Url => VerreIcons.Globe,
+                ClipboardContentKind.Code => VerreIcons.Code,
+                ClipboardContentKind.Files => VerreIcons.Folder,
+                _ => VerreIcons.FileDoc
             };
 
-        var ico = new TextBlock { Text = glyph, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, 2, 0, 0) };
-        ico.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        ico.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        var ico = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = VerreIcons.Create(iconPath, 13.5, "TextSecondaryBrush")
+        };
 
-        var textStack = new StackPanel { Margin = new Thickness(4, 0, 6, 0) };
+        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 8, 0) };
         var title = new TextBlock
         {
-            Text = row.Snippet is not null ? row.Snippet.Title : row.Entry!.PreviewText,
+            Text = (row.Snippet is not null ? row.Snippet.Title : row.Entry!.PreviewText).Replace('\r', ' ').Replace('\n', ' '),
             FontSize = 12,
             FontWeight = FontWeights.Medium,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxHeight = 34,
-            TextWrapping = TextWrapping.Wrap
+            TextTrimming = TextTrimming.CharacterEllipsis
         };
+        title.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
         title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
 
         string subStr = row.Snippet is not null
             ? row.Snippet.Keyword
             : $"{row.Entry!.SourceApp ?? row.Entry.Kind.ToString()} · {FormatAgo(row.Entry.CapturedAtUtc)}";
 
-        var sub = new TextBlock { Text = subStr, FontSize = 10, Margin = new Thickness(0, 2, 0, 0) };
+        var sub = new TextBlock { Text = subStr, FontSize = 10.5, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
         sub.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
 
         textStack.Children.Add(title);
@@ -440,18 +513,20 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 
         if (row.Entry?.IsPinned == true)
         {
-            var pin = new TextBlock { Text = "\uE718", FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center };
-            pin.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-            pin.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+            var pin = new Border
+            {
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = VerreIcons.Create(VerreIcons.Pin, 11, "AccentBrush")
+            };
             Grid.SetColumn(pin, 2);
             g.Children.Add(pin);
         }
 
         var border = new Border
         {
-            CornerRadius = new CornerRadius(9),
-            Padding = new Thickness(8, 7, 8, 7),
-            Margin = new Thickness(0, 1.5, 0, 1.5),
+            Height = RowHeight,
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(8, 4, 10, 4),
             Cursor = Cursors.Hand,
             Background = Brushes.Transparent,
             Child = g
@@ -459,10 +534,10 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 
         border.MouseEnter += (_, _) =>
         {
-            if (_selectedIndex != index)
+            if (_mouseMovedSinceRender && _selectedIndex != index)
             {
                 _selectedIndex = index;
-                HighlightSelectedAndPreview();
+                HighlightSelectedAndPreview(snapSelection: false);
             }
         };
 
@@ -476,26 +551,35 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         return border;
     }
 
-    private void HighlightSelectedAndPreview()
+    private void HighlightSelectedAndPreview(bool snapSelection)
     {
-        for (int i = 0; i < _listPanel.Children.Count; i++)
+        if (_rows.Count == 0 || _selectedIndex < 0 || _selectedIndex >= _rows.Count)
         {
-            if (_listPanel.Children[i] is Border card)
-            {
-                if (i == _selectedIndex) card.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
-                else card.Background = Brushes.Transparent;
-            }
+            _selectionPill.Visibility = Visibility.Collapsed;
+            _previewPanel.Children.Clear();
+            return;
         }
 
-        _previewPanel.Children.Clear();
-        if (_selectedIndex < 0 || _selectedIndex >= _rows.Count)
-            return;
+        _selectionPill.Visibility = Visibility.Visible;
+        double targetY = _selectedIndex * RowHeight;
+        if (snapSelection)
+        {
+            _selectionYSpring.SnapTo(targetY);
+            _selectionPillTransform.Y = targetY;
+        }
+        else
+        {
+            _springHost.Animate(_selectionYSpring, targetY, y => _selectionPillTransform.Y = y, SpringConfig.SelectionGlide);
+        }
 
+        EnsureSelectedRowVisible();
+
+        _previewPanel.Children.Clear();
         var row = _rows[_selectedIndex];
         if (row.Snippet is { } snip)
         {
             string expanded = _snippets.ExpandTokens(snip.Content);
-            AddPreviewHeader(snip.Title, $"Keyword: {snip.Keyword} · Tokens auto-expand on paste");
+            AddPreviewHeader(snip.Title, $"Keyword: {snip.Keyword} · Tokens auto-expand", null);
             AddPreviewText(expanded, monospace: true);
             return;
         }
@@ -503,7 +587,8 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         var entry = row.Entry!;
         AddPreviewHeader(
             entry.SourceApp ?? entry.Kind.ToString(),
-            $"{entry.Kind} · {entry.CapturedAtUtc.ToLocalTime():ddd, MMM d · HH:mm:ss}" + (entry.IsPinned ? " · Pinned" : ""));
+            $"{entry.Kind} · {entry.CapturedAtUtc.ToLocalTime():ddd, MMM d · HH:mm:ss}" + (entry.IsPinned ? " · Pinned" : ""),
+            entry);
 
         if (entry.Kind == ClipboardContentKind.Image && !string.IsNullOrEmpty(entry.ImagePath) && File.Exists(entry.ImagePath))
         {
@@ -512,10 +597,21 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
                 var bmp = BitmapHelper.FromBytes(File.ReadAllBytes(entry.ImagePath), decodePixelWidth: 520);
                 if (bmp is not null)
                 {
-                    var img = new Image { Source = bmp, MaxHeight = 250, Stretch = Stretch.Uniform };
+                    var img = new Image { Source = bmp, MaxHeight = 248, Stretch = Stretch.Uniform };
                     RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-                    var frame = new Border { CornerRadius = new CornerRadius(10), ClipToBounds = true, Child = img };
+                    var frame = new Border { CornerRadius = new CornerRadius(6), Child = img };
+                    VerreUiChrome.AttachRoundedClip(frame, 6);
                     _previewPanel.Children.Add(frame);
+
+                    var dims = new TextBlock
+                    {
+                        Text = $"{bmp.PixelWidth} × {bmp.PixelHeight} px",
+                        FontSize = 11,
+                        Margin = new Thickness(0, 8, 0, 0)
+                    };
+                    dims.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+                    Typography.SetNumeralAlignment(dims, FontNumeralAlignment.Tabular);
+                    _previewPanel.Children.Add(dims);
                 }
             }
             catch { }
@@ -526,7 +622,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
             var stats = new TextBlock
             {
                 Text = $"{entry.FullText.Length} chars · {entry.FullText.Split('\n').Length} line(s)",
-                FontSize = 10.5,
+                FontSize = 11,
                 Margin = new Thickness(0, 10, 0, 0)
             };
             stats.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -535,21 +631,59 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         }
     }
 
-    private void AddPreviewHeader(string title, string subtitle)
+    private void EnsureSelectedRowVisible()
     {
-        var t = new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.SemiBold };
+        if (_rows.Count == 0) return;
+
+        double rowTop = _selectedIndex * RowHeight;
+        double rowBottom = rowTop + RowHeight + 12;
+        double viewTop = _listScroller.VerticalOffset;
+        double viewHeight = _listScroller.ViewportHeight > 0 ? _listScroller.ViewportHeight : 330;
+        double viewBottom = viewTop + viewHeight;
+
+        if (rowTop < viewTop)
+            _listScroller.ScrollToVerticalOffset(rowTop);
+        else if (rowBottom > viewBottom)
+            _listScroller.ScrollToVerticalOffset(Math.Max(0, rowBottom - viewHeight));
+    }
+
+    private void AddPreviewHeader(string title, string subtitle, ClipboardEntry? entry)
+    {
+        var headerGrid = new Grid();
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var left = new StackPanel();
+        var t = new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
         t.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
         t.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
 
-        var s = new TextBlock { Text = subtitle, FontSize = 11, Margin = new Thickness(0, 2, 0, 10) };
+        var s = new TextBlock { Text = subtitle, FontSize = 11, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
         s.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        left.Children.Add(t);
+        left.Children.Add(s);
+        headerGrid.Children.Add(left);
 
-        var div = new Border { Height = 1, Margin = new Thickness(0, 0, 0, 10) };
-        div.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
+        if (entry is not null)
+        {
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(8, 0, 0, 0) };
+            actions.Children.Add(MakeMiniIconButton(VerreIcons.Copy, "Paste (Enter)", () => PasteSelected(plainText: false)));
+            actions.Children.Add(MakeMiniIconButton(entry.IsPinned ? VerreIcons.Unpin : VerreIcons.Pin, entry.IsPinned ? "Unpin (Ctrl+P)" : "Pin (Ctrl+P)", () =>
+            {
+                _clipboard.TogglePin(entry.Id);
+                RebuildList();
+            }));
+            actions.Children.Add(MakeMiniIconButton(VerreIcons.Trash, "Remove (Del)", () =>
+            {
+                _clipboard.DeleteEntry(entry.Id);
+                RebuildList();
+            }, danger: true));
+            Grid.SetColumn(actions, 1);
+            headerGrid.Children.Add(actions);
+        }
 
-        _previewPanel.Children.Add(t);
-        _previewPanel.Children.Add(s);
-        _previewPanel.Children.Add(div);
+        _previewPanel.Children.Add(headerGrid);
+        _previewPanel.Children.Add(VerreUiChrome.MakeHairlineDivider(verticalMargin: 10));
     }
 
     private void AddPreviewText(string text, bool monospace)
@@ -558,15 +692,29 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         {
             Text = text.Length > 4000 ? text[..4000] + "\n…" : text,
             FontSize = monospace ? 11.5 : 12.5,
+            LineHeight = monospace ? 18 : 19,
             TextWrapping = TextWrapping.Wrap
         };
-        if (monospace)
-            tb.FontFamily = new FontFamily("Cascadia Code, Consolas, Segoe UI");
-        else
-            tb.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-
+        tb.SetResourceReference(TextBlock.FontFamilyProperty, monospace ? "FontMono" : "FontPrimary");
         tb.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
-        _previewPanel.Children.Add(tb);
+
+        if (monospace)
+        {
+            var codeBox = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 8, 10, 8),
+                BorderThickness = new Thickness(1),
+                Child = tb
+            };
+            codeBox.SetResourceReference(Border.BackgroundProperty, "GlassCardFill");
+            codeBox.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+            _previewPanel.Children.Add(codeBox);
+        }
+        else
+        {
+            _previewPanel.Children.Add(tb);
+        }
     }
 
     private void OnPopupKeyDown(object sender, KeyEventArgs e)
@@ -589,13 +737,13 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         {
             e.Handled = true;
             _selectedIndex = (_selectedIndex + 1) % _rows.Count;
-            HighlightSelectedAndPreview();
+            HighlightSelectedAndPreview(snapSelection: false);
         }
         else if (e.Key == Key.Up && _rows.Count > 0)
         {
             e.Handled = true;
             _selectedIndex = (_selectedIndex - 1 + _rows.Count) % _rows.Count;
-            HighlightSelectedAndPreview();
+            HighlightSelectedAndPreview(snapSelection: false);
         }
         else if (e.Key == Key.Enter && _rows.Count > 0)
         {
@@ -641,15 +789,11 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         _footerInfo.Text = $"{status}{_rows.Count} item{(_rows.Count == 1 ? "" : "s")}";
     }
 
-    private static Button MakeMiniIconButton(string glyph, string tooltip, Action click)
+    private static Button MakeMiniIconButton(string iconPath, string tooltip, Action click, bool danger = false)
     {
-        var tb = new TextBlock { Text = glyph, FontSize = 12.5 };
-        tb.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        tb.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-
         var btn = new Button
         {
-            Content = tb,
+            Content = VerreIcons.Create(iconPath, 13, danger ? "StateDangerBrush" : "TextSecondaryBrush"),
             Width = 28,
             Height = 28,
             Padding = new Thickness(0),

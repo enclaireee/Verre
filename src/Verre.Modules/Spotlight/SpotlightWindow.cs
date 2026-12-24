@@ -5,6 +5,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Verre.Core.Config;
@@ -49,7 +50,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     private readonly TranslateTransform _selectionPillTransform = new(0, 0);
     private readonly TranslateTransform _actionPanelTransform = new(0, 8);
 
-    private readonly TextBlock _searchIcon;
+    private readonly Border _searchIconHost;
     private readonly TextBox _queryBox;
     private readonly TextBlock _placeholderText;
     private readonly TextBlock _scopePillText;
@@ -88,6 +89,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     private CancellationTokenSource? _asyncSearchCts;
     private Point _lastMousePos = new(-1, -1);
     private bool _mouseMovedSinceRender;
+    private string _lastFooterHintSig = string.Empty;
 
     public SpotlightWindow(
         SpotlightSearchCoordinator coordinator,
@@ -116,20 +118,17 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // footer
 
         // 1. Minimalist Search Bar
-        var searchRow = new Grid { Margin = new Thickness(18, 0, 16, 0) };
+        var searchRow = new Grid { Margin = new Thickness(16, 0, 16, 0) };
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        _searchIcon = new TextBlock
+        _searchIconHost = new Border
         {
-            Text = "\uE721",
-            FontSize = 15,
             VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Left
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = VerreIcons.Create(VerreIcons.Search, 16, "TextMutedBrush", strokeThickness: 1.75)
         };
-        _searchIcon.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        _searchIcon.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
 
         var inputHost = new Grid { VerticalAlignment = VerticalAlignment.Center };
 
@@ -185,13 +184,13 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         _scopePill.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
         Grid.SetColumn(_scopePill, 2);
 
-        searchRow.Children.Add(_searchIcon);
+        searchRow.Children.Add(_searchIconHost);
         searchRow.Children.Add(inputHost);
         searchRow.Children.Add(_scopePill);
         rootGrid.Children.Add(searchRow);
 
         // 2. Results Divider
-        _resultsDivider = new Border { Height = 1, Margin = new Thickness(14, 0, 14, 0), Visibility = Visibility.Collapsed };
+        _resultsDivider = new Border { Height = 1, Margin = new Thickness(12, 0, 12, 0), Visibility = Visibility.Collapsed };
         _resultsDivider.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
         Grid.SetRow(_resultsDivider, 1);
         rootGrid.Children.Add(_resultsDivider);
@@ -203,16 +202,17 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         _previewColumn = new ColumnDefinition { Width = new GridLength(0) };
         _bodyGrid.ColumnDefinitions.Add(_previewColumn);
 
-        // 120Hz gliding selection capsule inside the scroll content so it stays aligned while scrolling
+        // 120Hz gliding concentric selection capsule (6px inner radius inside 8px DWM window, crisp 1px rim)
         _selectionPill = new Border
         {
             Height = RowHeight - 4,
-            CornerRadius = new CornerRadius(8),
-            BorderThickness = new Thickness(0.75),
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
             VerticalAlignment = VerticalAlignment.Top,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Margin = new Thickness(8, 8, 8, 0),
             IsHitTestVisible = false,
+            SnapsToDevicePixels = true,
             RenderTransform = _selectionPillTransform,
             Visibility = Visibility.Collapsed
         };
@@ -263,21 +263,30 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         Grid.SetColumn(_previewScroller, 2);
         _bodyGrid.Children.Add(_previewScroller);
 
-        // Action Panel overlay floating at bottom-right inside body
-        _actionListPanel = new StackPanel { MinWidth = 236 };
+        // Action Panel overlay floating cleanly with elevation shadow at bottom-right inside body
+        _actionListPanel = new StackPanel { MinWidth = 240 };
         _actionPanelOverlay = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 10, 8),
-            Padding = new Thickness(5),
-            CornerRadius = new CornerRadius(10),
+            Margin = new Thickness(0, 0, 12, 8),
+            Padding = new Thickness(4),
+            CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
             Visibility = Visibility.Collapsed,
+            SnapsToDevicePixels = true,
             RenderTransform = _actionPanelTransform,
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                Direction = 270,
+                ShadowDepth = 4,
+                BlurRadius = 18,
+                Opacity = 0.38
+            },
             Child = _actionListPanel
         };
-        _actionPanelOverlay.SetResourceReference(Border.BackgroundProperty, "GlassFlyoutFill");
+        _actionPanelOverlay.SetResourceReference(Border.BackgroundProperty, "ContextMenuFill");
         _actionPanelOverlay.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
         Grid.SetColumnSpan(_actionPanelOverlay, 3);
         _bodyGrid.Children.Add(_actionPanelOverlay);
@@ -286,7 +295,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         rootGrid.Children.Add(_bodyGrid);
 
         // 4. Ultra-minimal Footer (only visible when results are shown)
-        _footerDivider = new Border { Height = 1, Margin = new Thickness(14, 0, 14, 0), Visibility = Visibility.Collapsed };
+        _footerDivider = new Border { Height = 1, Margin = new Thickness(12, 0, 12, 0), Visibility = Visibility.Collapsed };
         _footerDivider.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
         Grid.SetRow(_footerDivider, 3);
         rootGrid.Children.Add(_footerDivider);
@@ -300,7 +309,14 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         _footerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         _footerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        _footerStatus = new TextBlock { FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Opacity = 0.78 };
+        _footerStatus = new TextBlock
+        {
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, 0, 12, 0),
+            Opacity = 0.80
+        };
         _footerStatus.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
         _footerStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
 
@@ -427,7 +443,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
         _appliedQuery = string.Empty;
         _placeholderText.Visibility = Visibility.Visible;
-        _searchIcon.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        _searchIconHost.Child = VerreIcons.Create(VerreIcons.Search, 16, "TextMutedBrush", strokeThickness: 1.75);
         _scopePill.Visibility = Visibility.Collapsed;
         _actionPanelOverlay.Visibility = Visibility.Collapsed;
 
@@ -517,7 +533,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         bool isEmpty = string.IsNullOrEmpty(text);
 
         _placeholderText.Visibility = isEmpty ? Visibility.Visible : Visibility.Collapsed;
-        _searchIcon.SetResourceReference(TextBlock.ForegroundProperty, isEmpty ? "TextMutedBrush" : "AccentBrush");
+        _searchIconHost.Child = VerreIcons.Create(VerreIcons.Search, 16, isEmpty ? "TextMutedBrush" : "AccentBrush", strokeThickness: 1.75);
 
         if (_isActionPanelOpen)
             CloseActionPanel();
@@ -760,7 +776,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         var container = new Border
         {
             Height = RowHeight,
-            CornerRadius = new CornerRadius(8),
+            CornerRadius = new CornerRadius(6),
             Padding = new Thickness(8, 2, 12, 2),
             Cursor = Cursors.Hand,
             Background = Brushes.Transparent,
@@ -797,7 +813,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
                 Height = 18,
                 CornerRadius = new CornerRadius(5),
                 Background = new SolidColorBrush(swatchColor),
-                BorderThickness = new Thickness(0.75),
+                BorderThickness = new Thickness(1),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -805,25 +821,17 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             return swatch;
         }
 
-        var glyph = new TextBlock
-        {
-            Text = item.IconGlyph ?? "\uE721",
-            FontSize = 14.5,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        glyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        glyph.SetResourceReference(TextBlock.ForegroundProperty,
-            item.Kind is SpotlightItemKind.Calculator or SpotlightItemKind.UnitConversion or SpotlightItemKind.Currency
-                ? "AccentBrush"
-                : "TextSecondaryBrush");
+        string iconBrushKey = item.Kind is SpotlightItemKind.Calculator or SpotlightItemKind.UnitConversion or SpotlightItemKind.Currency
+            ? "AccentBrush"
+            : "TextSecondaryBrush";
+        var vectorIcon = VerreIcons.Create(VerreIcons.FromLegacyGlyph(item.IconGlyph), 15, iconBrushKey);
 
         if (string.IsNullOrWhiteSpace(item.IconSourcePath))
-            return glyph;
+            return vectorIcon;
 
         string iconPath = item.IconSourcePath;
         if (_iconCache.TryGetValue(iconPath, out var cached))
-            return cached is not null ? MakeCrispIconImage(cached) : glyph;
+            return cached is not null ? MakeCrispIconImage(cached) : vectorIcon;
 
         // Async off-UI-thread extraction so SHGetFileInfo never stalls 120Hz typing
         var host = new Grid
@@ -833,7 +841,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
-        host.Children.Add(glyph);
+        host.Children.Add(vectorIcon);
 
         long expectedGen = Volatile.Read(ref _searchGeneration);
         _ = Task.Run(() =>
@@ -971,11 +979,12 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         if (hasPreview)
             hints.Add(("Ctrl+P", isPreviewOpen ? "Hide" : "Preview"));
 
-        _footerBar.Children.Remove(_footerHints);
-        var updated = VerreUiChrome.MakeKeycapLegend(hints.ToArray());
-        Grid.SetColumn(updated, 1);
+        string hintSig = string.Join("|", hints.Select(h => $"{h.Key}:{h.Label}"));
+        if (string.Equals(hintSig, _lastFooterHintSig, StringComparison.Ordinal))
+            return;
+        _lastFooterHintSig = hintSig;
 
-        // Replace hints inline
+        var updated = VerreUiChrome.MakeKeycapLegend(hints.ToArray());
         _footerHints.Children.Clear();
         while (updated.Children.Count > 0)
         {
@@ -983,7 +992,6 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             updated.Children.RemoveAt(0);
             _footerHints.Children.Add(child);
         }
-        _footerBar.Children.Add(_footerHints);
     }
 
     private void SetPreviewVisible(bool visible, SpotlightResult? selected)
@@ -1136,11 +1144,11 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
                 RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
                 var imgFrame = new Border
                 {
-                    CornerRadius = new CornerRadius(7),
-                    ClipToBounds = true,
-                    Margin = new Thickness(0, 0, 0, 10),
+                    CornerRadius = new CornerRadius(6),
+                    Margin = new Thickness(0, 0, 0, 12),
                     Child = img
                 };
+                VerreUiChrome.AttachRoundedClip(imgFrame, 6);
                 _previewContent.Children.Add(imgFrame);
             }
         }
@@ -1174,11 +1182,12 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             var body = new TextBlock
             {
                 Text = preview.BodyText.Length > 650 ? preview.BodyText[..650] + "…" : preview.BodyText,
-                FontSize = 11,
-                FontFamily = new FontFamily("Cascadia Code, Consolas, Segoe UI"),
+                FontSize = 11.5,
+                LineHeight = 17,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 4, 0, 10)
             };
+            body.SetResourceReference(TextBlock.FontFamilyProperty, "FontMono");
             body.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
             _previewContent.Children.Add(body);
         }
@@ -1396,9 +1405,12 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var ico = new TextBlock { Text = act.IconGlyph, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
-            ico.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-            ico.SetResourceReference(TextBlock.ForegroundProperty, act.IsDanger ? "StateDangerBrush" : "TextSecondaryBrush");
+            var ico = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = VerreIcons.Create(VerreIcons.FromLegacyGlyph(act.IconGlyph), 12.5, act.IsDanger ? "StateDangerBrush" : "TextSecondaryBrush")
+            };
 
             var lbl = new TextBlock { Text = act.Label, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
             lbl.SetResourceReference(TextBlock.ForegroundProperty, act.IsDanger ? "StateDangerBrush" : "TextPrimaryBrush");
@@ -1409,7 +1421,8 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
             if (!string.IsNullOrWhiteSpace(act.ShortcutHint))
             {
-                var hint = new TextBlock { Text = act.ShortcutHint, FontSize = 10, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                var hint = new TextBlock { Text = act.ShortcutHint, FontSize = 10.5, Margin = new Thickness(12, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+                hint.SetResourceReference(TextBlock.FontFamilyProperty, "FontMono");
                 hint.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
                 Grid.SetColumn(hint, 2);
                 g.Children.Add(hint);
@@ -1417,8 +1430,8 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
             var b = new Border
             {
-                CornerRadius = new CornerRadius(7),
-                Padding = new Thickness(6, 5, 6, 5),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(6, 6, 6, 6),
                 Cursor = Cursors.Hand,
                 Child = g
             };

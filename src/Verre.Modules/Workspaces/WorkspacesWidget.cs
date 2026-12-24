@@ -4,6 +4,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using Verre.Core.Contracts;
+using Verre.DesignSystem.Controls;
 
 namespace Verre.Modules.Workspaces;
 
@@ -35,7 +36,8 @@ public sealed class WorkspacesWidget : ITopBarWidget
         _container = new Border
         {
             Background = Brushes.Transparent,
-            Padding = new Thickness(4, 2, 4, 2),
+            Padding = new Thickness(4, 0, 4, 0),
+            Height = 24,
             Cursor = Cursors.Hand,
             ToolTip = "Alt+1..9 switch · Alt+Shift+1..9 move · Alt+T auto-tile · Scroll to cycle",
             Child = _strip
@@ -117,28 +119,26 @@ public sealed class WorkspacesWidget : ITopBarWidget
 
             if (ws.IsAutoTiling)
             {
-                var tileGlyph = new TextBlock
+                var tileIcon = new Border
                 {
-                    Text = "\uE80A", // Grid/tile glyph
-                    FontSize = 9,
-                    Margin = new Thickness(4, 0.5, 0, 0),
+                    Margin = new Thickness(4, 0, 0, 0),
                     VerticalAlignment = VerticalAlignment.Center,
-                    Opacity = ws.IsActive ? 0.95 : 0.65
+                    Opacity = ws.IsActive ? 0.95 : 0.65,
+                    Child = VerreIcons.Create(VerreIcons.LayoutGrid, 9.5, "AccentBrush")
                 };
-                tileGlyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-                tileGlyph.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
-                inner.Children.Add(tileGlyph);
+                inner.Children.Add(tileIcon);
             }
 
             var pill = new Border
             {
-                MinWidth = ws.IsActive ? 22 : 18,
-                Height = 19,
-                Padding = new Thickness(ws.IsActive ? 7 : 5, 0, ws.IsActive ? 7 : 5, 0),
+                MinWidth = ws.IsActive ? 22 : 20,
+                Height = 20,
+                Padding = new Thickness(ws.IsActive ? 8 : 6, 0, ws.IsActive ? 8 : 6, 0),
                 Margin = new Thickness(1, 0, 1, 0),
-                CornerRadius = new CornerRadius(5),
-                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(ws.IsActive ? 1 : 0),
                 VerticalAlignment = VerticalAlignment.Center,
+                SnapsToDevicePixels = true,
                 Child = inner,
                 ToolTip = ws.IsAutoTiling
                     ? $"Workspace {ws.Index} ({ws.WindowCount} win · Auto-Tile)"
@@ -148,20 +148,29 @@ public sealed class WorkspacesWidget : ITopBarWidget
             if (ws.IsActive)
             {
                 pill.SetResourceReference(Border.BackgroundProperty, "HoverPillFill");
+                pill.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
             }
             else
             {
                 pill.Background = Brushes.Transparent;
-                pill.Opacity = 0.65;
+                pill.Opacity = 0.62;
             }
 
             pill.MouseEnter += (_, _) =>
             {
-                if (!ws.IsActive) pill.Opacity = 1.0;
+                if (!ws.IsActive)
+                {
+                    pill.Opacity = 1.0;
+                    pill.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+                }
             };
             pill.MouseLeave += (_, _) =>
             {
-                if (!ws.IsActive) pill.Opacity = 0.72;
+                if (!ws.IsActive)
+                {
+                    pill.Opacity = 0.62;
+                    pill.Background = Brushes.Transparent;
+                }
             };
             pill.MouseLeftButtonUp += (_, e) =>
             {

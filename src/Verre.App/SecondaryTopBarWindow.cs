@@ -68,17 +68,32 @@ public sealed class SecondaryTopBarWindow : Window
         ShowInTaskbar = false;
         ResizeMode = ResizeMode.NoResize;
         UseLayoutRounding = true;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
 
         _wsLabel = new TextBlock
         {
-            Text = $"WS {workspaces.ActiveWorkspace}",
-            FontSize = 11.5,
+            Text = $"{workspaces.ActiveWorkspace}",
+            FontSize = 11,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Left
+            HorizontalAlignment = HorizontalAlignment.Center
         };
         _wsLabel.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        _wsLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        _wsLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+        Typography.SetNumeralAlignment(_wsLabel, FontNumeralAlignment.Tabular);
+
+        var wsPill = new Border
+        {
+            MinWidth = 22,
+            Height = 20,
+            Padding = new Thickness(7, 0, 7, 0),
+            CornerRadius = new CornerRadius(6),
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = _wsLabel
+        };
+        wsPill.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
 
         _clockLabel = new TextBlock
         {
@@ -91,7 +106,7 @@ public sealed class SecondaryTopBarWindow : Window
         _clockLabel.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
         Typography.SetNumeralAlignment(_clockLabel, FontNumeralAlignment.Tabular);
 
-        _leftIsland = CreateIsland(_wsLabel, HorizontalAlignment.Left, out _leftShadow, out _leftGlass, out _leftGrain, out _leftSheen, out _leftRim);
+        _leftIsland = CreateIsland(wsPill, HorizontalAlignment.Left, out _leftShadow, out _leftGlass, out _leftGrain, out _leftSheen, out _leftRim);
         _rightIsland = CreateIsland(_clockLabel, HorizontalAlignment.Right, out _rightShadow, out _rightGlass, out _rightGrain, out _rightSheen, out _rightRim);
 
         _layoutGrid = new Grid { VerticalAlignment = VerticalAlignment.Top };
@@ -138,10 +153,17 @@ public sealed class SecondaryTopBarWindow : Window
         };
 
         _workspaces.WorkspaceChanged += OnWorkspaceChanged;
+        AdaptiveThemeManager.ThemeApplied += OnThemeApplied;
         _clockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _clockTimer.Tick += (_, _) => UpdateClock();
         UpdateClock();
         _clockTimer.Start();
+    }
+
+    private void OnThemeApplied(object? sender, EventArgs e)
+    {
+        if (_isClosed) return;
+        Dispatcher.BeginInvoke(() => ApplySettings(forceBlurUpdate: false));
     }
 
     public void ApplySettings(bool forceBlurUpdate = false)
@@ -177,7 +199,7 @@ public sealed class SecondaryTopBarWindow : Window
             _railSheen.Visibility = Visibility.Collapsed;
             _bottomSpecularLine.Visibility = Visibility.Collapsed;
 
-            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _wsLabel, enabled: true, islandCr, barH - 2, isLight);
+            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, (FrameworkElement)_leftIsland.Children[^1], enabled: true, islandCr, barH - 2, isLight);
             ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _clockLabel, enabled: true, islandCr, barH - 2, isLight);
         }
         else if (isBare)
@@ -186,7 +208,7 @@ public sealed class SecondaryTopBarWindow : Window
             _railSheen.Visibility = Visibility.Collapsed;
             _bottomSpecularLine.Visibility = Visibility.Collapsed;
 
-            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _wsLabel, enabled: false, 0, barH, isLight);
+            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, (FrameworkElement)_leftIsland.Children[^1], enabled: false, 0, barH, isLight);
             ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _clockLabel, enabled: false, 0, barH, isLight);
         }
         else
@@ -196,7 +218,7 @@ public sealed class SecondaryTopBarWindow : Window
             _railSheen.Visibility = Visibility.Collapsed;
             _bottomSpecularLine.Visibility = Visibility.Visible;
 
-            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, _wsLabel, enabled: false, 0, barH, isLight);
+            ApplyIslandChrome(_leftIsland, _leftShadow, _leftGlass, _leftGrain, _leftSheen, _leftRim, (FrameworkElement)_leftIsland.Children[^1], enabled: false, 0, barH, isLight);
             ApplyIslandChrome(_rightIsland, _rightShadow, _rightGlass, _rightGrain, _rightSheen, _rightRim, _clockLabel, enabled: false, 0, barH, isLight);
         }
 
@@ -239,28 +261,35 @@ public sealed class SecondaryTopBarWindow : Window
             {
                 Color = Colors.Black,
                 Direction = 270,
-                ShadowDepth = 2.5,
-                BlurRadius = 11,
-                Opacity = 0.28
+                ShadowDepth = 2,
+                BlurRadius = 10,
+                Opacity = 0.20
             }
         };
         shadowLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
 
-        glassLayer = new Border { IsHitTestVisible = false };
-        glassLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
+        glassLayer = new Border { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
 
         grainLayer = new Border
         {
             IsHitTestVisible = false,
+            Opacity = 0.55,
             Background = GlassNoiseBrush.GetForTheme(AdaptiveThemeManager.IsCurrentlyLight)
         };
 
-        sheenLayer = new Border { IsHitTestVisible = false };
-        sheenLayer.SetResourceReference(Border.BackgroundProperty, "TopBarSheenBrush");
+        sheenLayer = new Border
+        {
+            Height = 1,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(12, 0, 12, 0),
+            IsHitTestVisible = false
+        };
+        sheenLayer.SetResourceReference(Border.BackgroundProperty, "SpecularTopCatchBrush");
 
         rimLayer = new Border
         {
             BorderThickness = new Thickness(1),
+            SnapsToDevicePixels = true,
             IsHitTestVisible = false
         };
         rimLayer.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
@@ -286,7 +315,7 @@ public sealed class SecondaryTopBarWindow : Window
         Border grainLayer,
         Border sheenLayer,
         Border rimLayer,
-        TextBlock label,
+        FrameworkElement content,
         bool enabled,
         double cornerRadius,
         double height,
@@ -299,15 +328,15 @@ public sealed class SecondaryTopBarWindow : Window
             shadowLayer.CornerRadius = cr;
             shadowLayer.Visibility = Visibility.Visible;
             if (shadowLayer.Effect is DropShadowEffect fx)
-                fx.Opacity = isLight ? 0.16 : 0.30;
+                fx.Opacity = isLight ? 0.14 : 0.28;
 
-            glassLayer.CornerRadius = cr;
-            glassLayer.Visibility = Visibility.Visible;
-            grainLayer.Visibility = Visibility.Collapsed;
-            sheenLayer.Visibility = Visibility.Collapsed;
+            glassLayer.Visibility = Visibility.Collapsed;
+            grainLayer.CornerRadius = cr;
+            grainLayer.Visibility = Visibility.Visible;
+            sheenLayer.Visibility = Visibility.Visible;
             rimLayer.CornerRadius = cr;
             rimLayer.Visibility = Visibility.Visible;
-            label.Margin = new Thickness(10, 0, 10, 0);
+            content.Margin = new Thickness(8, 0, 8, 0);
         }
         else
         {
@@ -316,7 +345,7 @@ public sealed class SecondaryTopBarWindow : Window
             grainLayer.Visibility = Visibility.Collapsed;
             sheenLayer.Visibility = Visibility.Collapsed;
             rimLayer.Visibility = Visibility.Collapsed;
-            label.Margin = new Thickness(0);
+            content.Margin = new Thickness(0);
         }
     }
 
@@ -324,7 +353,7 @@ public sealed class SecondaryTopBarWindow : Window
         Dispatcher.BeginInvoke(() =>
         {
             if (!_isClosed)
-                _wsLabel.Text = $"WS {snap.ActiveWorkspace}";
+                _wsLabel.Text = $"{snap.ActiveWorkspace}";
         });
 
     private void UpdateClock()
@@ -341,6 +370,7 @@ public sealed class SecondaryTopBarWindow : Window
         _isClosed = true;
         _clockTimer.Stop();
         _workspaces.WorkspaceChanged -= OnWorkspaceChanged;
+        AdaptiveThemeManager.ThemeApplied -= OnThemeApplied;
         base.OnClosed(e);
     }
 }

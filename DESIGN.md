@@ -6,26 +6,26 @@
 Per Impeccable's Operate discipline, the visual world supplies only these four pillars:
 
 1. **Typography**
-   - Primary UI: `Segoe UI Variable Text` (12px bar items, 13px flyout controls, 11px captions/metadata).
-   - Display/Headings: `Segoe UI Variable Display` (14–16px track titles, flyout headers, SemiBold).
-   - Numerals: `Typography.NumeralAlignment="Tabular"` enforced on clock, volume %, brightness %, track timestamps.
-   - Icons: `Segoe Fluent Icons` (13–15px) and single-weight vector `Path` geometry. Never use emoji as UI icons.
+   - Primary UI: `Segoe UI Variable Text` (5-step hierarchy: `11px` captions/keycaps, `12px` bar/row items, `13px` setting titles & body with `17–20px` line height, `16–18px` headings, `24–32px` live clock/timer display).
+   - Display/Headings: `Segoe UI Variable Display` (SemiBold).
+   - Monospace: `FontMono` (`Cascadia Code, Cascadia Mono, Consolas`) for shortcuts, paths, code previews, and color hex readouts.
+   - Numerals: `Typography.NumeralAlignment="Tabular"` enforced on clock, volume %, brightness %, telemetry, and timestamps.
+   - Icons: Unified `VerreIcons` 24×24 rounded-stroke (`1.65px`) vector `Path` geometry across EVERY window. Never mix legacy font glyphs or emoji as UI icons.
 
-2. **Adaptive Palette & Liquid Rim Material**
-   - **Adaptive Glass Ground:** Sampled from desktop wallpaper luminance and dominant hue (muted saturation, high legibility). Dark wallpapers → smoked obsidian tint (`#C8111318`); light wallpapers → frosted pearl tint (`#CCECEEF2`) with automatic foreground ink inversion (≥4.5:1 contrast).
-   - **1px Directional Specular Rim:** Every glass surface (`GlassSurface`) carries a 1px `LinearGradientBrush` border (`#48FFFFFF` top-left → `#18FFFFFF` mid → `#10FFFFFF` bottom-right on dark; `#88FFFFFF` → `#24000000` on light) to catch light like bevelled glass without heavy drop shadows.
-   - **Semantic State Colors Only:**
-     - Playing / Active Accent: Adaptive wallpaper accent (fallback `#5BA4FF` on dark, `#0A66D6` on light)
-     - Muted / Destructive: `#FF5C5C`
-     - Charging / Healthy: `#34D399`
-     - Do Not Disturb / Focus: `#8B7BFF`
-   - **No nested cards:** Flyouts use flat hairline dividers (`1px`, 8–10% foreground ink) and clean spacing rather than cards inside cards.
+2. **Adaptive Palette, Native Control Eradication & Liquid Rim Material**
+   - **Adaptive Glass Ground:** Sampled from desktop wallpaper luminance and dominant hue (muted saturation, high legibility). Dark wallpapers → smoked obsidian tint; light wallpapers → frosted pearl tint with live `ThemeApplied` DWM Acrylic refresh and WCAG-computed `AccentForegroundBrush` ink (`>= 4.5:1` contrast on every accent preset, including Monochrome).
+   - **Always-Dark Hardware Notch Tokens:** Dedicated `NotchAccentBrush`, `NotchAccentSoftFill`, and `NotchSliderStyle` guarantee crisp legibility inside the obsidian Dynamic Island regardless of Light/Dark desktop polarity.
+   - **Zero Native Win32/WPF Chrome Leaks:** Implicit global styles in `Tokens.xaml` theme every `ToolTip`, `ContextMenu`, `MenuItem`, `ScrollBar` (including inside `TextBox`), and `TextBox` selection brush into frosted Tahoe glass.
+   - **True Rounded & Circular Clipping:** `VerreUiChrome.AttachRoundedClip` / `AttachCircularClip` apply live `RectangleGeometry` / `EllipseGeometry` clips so rounded images and the circular Color Picker loupe never bleed square corners.
+   - **1px Directional Specular Rim & Top Catch-light:** Every glass surface carries a `1px` `SpecularRimBrush` and subtle `1px` `SpecularTopCatchBrush` without artificial vertical glare bands or double-stacked fills.
+   - **Semantic State Colors Only:** Accent, Danger (`StateDangerBrush`), Success (`StateSuccessBrush`), Focus (`StateFocusBrush`).
+   - **No nested cards:** Flyouts and Scratchpad use flat hairline dividers (`1px`) and clean spacing; Settings groups related rows into calm single-level containers with internal hairlines strictly between rows.
 
 3. **Density & Concentric Geometry**
-   - Base unit: **4px**.
-   - Top bar height: **32px** (`FloatingIslands`, `FrostedRail`, or `BareTransparent`, with subtle frozen `GlassNoiseBrush` optical micro-grain on floating pills).
-   - Bottom dock: **38px** default icon row inside a concentric floating capsule (`FloatingCapsule`, `DockedGlass`, or `MinimalIcons`; default `CornerRadius = 18`, inner tile `CornerRadius = 12`).
-   - Flyouts: `CornerRadius = 16`, inner row `CornerRadius = 10`, `Padding = 6`.
+   - Base unit: **4px** (`4, 8, 12, 16, 20, 24`).
+   - Top bar height: **30px** default (`24px` uniform bar pill buttons; `FrostedRail`, `FloatingIslands`, or `BareTransparent` with subtle optical `GlassNoiseBrush` micro-grain on floating pills).
+   - Bottom dock: **36–38px** icon row inside a concentric floating capsule (`CornerRadius = 18`, hover halo `OuterRadius - 6`, feathered ambient shadow).
+   - DWM Acrylic Flyouts & Overlays: Hardware `DWMWCP_ROUND` `8px` outer corners paired strictly with concentric `6px` inner rows/selection pills (`OuterRadius > InnerRadius`).
    - Formula: `OuterRadius = InnerRadius + Padding`.
 
 4. **One Signature Move**

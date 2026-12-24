@@ -150,9 +150,10 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         {
             Width = CardWidth,
             Height = CardHeight,
-            CornerRadius = new CornerRadius(11),
-            BorderThickness = new Thickness(1.25),
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
             IsHitTestVisible = false,
+            SnapsToDevicePixels = true,
             Opacity = 0
         };
         _selectionHalo.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
@@ -187,26 +188,20 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         Grid.SetRow(middleHost, 1);
         root.Children.Add(middleHost);
 
-        // 3. Whisper-minimal single-line hint footer (zero keycap clutter)
-        var footerText = new TextBlock
-        {
-            FontSize = 10.5,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(6, 9, 6, 1),
-            Opacity = 0.65
-        };
-        footerText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        footerText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-        AppendHintPair(footerText, "Space", "Scope", first: true);
-        AppendHintPair(footerText, "W", "Close");
-        AppendHintPair(footerText, "M", "Minimize");
-        AppendHintPair(footerText, "1–9", "Move");
-        AppendHintPair(footerText, "Esc", "Cancel");
+        // 3. Consistent tactile keycap legend matching Spotlight, Clipboard, and Scratchpad
+        var footerLegend = VerreUiChrome.MakeKeycapLegend(
+            ("Space", "Scope"),
+            ("W", "Close"),
+            ("M", "Minimize"),
+            ("1–9", "Move"),
+            ("Esc", "Cancel"));
+        footerLegend.HorizontalAlignment = HorizontalAlignment.Center;
+        footerLegend.Margin = new Thickness(4, 10, 4, 2);
 
-        Grid.SetRow(footerText, 2);
-        root.Children.Add(footerText);
+        Grid.SetRow(footerLegend, 2);
+        root.Children.Add(footerLegend);
 
-        SetGlassContent(root, new Thickness(14, 11, 14, 9));
+        SetGlassContent(root, new Thickness(12, 12, 12, 10));
 
         PreviewMouseMove += (_, e) =>
         {
@@ -468,26 +463,26 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         {
             Width = CardWidth,
             Height = CardHeight,
-            CornerRadius = new CornerRadius(11),
-            Padding = new Thickness(8, 8, 8, 7),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(8, 8, 8, 6),
             Cursor = Cursors.Hand,
-            Background = Brushes.Transparent,
-            Opacity = index == _selectedIndex ? 1.0 : 0.84
+            Opacity = index == _selectedIndex ? 1.0 : 0.92
         };
+        root.SetResourceReference(Border.BackgroundProperty, "GlassCardFill");
 
         var stack = new Grid();
         stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(PreviewHeight) });
         stack.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-        // Clean frameless preview stage
+        // Clean frameless preview stage (4px inner radius harmonizes cleanly with rectangular DWM thumbnails)
         var previewBorder = new Border
         {
             Width = PreviewWidth,
             Height = PreviewHeight,
-            CornerRadius = new CornerRadius(8),
-            ClipToBounds = true
+            CornerRadius = new CornerRadius(4)
         };
-        previewBorder.SetResourceReference(Border.BackgroundProperty, "GlassCardFill");
+        previewBorder.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+        VerreUiChrome.AttachRoundedClip(previewBorder, 4);
 
         var previewOverlay = new Grid();
 
@@ -584,29 +579,29 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             rightSlot.Children.Add(tagLbl);
         }
 
-        var closeGlyph = new TextBlock
-        {
-            Text = "\uE8BB",
-            FontSize = 8.5,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        closeGlyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        closeGlyph.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-
         var closeBtn = new Border
         {
-            Width = 18,
-            Height = 18,
-            CornerRadius = new CornerRadius(5),
+            Width = 20,
+            Height = 20,
+            CornerRadius = new CornerRadius(4),
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = Cursors.Hand,
             Visibility = Visibility.Collapsed,
             ToolTip = "Close window (W)",
-            Child = closeGlyph
+            Child = VerreIcons.Create(VerreIcons.Close, 9.5, "TextSecondaryBrush")
         };
         closeBtn.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+        closeBtn.MouseEnter += (_, _) =>
+        {
+            closeBtn.SetResourceReference(Border.BackgroundProperty, "StateDangerSoftFill");
+            closeBtn.Child = VerreIcons.Create(VerreIcons.Close, 9.5, "StateDangerBrush");
+        };
+        closeBtn.MouseLeave += (_, _) =>
+        {
+            closeBtn.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+            closeBtn.Child = VerreIcons.Create(VerreIcons.Close, 9.5, "TextSecondaryBrush");
+        };
         closeBtn.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
@@ -691,7 +686,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             : selWin.WindowTitle;
 
         for (int i = 0; i < _cards.Count; i++)
-            _cards[i].Root.Opacity = i == _selectedIndex ? 1.0 : 0.82;
+            _cards[i].Root.Opacity = i == _selectedIndex ? 1.0 : 0.92;
 
         double targetX = 4 + (_selectedIndex * (CardWidth + CardGap));
 

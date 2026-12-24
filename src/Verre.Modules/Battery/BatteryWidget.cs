@@ -11,7 +11,7 @@ namespace Verre.Modules.Battery;
 /// <summary>
 /// Authentic macOS-style vector battery indicator in the Top Bar Right zone.
 /// Auto-hides cleanly on desktop PCs without a battery.
-/// Click opens Power &amp; Battery flyout: remaining time, Windows Power Mode switcher, and Keep Awake timer.
+/// Click opens Power &amp; Battery flyout: remaining time, Windows Power Mode segmented switcher, and Keep Awake timer.
 /// </summary>
 public sealed class BatteryWidget : ITopBarWidget
 {
@@ -42,7 +42,7 @@ public sealed class BatteryWidget : ITopBarWidget
         {
             FontSize = 11.5,
             FontWeight = FontWeights.Medium,
-            Margin = new Thickness(5, 0, 0, 0),
+            Margin = new Thickness(6, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center
         };
         _percentText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
@@ -56,7 +56,7 @@ public sealed class BatteryWidget : ITopBarWidget
         _triggerButton = new Button
         {
             Content = row,
-            Padding = new Thickness(6, 3, 6, 3),
+            Padding = new Thickness(8, 0, 8, 0),
             Visibility = Visibility.Collapsed
         };
         _triggerButton.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
@@ -96,7 +96,7 @@ public sealed class BatteryWidget : ITopBarWidget
         _percentText.Visibility = showPct ? Visibility.Visible : Visibility.Collapsed;
         _percentText.Text = $"{snap.BatteryPercent}%";
 
-        _batteryFill.Width = Math.Max(2.0, (Math.Clamp(snap.BatteryPercent, 0, 100) / 100.0) * 15.5);
+        _batteryFill.Width = Math.Max(2.0, (Math.Clamp(snap.BatteryPercent, 0, 100) / 100.0) * 16.0);
         _chargingBolt.Visibility = snap.IsCharging ? Visibility.Visible : Visibility.Collapsed;
 
         string fillKey = snap.IsCharging ? "StateSuccessBrush"
@@ -129,12 +129,8 @@ public sealed class BatteryWidget : ITopBarWidget
         _flyout?.Close();
         _flyout = new BatteryFlyout(_systemStatus, _caffeine);
 
-        var pt = _triggerButton.PointToScreen(new Point(_triggerButton.ActualWidth / 2.0, _triggerButton.ActualHeight));
-        var src = PresentationSource.FromVisual(_triggerButton);
-        double dpiX = src?.CompositionTarget?.TransformFromDevice.M11 ?? 1.0;
-        double dpiY = src?.CompositionTarget?.TransformFromDevice.M22 ?? 1.0;
-
-        _flyout.ShowAnchoredBelow(pt.X * dpiX, (pt.Y * dpiY) + 4);
+        var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_triggerButton, FlyoutAnchorAlignment.Center);
+        _flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Center);
     }
 
     public void Dispose()
@@ -157,22 +153,28 @@ public sealed class BatteryWidget : ITopBarWidget
 
         private readonly TextBlock _pctBig;
         private readonly TextBlock _subtitle;
+        private readonly ColumnDefinition _barFillCol;
+        private readonly ColumnDefinition _barRestCol;
+        private readonly Border _barFill;
         private readonly Dictionary<WindowsPowerMode, Button> _modeBtns = new();
+        private readonly Dictionary<string, Button> _awakeBtns = new();
         private readonly TextBlock _awakeStatus;
+        private string _selectedAwakeKey;
 
         public BatteryFlyout(ISystemStatusService systemStatus, ICaffeineService caffeine)
         {
             _systemStatus = systemStatus;
             _caffeine = caffeine;
+            _selectedAwakeKey = caffeine.IsActive ? "inf" : "off";
 
-            var root = new StackPanel { Width = 264 };
+            var root = new StackPanel { Width = 284 };
 
             var headerGrid = new Grid { Margin = new Thickness(2, 0, 2, 4) };
-            var lbl = new TextBlock { Text = "Battery", FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+            var lbl = new TextBlock { Text = "Battery", FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
             lbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
             lbl.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
 
-            _pctBig = new TextBlock { Text = "100%", FontSize = 18, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Right };
+            _pctBig = new TextBlock { Text = "100%", FontSize = 20, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Right };
             _pctBig.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
             _pctBig.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
             Typography.SetNumeralAlignment(_pctBig, FontNumeralAlignment.Tabular);
@@ -184,31 +186,54 @@ public sealed class BatteryWidget : ITopBarWidget
             _subtitle.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
             root.Children.Add(_subtitle);
 
-            root.Children.Add(MakeDivider());
+            // Responsive charge progress bar
+            var barTrackGrid = new Grid();
+            _barFillCol = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
+            _barRestCol = new ColumnDefinition { Width = new GridLength(0, GridUnitType.Star) };
+            barTrackGrid.ColumnDefinitions.Add(_barFillCol);
+            barTrackGrid.ColumnDefinitions.Add(_barRestCol);
+            _barFill = new Border { Height = 4, CornerRadius = new CornerRadius(2) };
+            _barFill.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
+            barTrackGrid.Children.Add(_barFill);
 
-            var modeLbl = new TextBlock { Text = "Power Mode", FontSize = 11, FontWeight = FontWeights.SemiBold, Margin = new Thickness(2, 0, 2, 6) };
-            modeLbl.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
-            root.Children.Add(modeLbl);
+            var barTrack = new Border { Height = 4, CornerRadius = new CornerRadius(2), Margin = new Thickness(2, 0, 2, 4), Child = barTrackGrid };
+            barTrack.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+            root.Children.Add(barTrack);
 
+            root.Children.Add(VerreUiChrome.MakeHairlineDivider(verticalMargin: 10));
+
+            root.Children.Add(VerreUiChrome.MakeSectionLabel("Power Mode", new Thickness(2, 0, 2, 6)));
+
+            // Concentric segmented Power Mode switcher (full "Performance" fits cleanly!)
             var modeGrid = new Grid();
             modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4) });
+            modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2) });
             modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4) });
+            modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2) });
             modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             var bEff = MakeModeBtn("Efficiency", WindowsPowerMode.Efficiency);
             var bBal = MakeModeBtn("Balanced", WindowsPowerMode.Balanced);
-            var bPerf = MakeModeBtn("Perform", WindowsPowerMode.Performance);
+            var bPerf = MakeModeBtn("Performance", WindowsPowerMode.Performance);
             Grid.SetColumn(bEff, 0);
             Grid.SetColumn(bBal, 2);
             Grid.SetColumn(bPerf, 4);
             modeGrid.Children.Add(bEff);
             modeGrid.Children.Add(bBal);
             modeGrid.Children.Add(bPerf);
-            root.Children.Add(modeGrid);
 
-            root.Children.Add(MakeDivider());
+            var modeTrack = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(2),
+                BorderThickness = new Thickness(1),
+                Child = modeGrid
+            };
+            modeTrack.SetResourceReference(Border.BackgroundProperty, "GlassCardFill");
+            modeTrack.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+            root.Children.Add(modeTrack);
+
+            root.Children.Add(VerreUiChrome.MakeHairlineDivider(verticalMargin: 10));
 
             var awakeHeader = new Grid { Margin = new Thickness(2, 0, 2, 6) };
             var awakeLbl = new TextBlock { Text = "Keep Awake", FontSize = 11, FontWeight = FontWeights.SemiBold };
@@ -219,28 +244,51 @@ public sealed class BatteryWidget : ITopBarWidget
             awakeHeader.Children.Add(_awakeStatus);
             root.Children.Add(awakeHeader);
 
-            var awakeRow = new Grid();
+            var awakeGrid = new Grid();
             for (int i = 0; i < 4; i++)
             {
-                if (i > 0) awakeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(4) });
-                awakeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                if (i > 0) awakeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2) });
+                awakeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             }
 
-            void AddAwake(string txt, int col, Action act)
+            void AddAwake(string key, string txt, int col, Action act)
             {
-                var b = new Button { Content = txt, FontSize = 11, Padding = new Thickness(4, 5, 4, 5), HorizontalContentAlignment = HorizontalAlignment.Center };
+                var b = new Button
+                {
+                    Content = txt,
+                    FontSize = 11.5,
+                    Padding = new Thickness(4, 5, 4, 5),
+                    BorderThickness = new Thickness(1),
+                    BorderBrush = Brushes.Transparent,
+                    HorizontalContentAlignment = HorizontalAlignment.Center
+                };
                 b.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
-                b.SetResourceReference(Control.BackgroundProperty, "SubtleControlFill");
-                b.Click += (_, _) => { act(); _awakeStatus.Text = _caffeine.StatusLabel; };
+                b.Click += (_, _) =>
+                {
+                    _selectedAwakeKey = key;
+                    act();
+                    UpdateAwakeHighlights();
+                };
+                _awakeBtns[key] = b;
                 Grid.SetColumn(b, col * 2);
-                awakeRow.Children.Add(b);
+                awakeGrid.Children.Add(b);
             }
 
-            AddAwake("Off", 0, () => _caffeine.Disable());
-            AddAwake("30m", 1, () => _caffeine.SetDuration(TimeSpan.FromMinutes(30)));
-            AddAwake("1h", 2, () => _caffeine.SetDuration(TimeSpan.FromHours(1)));
-            AddAwake("∞", 3, () => _caffeine.SetDuration(null));
-            root.Children.Add(awakeRow);
+            AddAwake("off", "Off", 0, () => _caffeine.Disable());
+            AddAwake("30m", "30m", 1, () => _caffeine.SetDuration(TimeSpan.FromMinutes(30)));
+            AddAwake("1h", "1h", 2, () => _caffeine.SetDuration(TimeSpan.FromHours(1)));
+            AddAwake("inf", "∞", 3, () => _caffeine.SetDuration(null));
+
+            var awakeTrack = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(2),
+                BorderThickness = new Thickness(1),
+                Child = awakeGrid
+            };
+            awakeTrack.SetResourceReference(Border.BackgroundProperty, "GlassCardFill");
+            awakeTrack.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+            root.Children.Add(awakeTrack);
 
             SetFlyoutContent(root, padding: new Thickness(12));
             Refresh(_systemStatus.Current);
@@ -252,7 +300,10 @@ public sealed class BatteryWidget : ITopBarWidget
             {
                 Content = label,
                 FontSize = 11,
+                FontWeight = FontWeights.Medium,
                 Padding = new Thickness(4, 6, 4, 6),
+                BorderThickness = new Thickness(1),
+                BorderBrush = Brushes.Transparent,
                 HorizontalContentAlignment = HorizontalAlignment.Center
             };
             btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
@@ -268,23 +319,57 @@ public sealed class BatteryWidget : ITopBarWidget
         public void Refresh(SystemToggleSnapshot snap)
         {
             _pctBig.Text = $"{snap.BatteryPercent}%";
+            double frac = Math.Clamp(snap.BatteryPercent / 100.0, 0.02, 1.0);
+            _barFillCol.Width = new GridLength(frac, GridUnitType.Star);
+            _barRestCol.Width = new GridLength(Math.Max(0.0, 1.0 - frac), GridUnitType.Star);
+            _barFill.SetResourceReference(Border.BackgroundProperty,
+                snap.IsCharging ? "StateSuccessBrush" : snap.BatteryPercent <= 18 ? "StateDangerBrush" : "AccentBrush");
+
             string eta = FormatEta(snap.BatterySecondsRemaining, snap.IsCharging);
             _subtitle.Text = snap.IsCharging
-                ? "Power Source: Power Adapter (Charging)"
-                : string.IsNullOrEmpty(eta) ? "Power Source: Battery" : $"On Battery · {eta}";
+                ? "Power Adapter · Charging"
+                : string.IsNullOrEmpty(eta) ? "On Battery" : $"On Battery · {eta}";
 
             foreach (var kv in _modeBtns)
             {
-                kv.Value.SetResourceReference(Control.BackgroundProperty, kv.Key == snap.PowerMode ? "AccentSoftFill" : "SubtleControlFill");
+                bool active = kv.Key == snap.PowerMode;
+                if (active)
+                {
+                    kv.Value.SetResourceReference(Control.BackgroundProperty, "SurfaceElevatedBrush");
+                    kv.Value.SetResourceReference(Control.BorderBrushProperty, "SurfaceElevatedBorderBrush");
+                    kv.Value.FontWeight = FontWeights.SemiBold;
+                }
+                else
+                {
+                    kv.Value.Background = Brushes.Transparent;
+                    kv.Value.BorderBrush = Brushes.Transparent;
+                    kv.Value.FontWeight = FontWeights.Normal;
+                }
             }
-            _awakeStatus.Text = _caffeine.StatusLabel;
+
+            if (!_caffeine.IsActive) _selectedAwakeKey = "off";
+            UpdateAwakeHighlights();
         }
 
-        private static Border MakeDivider()
+        private void UpdateAwakeHighlights()
         {
-            var b = new Border { Height = 1, Margin = new Thickness(2, 8, 2, 8) };
-            b.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
-            return b;
+            _awakeStatus.Text = _caffeine.StatusLabel;
+            foreach (var kv in _awakeBtns)
+            {
+                bool active = string.Equals(kv.Key, _selectedAwakeKey, StringComparison.Ordinal);
+                if (active)
+                {
+                    kv.Value.SetResourceReference(Control.BackgroundProperty, "SurfaceElevatedBrush");
+                    kv.Value.SetResourceReference(Control.BorderBrushProperty, "SurfaceElevatedBorderBrush");
+                    kv.Value.FontWeight = FontWeights.SemiBold;
+                }
+                else
+                {
+                    kv.Value.Background = Brushes.Transparent;
+                    kv.Value.BorderBrush = Brushes.Transparent;
+                    kv.Value.FontWeight = FontWeights.Normal;
+                }
+            }
         }
     }
 }

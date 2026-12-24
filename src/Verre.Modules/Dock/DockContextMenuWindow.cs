@@ -12,14 +12,16 @@ namespace Verre.Modules.Dock;
 
 /// <summary>
 /// Tahoe Liquid Rim glass context menu and multi-window picker anchored cleanly above a Dock icon.
-/// Backed by real Windows 11 DWM Acrylic blur and 120Hz damped spring rise/retract animations.
-/// Replaces the clunky unstyled Win32/WPF default white ContextMenu.
+/// Backed by real Windows 11 DWM Acrylic blur, exact 8px DWMWCP_ROUND concentric geometry,
+/// unified VerreIcons vector graphics, full keyboard navigation (Up/Down/Enter/Esc), and 120Hz spring physics.
 /// </summary>
 internal sealed class DockContextMenuWindow : AcrylicGlassWindow
 {
     private readonly SpringHost _springHost = new();
     private readonly DampedSpring _openSpring = new(0.0, SpringConfig.FlyoutOpen);
     private readonly Action _onDismissed;
+    private readonly List<(Button Button, Action Action)> _navRows = new();
+    private int _selectedNavIndex = -1;
     private bool _isClosing;
 
     public DockContextMenuWindow(
@@ -41,12 +43,12 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
 
         DarkAcrylicAlpha = 228;
         LightAcrylicAlpha = 238;
-        DarkVeilAlpha = 88;
-        LightVeilAlpha = 72;
-        GlassCornerRadius = new CornerRadius(10);
+        DarkVeilAlpha = 84;
+        LightVeilAlpha = 68;
+        GlassCornerRadius = new CornerRadius(8);
         SizeToContent = SizeToContent.WidthAndHeight;
-        MinWidth = 224;
-        MaxWidth = 288;
+        MinWidth = 232;
+        MaxWidth = 296;
         Opacity = 0;
 
         var stack = new StackPanel();
@@ -74,7 +76,7 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         var nameText = new TextBlock
         {
             Text = app.Name,
-            FontSize = 12.5,
+            FontSize = 13,
             FontWeight = FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center
@@ -94,7 +96,7 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         {
             Text = statusLabel,
             FontSize = 10,
-            FontWeight = FontWeights.Medium,
+            FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
         };
         statusText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
@@ -102,8 +104,8 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
 
         var statusPill = new Border
         {
-            CornerRadius = new CornerRadius(5),
-            Padding = new Thickness(5.5, 1.5, 5.5, 1.5),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(6, 2, 6, 2),
             Margin = new Thickness(8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Child = statusText
@@ -113,10 +115,10 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         header.Children.Add(statusPill);
         stack.Children.Add(header);
 
-        // 2. Open windows list (lets user jump to or close any specific window!)
+        // 2. Open windows list
         if (app.Windows is { Count: > 0 } windows)
         {
-            stack.Children.Add(MakeDivider());
+            stack.Children.Add(VerreUiChrome.MakeHairlineDivider(verticalMargin: 4, horizontalMargin: 6));
             int shown = Math.Min(windows.Count, 6);
             for (int i = 0; i < shown; i++)
             {
@@ -129,7 +131,7 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
                 {
                     Text = $"+{windows.Count - shown} more windows",
                     FontSize = 10.5,
-                    Margin = new Thickness(10, 2, 10, 4)
+                    Margin = new Thickness(8, 4, 8, 4)
                 };
                 more.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
                 more.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
@@ -137,17 +139,17 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
             }
         }
 
-        stack.Children.Add(MakeDivider());
+        stack.Children.Add(VerreUiChrome.MakeHairlineDivider(verticalMargin: 4, horizontalMargin: 6));
 
-        // 3. Core app actions
-        stack.Children.Add(BuildActionRow("\uE8A7", $"New {app.Name} Window", () =>
+        // 3. Core app actions (unified VerreIcons)
+        stack.Children.Add(BuildActionRow(VerreIcons.ExternalWindow, $"New {app.Name} Window", () =>
         {
             AnimateDismiss();
             onLaunchNew();
         }));
 
         stack.Children.Add(BuildActionRow(
-            app.IsPinned ? "\uE77A" : "\uE718",
+            app.IsPinned ? VerreIcons.Unpin : VerreIcons.Pin,
             app.IsPinned ? "Unpin from Dock" : "Pin to Dock",
             () =>
             {
@@ -155,22 +157,21 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
                 onTogglePin();
             }));
 
-        // Quick reorder chips for pinned apps (complements direct drag-to-reorder)
         if (app.IsPinned && onReorderPinned is not null && (canMoveLeft || canMoveRight))
         {
-            var reorderRow = new Grid { Margin = new Thickness(2, 3, 2, 2) };
+            var reorderRow = new Grid { Margin = new Thickness(2, 4, 2, 2) };
             reorderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             reorderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
             reorderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            var leftBtn = BuildCompactChip("\uE76B", "Move Left", canMoveLeft, () =>
+            var leftBtn = BuildCompactChip(VerreIcons.ChevronLeft, "Move Left", canMoveLeft, () =>
             {
                 AnimateDismiss();
                 onReorderPinned(-1);
             });
             Grid.SetColumn(leftBtn, 0);
 
-            var rightBtn = BuildCompactChip("\uE76C", "Move Right", canMoveRight, () =>
+            var rightBtn = BuildCompactChip(VerreIcons.ChevronRight, "Move Right", canMoveRight, () =>
             {
                 AnimateDismiss();
                 onReorderPinned(1);
@@ -184,9 +185,9 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
 
         if (app.IsRunning || app.IsRunningOnOtherWorkspace)
         {
-            stack.Children.Add(MakeDivider());
+            stack.Children.Add(VerreUiChrome.MakeHairlineDivider(verticalMargin: 4, horizontalMargin: 6));
             stack.Children.Add(BuildActionRow(
-                "\uE8BB",
+                VerreIcons.Close,
                 app.WindowHandles.Count > 1 ? $"Close All ({app.WindowHandles.Count})" : "Quit Window",
                 () =>
                 {
@@ -196,18 +197,51 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
                 isDanger: true));
         }
 
-        SetGlassContent(stack, new Thickness(6));
+        SetGlassContent(stack, new Thickness(8));
 
-        KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Escape)
-            {
-                e.Handled = true;
-                AnimateDismiss();
-            }
-        };
-
+        PreviewKeyDown += OnMenuKeyDown;
         Deactivated += (_, _) => AnimateDismiss();
+    }
+
+    private void OnMenuKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            AnimateDismiss();
+            return;
+        }
+
+        if (_navRows.Count == 0) return;
+
+        if (e.Key == Key.Down)
+        {
+            e.Handled = true;
+            _selectedNavIndex = (_selectedNavIndex + 1) % _navRows.Count;
+            UpdateNavHighlight();
+        }
+        else if (e.Key == Key.Up)
+        {
+            e.Handled = true;
+            _selectedNavIndex = _selectedNavIndex <= 0 ? _navRows.Count - 1 : _selectedNavIndex - 1;
+            UpdateNavHighlight();
+        }
+        else if ((e.Key == Key.Enter || e.Key == Key.Space) && _selectedNavIndex >= 0 && _selectedNavIndex < _navRows.Count)
+        {
+            e.Handled = true;
+            _navRows[_selectedNavIndex].Action();
+        }
+    }
+
+    private void UpdateNavHighlight()
+    {
+        for (int i = 0; i < _navRows.Count; i++)
+        {
+            if (i == _selectedNavIndex)
+                _navRows[i].Button.SetResourceReference(Control.BackgroundProperty, "HoverPillFill");
+            else
+                _navRows[i].Button.Background = Brushes.Transparent;
+        }
     }
 
     public void ShowAnchoredAbove(double anchorCenterXDip, double dockTopDip)
@@ -224,20 +258,20 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         double maxRight = mon is not null ? ((mon.BoundsPx.Left + mon.BoundsPx.Width) / scale) - 8 : SystemParameters.PrimaryScreenWidth - 8;
         double minTop = mon is not null ? (mon.WorkAreaPx.Top / scale) + 8 : 40;
 
-        double w = ActualWidth > 0 ? ActualWidth : 236;
+        double w = ActualWidth > 0 ? ActualWidth : 240;
         double h = ActualHeight > 0 ? ActualHeight : 160;
 
         Left = Math.Round(Math.Clamp(anchorCenterXDip - (w / 2.0), minLeft, Math.Max(minLeft, maxRight - w)));
-        Top = Math.Round(Math.Max(minTop, dockTopDip - h - 10));
+        Top = Math.Round(Math.Max(minTop, dockTopDip - h - 8));
 
         ForceForegroundActivate();
 
         _openSpring.SnapTo(0.0);
-        ApplySpringPresence(0.0, slideDistanceDip: 10.0, minScale: 0.96);
+        ApplySpringPresence(0.0, slideDistanceDip: 8.0, minScale: 0.968);
         _springHost.Animate(
             _openSpring,
             target: 1.0,
-            onUpdate: p => ApplySpringPresence(p, slideDistanceDip: 10.0, minScale: 0.96),
+            onUpdate: p => ApplySpringPresence(p, slideDistanceDip: 8.0, minScale: 0.968),
             config: SpringConfig.FlyoutOpen);
     }
 
@@ -250,15 +284,11 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         _springHost.Animate(
             _openSpring,
             target: 0.0,
-            onUpdate: p => ApplySpringPresence(p, slideDistanceDip: 8.0, minScale: 0.965),
+            onUpdate: p => ApplySpringPresence(p, slideDistanceDip: 6.0, minScale: 0.972),
             config: SpringConfig.FlyoutClose,
             onCompleted: () =>
             {
-                try
-                {
-                    Close();
-                }
-                catch { }
+                try { Close(); } catch { }
             });
     }
 
@@ -277,9 +307,9 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
 
         var focusDot = new Border
         {
-            Width = 5,
-            Height = 5,
-            CornerRadius = new CornerRadius(2.5),
+            Width = 6,
+            Height = 6,
+            CornerRadius = new CornerRadius(3),
             Margin = new Thickness(0, 0, 8, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Opacity = win.IsFocused ? 1.0 : win.IsMinimized ? 0.25 : 0.5
@@ -289,11 +319,11 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         var title = new TextBlock
         {
             Text = win.Title,
-            FontSize = 11.5,
+            FontSize = 12,
             FontWeight = win.IsFocused ? FontWeights.SemiBold : FontWeights.Normal,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
-            Opacity = win.IsMinimized ? 0.65 : 1.0
+            Opacity = win.IsMinimized ? 0.62 : 1.0
         };
         title.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
         title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
@@ -303,37 +333,30 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         leftContent.Children.Add(focusDot);
         leftContent.Children.Add(title);
 
-        var focusBtn = new Button
-        {
-            Content = leftContent,
-            Padding = new Thickness(8, 5.5, 6, 5.5),
-            HorizontalContentAlignment = HorizontalAlignment.Stretch
-        };
-        focusBtn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
-        focusBtn.Click += (_, _) =>
+        Action activateAct = () =>
         {
             AnimateDismiss();
             onActivate(win.Handle);
         };
-        Grid.SetColumn(focusBtn, 0);
 
-        var closeGlyph = new TextBlock
+        var focusBtn = new Button
         {
-            Text = "\uE8BB",
-            FontSize = 9.5,
-            VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Center
+            Content = leftContent,
+            Padding = new Thickness(8, 6, 6, 6),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch
         };
-        closeGlyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        closeGlyph.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        focusBtn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
+        focusBtn.Click += (_, _) => activateAct();
+        _navRows.Add((focusBtn, activateAct));
+        Grid.SetColumn(focusBtn, 0);
 
         var closeBtn = new Button
         {
-            Content = closeGlyph,
+            Content = VerreIcons.Create(VerreIcons.Close, 10, "TextMutedBrush"),
             Width = 24,
             Height = 24,
             Padding = new Thickness(0),
-            Margin = new Thickness(2, 0, 2, 0),
+            Margin = new Thickness(2, 0, 0, 0),
             ToolTip = "Close window"
         };
         closeBtn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
@@ -350,23 +373,18 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         return rowGrid;
     }
 
-    private static Button BuildActionRow(string iconGlyph, string label, Action onClick, bool isDanger = false)
+    private Button BuildActionRow(string iconPath, string label, Action onClick, bool isDanger = false)
     {
-        var content = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var glyph = new TextBlock
+        var icon = new Border
         {
-            Text = iconGlyph,
-            FontSize = 12,
-            Width = 20,
-            VerticalAlignment = VerticalAlignment.Center
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = VerreIcons.Create(iconPath, 13, isDanger ? "StateDangerBrush" : "TextSecondaryBrush")
         };
-        glyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        glyph.SetResourceReference(TextBlock.ForegroundProperty, isDanger ? "StateDangerBrush" : "TextSecondaryBrush");
 
         var text = new TextBlock
         {
@@ -377,21 +395,24 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         };
         text.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
         text.SetResourceReference(TextBlock.ForegroundProperty, isDanger ? "StateDangerBrush" : "TextPrimaryBrush");
+        Grid.SetColumn(text, 1);
 
-        content.Children.Add(glyph);
-        content.Children.Add(text);
+        grid.Children.Add(icon);
+        grid.Children.Add(text);
 
         var btn = new Button
         {
-            Content = content,
-            Padding = new Thickness(8, 6, 8, 6)
+            Content = grid,
+            Padding = new Thickness(8, 6, 8, 6),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch
         };
         btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
         btn.Click += (_, _) => onClick();
+        _navRows.Add((btn, onClick));
         return btn;
     }
 
-    private static Button BuildCompactChip(string glyph, string label, bool enabled, Action onClick)
+    private static Button BuildCompactChip(string iconPath, string label, bool enabled, Action onClick)
     {
         var sp = new StackPanel
         {
@@ -400,15 +421,12 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        var icon = new TextBlock
+        var icon = new Border
         {
-            Text = glyph,
-            FontSize = 10,
-            Margin = new Thickness(0, 0, 5, 0),
-            VerticalAlignment = VerticalAlignment.Center
+            Margin = new Thickness(0, 0, 4, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = VerreIcons.Create(iconPath, 11, "TextSecondaryBrush")
         };
-        icon.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        icon.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
 
         var text = new TextBlock
         {
@@ -426,7 +444,7 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         var btn = new Button
         {
             Content = sp,
-            Padding = new Thickness(6, 4.5, 6, 4.5),
+            Padding = new Thickness(8, 5, 8, 5),
             HorizontalContentAlignment = HorizontalAlignment.Center,
             IsEnabled = enabled
         };
@@ -434,16 +452,5 @@ internal sealed class DockContextMenuWindow : AcrylicGlassWindow
         btn.SetResourceReference(Control.BackgroundProperty, "SubtleControlFill");
         btn.Click += (_, _) => onClick();
         return btn;
-    }
-
-    private static Border MakeDivider()
-    {
-        var b = new Border
-        {
-            Height = 1,
-            Margin = new Thickness(6, 4, 6, 4)
-        };
-        b.SetResourceReference(Border.BackgroundProperty, "DividerBrush");
-        return b;
     }
 }

@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
@@ -181,33 +182,41 @@ public sealed class DockWindow : Window, IShellModule
         ShowInTaskbar = false;
         Topmost = true;
         UseLayoutRounding = false;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
 
-        // 1. Zero-shader multi-layer ambient elevation shadow (silky 120Hz resizing!)
+        // 1. Feathered GPU ambient shadow + single glass fill (eliminates stepped double rings & double-stacked opacity!)
         _shadowOuter = new Border
         {
             IsHitTestVisible = false,
-            Background = ShadowOuterDarkBrush,
-            Margin = new Thickness(-8, -2, -8, -11)
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                Direction = 270,
+                ShadowDepth = 4,
+                BlurRadius = 18,
+                Opacity = 0.28
+            }
         };
+        _shadowOuter.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
+
         _shadowMid = new Border
         {
             IsHitTestVisible = false,
-            Background = ShadowMidDarkBrush,
-            Margin = new Thickness(-3, 1, -3, -5)
+            Visibility = Visibility.Collapsed
         };
 
-        // 2. Optical glass fill + grain + sheen + specular top catch + 1px directional rim
-        _glassBase = new Border { IsHitTestVisible = false };
-        _glassBase.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
+        // 2. Optical grain + subtle top catch + 1px directional rim
+        _glassBase = new Border { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
 
         _glassGrain = new Border
         {
             IsHitTestVisible = false,
+            Opacity = 0.55,
             Background = GlassNoiseBrush.GetForTheme(AdaptiveThemeManager.IsCurrentlyLight)
         };
 
-        _glassSheen = new Border { IsHitTestVisible = false };
-        _glassSheen.SetResourceReference(Border.BackgroundProperty, "OverlaySheenBrush");
+        _glassSheen = new Border { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
 
         _topCatchLine = new Border
         {
@@ -315,32 +324,39 @@ public sealed class DockWindow : Window, IShellModule
 
         _tooltipShadow = new Border
         {
-            CornerRadius = new CornerRadius(11),
-            Background = TooltipOuterShadowBrush,
-            Margin = new Thickness(-2.5, 1, -2.5, -3.5),
-            IsHitTestVisible = false
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed
         };
 
         _tooltipBody = new Border
         {
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = new CornerRadius(7),
             BorderThickness = new Thickness(1),
-            Padding = new Thickness(10, 4.5, 10, 4.5),
+            Padding = new Thickness(10, 5, 10, 5),
             SnapsToDevicePixels = true,
-            Child = tooltipContent
+            Child = tooltipContent,
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                Direction = 270,
+                ShadowDepth = 2,
+                BlurRadius = 10,
+                Opacity = 0.28
+            }
         };
-        _tooltipBody.SetResourceReference(Border.BackgroundProperty, "GlassFlyoutFill");
+        _tooltipBody.SetResourceReference(Border.BackgroundProperty, "TooltipFill");
         _tooltipBody.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
 
+        // Seamless pointer caret bridging over the 1px bottom border so no seam slices across its base
         _tooltipCaret = new Polygon
         {
             Points = new PointCollection { new Point(0, 0), new Point(10, 0), new Point(5, 5) },
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 0, -4.5),
+            Margin = new Thickness(0, 0, 0, -4),
             IsHitTestVisible = false
         };
-        _tooltipCaret.SetResourceReference(Shape.FillProperty, "GlassFlyoutFill");
+        _tooltipCaret.SetResourceReference(Shape.FillProperty, "TooltipFill");
 
         var tooltipTg = new TransformGroup();
         tooltipTg.Children.Add(_tooltipScale);
@@ -393,6 +409,17 @@ public sealed class DockWindow : Window, IShellModule
 
         _runningApps.AppsChanged += OnAppsChanged;
         _settingsStore.SettingsChanged += OnSettingsChanged;
+        AdaptiveThemeManager.ThemeApplied += OnThemeApplied;
+    }
+
+    private void OnThemeApplied(object? sender, EventArgs e)
+    {
+        if (_disposed) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (!_disposed)
+                ApplyDockVisualStyle(_settingsStore.Current.Dock);
+        });
     }
 
     public void SetLauncherAction(Action? openSpotlight)
@@ -908,26 +935,21 @@ public sealed class DockWindow : Window, IShellModule
         bool showBorder = dock.ShowBorder;
 
         _glassGrain.Background = GlassNoiseBrush.GetForTheme(light);
-        _shadowOuter.Background = light ? ShadowOuterLightBrush : ShadowOuterDarkBrush;
-        _shadowMid.Background = light ? ShadowMidLightBrush : ShadowMidDarkBrush;
+        if (_shadowOuter.Effect is DropShadowEffect fx)
+            fx.Opacity = light ? 0.16 : 0.30;
 
         switch (dock.Style)
         {
             case DockVisualStyle.DockedGlass:
                 var dockedCr = new CornerRadius(Math.Min(cr, 18), Math.Min(cr, 18), 0, 0);
-                var dockedOuterCr = new CornerRadius(Math.Min(cr, 18) + 5, Math.Min(cr, 18) + 5, 0, 0);
                 _shadowOuter.Visibility = Visibility.Visible;
-                _shadowOuter.CornerRadius = dockedOuterCr;
-                _shadowOuter.Margin = new Thickness(-7, -3, -7, 0);
-                _shadowMid.Visibility = Visibility.Visible;
-                _shadowMid.CornerRadius = new CornerRadius(Math.Min(cr, 18) + 2, Math.Min(cr, 18) + 2, 0, 0);
-                _shadowMid.Margin = new Thickness(-3, -1, -3, 0);
-                _glassBase.Visibility = Visibility.Visible;
-                _glassBase.CornerRadius = dockedCr;
+                _shadowOuter.CornerRadius = dockedCr;
+                _shadowOuter.Margin = new Thickness(0);
+                _shadowMid.Visibility = Visibility.Collapsed;
+                _glassBase.Visibility = Visibility.Collapsed;
                 _glassGrain.Visibility = Visibility.Visible;
                 _glassGrain.CornerRadius = dockedCr;
-                _glassSheen.Visibility = Visibility.Visible;
-                _glassSheen.CornerRadius = dockedCr;
+                _glassSheen.Visibility = Visibility.Collapsed;
                 _topCatchLine.Visibility = showBorder ? Visibility.Visible : Visibility.Collapsed;
                 _rimBorder.Visibility = showBorder ? Visibility.Visible : Visibility.Collapsed;
                 _rimBorder.CornerRadius = dockedCr;
@@ -947,17 +969,13 @@ public sealed class DockWindow : Window, IShellModule
             default: // FloatingCapsule
                 var pillCr = new CornerRadius(cr);
                 _shadowOuter.Visibility = Visibility.Visible;
-                _shadowOuter.CornerRadius = new CornerRadius(cr + 7);
-                _shadowOuter.Margin = new Thickness(-8, -2, -8, -11);
-                _shadowMid.Visibility = Visibility.Visible;
-                _shadowMid.CornerRadius = new CornerRadius(cr + 3);
-                _shadowMid.Margin = new Thickness(-3, 1, -3, -5);
-                _glassBase.Visibility = Visibility.Visible;
-                _glassBase.CornerRadius = pillCr;
+                _shadowOuter.CornerRadius = pillCr;
+                _shadowOuter.Margin = new Thickness(0);
+                _shadowMid.Visibility = Visibility.Collapsed;
+                _glassBase.Visibility = Visibility.Collapsed;
                 _glassGrain.Visibility = Visibility.Visible;
                 _glassGrain.CornerRadius = pillCr;
-                _glassSheen.Visibility = Visibility.Visible;
-                _glassSheen.CornerRadius = pillCr;
+                _glassSheen.Visibility = Visibility.Collapsed;
                 _topCatchLine.Visibility = showBorder ? Visibility.Visible : Visibility.Collapsed;
                 _topCatchLine.Margin = new Thickness(Math.Max(14, cr * 0.9), 0.5, Math.Max(14, cr * 0.9), 0);
                 _rimBorder.Visibility = showBorder ? Visibility.Visible : Visibility.Collapsed;
@@ -1032,7 +1050,8 @@ public sealed class DockWindow : Window, IShellModule
                 sep.ApplySizing(iconSize, _capsuleHeight, _bottomPadding);
 
             _hoverHalo.Height = iconSize + 8;
-            _hoverHalo.CornerRadius = new CornerRadius(Math.Clamp(dockSettings.CornerRadiusPx * 0.62, 7, 14));
+            // Concentric inner halo curvature: OuterRadius - 6px
+            _hoverHalo.CornerRadius = new CornerRadius(Math.Clamp(dockSettings.CornerRadiusPx - 6, 6, 14));
             Canvas.SetBottom(_hoverHalo, _bottomPadding + 5);
         }
 
@@ -1740,15 +1759,7 @@ public sealed class DockWindow : Window, IShellModule
             IsHitTestVisible = false
         };
 
-        var glyph = new TextBlock
-        {
-            Text = "\uE721",
-            FontSize = Math.Max(14, iconSize * 0.44),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        glyph.SetResourceReference(TextBlock.FontFamilyProperty, "FontIcons");
-        glyph.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+        var searchIcon = VerreIcons.Create(VerreIcons.Search, Math.Max(15, iconSize * 0.44), "TextPrimaryBrush", strokeThickness: 1.8);
 
         var badge = new Border
         {
@@ -1757,15 +1768,12 @@ public sealed class DockWindow : Window, IShellModule
             CornerRadius = new CornerRadius(Math.Round((iconSize - 2) * 0.28)),
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 0, 8),
-            RenderTransform = iconTg,
-            RenderTransformOrigin = new Point(0.5, 0.92),
+            VerticalAlignment = VerticalAlignment.Center,
             IsHitTestVisible = false,
-            Child = glyph
+            Child = searchIcon
         };
-        badge.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
-        badge.SetResourceReference(Border.BorderBrushProperty, "AccentBorderBrush");
+        badge.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+        badge.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
 
         var iconSlot = new Grid
         {
@@ -1778,8 +1786,6 @@ public sealed class DockWindow : Window, IShellModule
             RenderTransformOrigin = new Point(0.5, 0.92),
             IsHitTestVisible = false
         };
-        badge.Margin = new Thickness(0);
-        badge.RenderTransform = null;
         iconSlot.Children.Add(badge);
 
         var root = new Grid
@@ -2307,6 +2313,7 @@ public sealed class DockWindow : Window, IShellModule
         DismissContextMenu();
         _runningApps.AppsChanged -= OnAppsChanged;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
+        AdaptiveThemeManager.ThemeApplied -= OnThemeApplied;
 
         if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
         {
@@ -2469,8 +2476,7 @@ public sealed class DockWindow : Window, IShellModule
                 b.Width = iconSize - 2;
                 b.Height = iconSize - 2;
                 b.CornerRadius = new CornerRadius(Math.Round((iconSize - 2) * 0.28));
-                if (b.Child is TextBlock tb)
-                    tb.FontSize = Math.Max(14, iconSize * 0.44);
+                b.Child = VerreIcons.Create(VerreIcons.Search, Math.Max(15, iconSize * 0.44), "TextPrimaryBrush", strokeThickness: 1.8);
             }
         }
 

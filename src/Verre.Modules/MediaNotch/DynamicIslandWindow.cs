@@ -105,21 +105,29 @@ public sealed class DynamicIslandWindow : Window
 
     // Shelf controls
     private readonly StackPanel _shelfList;
+    private readonly Border _shelfDropZone;
     private readonly TextBlock _shelfStatusText;
+    private readonly Border _shelfDragAllBtn;
+    private readonly Border _shelfZipBtn;
+    private readonly Border _shelfClearBtn;
 
     // Focus controls
     private readonly TextBlock _focusPhaseLabel;
     private readonly TextBlock _focusTimeLabel;
+    private readonly Border _focusProgressTrack;
     private readonly Border _focusProgressFill;
     private readonly Button _focusStartPauseBtn;
     private readonly TextBlock _focusSessionsLabel;
+    private readonly Dictionary<int, Border> _focusPresetChips = new();
 
     // Timers
     private readonly DispatcherTimer _hoverOpenTimer;
     private readonly DispatcherTimer _hoverCloseTimer;
     private readonly DispatcherTimer _tickTimer;
     private readonly DispatcherTimer _eqTimer;
-    private readonly Random _eqRng = new(42);
+    private readonly double[] _eqPhase = [0.0, 1.35, 2.75, 4.1];
+    private readonly double[] _eqSpeed = [0.28, 0.37, 0.31, 0.43];
+    private readonly double[] _eqCurrentH = [5.0, 8.0, 6.0, 9.0];
 
     private MediaSnapshot _mediaSnap = MediaSnapshot.Empty;
     private LyricsDocument _lyricsDoc = LyricsDocument.NotFound;
@@ -164,6 +172,8 @@ public sealed class DynamicIslandWindow : Window
         Width = HostWindowWidth;
         Height = HostWindowHeight;
         UseLayoutRounding = true;
+        TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+        TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
         AllowDrop = true;
 
         var notchSurface = new SolidColorBrush(Color.FromRgb(8, 9, 12));
@@ -205,16 +215,16 @@ public sealed class DynamicIslandWindow : Window
         {
             Width = 18,
             Height = 18,
-            CornerRadius = new CornerRadius(4.5),
-            ClipToBounds = true,
-            Margin = new Thickness(0, 0, 7, 0),
+            CornerRadius = new CornerRadius(4),
+            Margin = new Thickness(0, 0, 8, 0),
             Child = _miniArt,
             Visibility = Visibility.Collapsed
         };
+        VerreUiChrome.AttachRoundedClip(_miniArtHost, 4);
 
         _osdIconHost = new Border
         {
-            Margin = new Thickness(0, 0, 7, 0),
+            Margin = new Thickness(0, 0, 8, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed
         };
@@ -233,26 +243,26 @@ public sealed class DynamicIslandWindow : Window
 
         _osdProgressFill = new Border
         {
-            Height = 3.5,
+            Height = 4,
             Width = 0,
-            CornerRadius = new CornerRadius(1.75),
+            CornerRadius = new CornerRadius(2),
             HorizontalAlignment = HorizontalAlignment.Left
         };
-        _osdProgressFill.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
+        _osdProgressFill.SetResourceReference(Border.BackgroundProperty, "NotchAccentBrush");
 
         _osdProgressTrack = new Border
         {
-            Width = 54,
-            Height = 3.5,
-            CornerRadius = new CornerRadius(1.75),
+            Width = 56,
+            Height = 4,
+            CornerRadius = new CornerRadius(2),
             Margin = new Thickness(8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            Background = new SolidColorBrush(Color.FromArgb(44, 255, 255, 255)),
             Child = _osdProgressFill,
             Visibility = Visibility.Collapsed
         };
+        _osdProgressTrack.SetResourceReference(Border.BackgroundProperty, "NotchTrackFill");
 
-        // Animated 4-bar audio equalizer (only ticks when actively playing!)
+        // Smooth 4-bar organic audio equalizer (only ticks when actively playing!)
         _eqBarsPanel = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -266,12 +276,12 @@ public sealed class DynamicIslandWindow : Window
             var bar = new Border
             {
                 Width = 2,
-                Height = 4 + (i % 2) * 4,
+                Height = _eqCurrentH[i],
                 CornerRadius = new CornerRadius(1),
-                Margin = new Thickness(i == 0 ? 0 : 1.5, 0, 0, 0),
+                Margin = new Thickness(i == 0 ? 0 : 2, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Bottom
             };
-            bar.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
+            bar.SetResourceReference(Border.BackgroundProperty, "NotchAccentBrush");
             _eqBars[i] = bar;
             _eqBarsPanel.Children.Add(bar);
         }
@@ -302,12 +312,12 @@ public sealed class DynamicIslandWindow : Window
         {
             FontSize = 11,
             FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(7, 0, 0, 0),
+            Margin = new Thickness(8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed
         };
         _focusCompactBadge.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        _focusCompactBadge.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+        _focusCompactBadge.SetResourceReference(TextBlock.ForegroundProperty, "NotchAccentBrush");
         Typography.SetNumeralAlignment(_focusCompactBadge, FontNumeralAlignment.Tabular);
 
         _idleNotchIndicator = new Border
@@ -349,12 +359,12 @@ public sealed class DynamicIslandWindow : Window
         {
             Opacity = 0,
             IsHitTestVisible = false,
-            Margin = new Thickness(16, 12, 16, 14)
+            Margin = new Thickness(16, 12, 16, 16)
         };
         _expandedContainer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         _expandedContainer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-        var headerBar = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        var headerBar = new Grid { Margin = new Thickness(0, 0, 0, 12) };
         headerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         headerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
@@ -371,11 +381,22 @@ public sealed class DynamicIslandWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         };
         modeStrip.Children.Add(MakeModeIconButton(IslandView.Media, VerreIcons.Music, "Now Playing"));
-        modeStrip.Children.Add(MakeModeIconButton(IslandView.Tools, VerreIcons.Sparkles, "Quick Tools"));
+        modeStrip.Children.Add(MakeModeIconButton(IslandView.Tools, VerreIcons.Sparkles, "Quick Actions"));
         modeStrip.Children.Add(MakeModeIconButton(IslandView.Shelf, VerreIcons.Folder, "Drop Shelf"));
         modeStrip.Children.Add(MakeModeIconButton(IslandView.Focus, VerreIcons.Timer, "Focus Timer"));
-        Grid.SetColumn(modeStrip, 1);
-        headerBar.Children.Add(modeStrip);
+
+        var modeTrack = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(2),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = modeStrip
+        };
+        modeTrack.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
+        modeTrack.SetResourceReference(Border.BorderBrushProperty, "NotchBorderBrush");
+        Grid.SetColumn(modeTrack, 1);
+        headerBar.Children.Add(modeTrack);
         _expandedContainer.Children.Add(headerBar);
 
         _mediaView = BuildMediaView(
@@ -385,8 +406,8 @@ public sealed class DynamicIslandWindow : Window
             out _lyricPrev, out _lyricCurrent, out _lyricNext);
 
         _toolsView = BuildToolsView(out _micToolTile, out _micToolLabel, out _micToolIconHost);
-        _shelfView = BuildShelfView(out _shelfList, out _shelfStatusText);
-        _focusView = BuildFocusView(out _focusPhaseLabel, out _focusTimeLabel, out _focusProgressFill, out _focusStartPauseBtn, out _focusSessionsLabel);
+        _shelfView = BuildShelfView(out _shelfList, out _shelfDropZone, out _shelfStatusText, out _shelfDragAllBtn, out _shelfZipBtn, out _shelfClearBtn);
+        _focusView = BuildFocusView(out _focusPhaseLabel, out _focusTimeLabel, out _focusProgressTrack, out _focusProgressFill, out _focusStartPauseBtn, out _focusSessionsLabel);
 
         var bodyHost = new Grid();
         bodyHost.Children.Add(_mediaView);
@@ -457,7 +478,7 @@ public sealed class DynamicIslandWindow : Window
         _tickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         _tickTimer.Tick += (_, _) => UpdateTimelineAndLyrics();
 
-        _eqTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(95) };
+        _eqTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
         _eqTimer.Tick += (_, _) => AnimateEqualizerBars();
 
         // Interactions on the obsidian capsule
@@ -560,15 +581,18 @@ public sealed class DynamicIslandWindow : Window
         double screenWidth = mon is not null ? mon.BoundsPx.Width / scale : SystemParameters.PrimaryScreenWidth;
 
         bool isMacNotch = _settingsStore.Current.Notch.Style == NotchVisualStyle.MacNotch;
-        Left = screenLeft + ((screenWidth - HostWindowWidth) / 2.0);
-        Top = isMacNotch ? screenTop : screenTop + 3;
+        double barH = Math.Clamp(_settingsStore.Current.TopBar.HeightPx, 26, 44);
+        double compactH = isMacNotch ? barH : Math.Max(22, barH - 6);
+
+        Left = Math.Round(screenLeft + ((screenWidth - HostWindowWidth) / 2.0));
+        Top = isMacNotch
+            ? screenTop
+            : Math.Round(screenTop + Math.Max(2, (barH - compactH) / 2.0));
 
         _leftEar.Visibility = isMacNotch ? Visibility.Visible : Visibility.Collapsed;
         _rightEar.Visibility = isMacNotch ? Visibility.Visible : Visibility.Collapsed;
         _capsuleBorder.BorderThickness = isMacNotch ? new Thickness(0, 0, 0, 1) : new Thickness(1);
-
-        double barH = Math.Clamp(_settingsStore.Current.TopBar.HeightPx, 26, 44);
-        _compactStrip.Height = isMacNotch ? barH : Math.Max(24, barH - 4);
+        _compactStrip.Height = compactH;
 
         RefreshVisualState(animate: false);
     }
@@ -626,7 +650,8 @@ public sealed class DynamicIslandWindow : Window
             FocusPhase.Break => snap.IsRunning ? "Short Break" : "Break Ready",
             _ => "Focus Timer"
         };
-        _focusProgressFill.Width = snap.Progress01 * 384.0;
+        double trackW = _focusProgressTrack.ActualWidth > 20 ? _focusProgressTrack.ActualWidth : 392.0;
+        _focusProgressFill.Width = snap.Progress01 * trackW;
         _focusStartPauseBtn.Content = snap.IsRunning ? "Pause" : snap.Phase == FocusPhase.Break ? "Start Break" : "Start Focus";
         _focusSessionsLabel.Text = snap.CompletedSessions == 0
             ? "Ready when you are"
@@ -637,15 +662,28 @@ public sealed class DynamicIslandWindow : Window
     public void RefreshShelf()
     {
         _shelfList.Children.Clear();
-        _shelfStatusText.Text = _shelfFiles.Count == 0
-            ? "Drop files here or click Stash Clipboard to carry items across workspaces"
-            : $"{_shelfFiles.Count} item{(_shelfFiles.Count == 1 ? "" : "s")} ready · Drag any chip out into another app";
+        bool hasItems = _shelfFiles.Count > 0;
+        _shelfDropZone.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
+        _shelfStatusText.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
+        _shelfStatusText.Text = $"{_shelfFiles.Count} item{(_shelfFiles.Count == 1 ? "" : "s")} ready · Drag any chip into another app";
+
+        SetIslandPillEnabled(_shelfDragAllBtn, hasItems, isAccent: true);
+        SetIslandPillEnabled(_shelfZipBtn, hasItems, isAccent: false);
+        SetIslandPillEnabled(_shelfClearBtn, hasItems, isAccent: false);
 
         foreach (string path in _shelfFiles.ToList())
         {
             _shelfList.Children.Add(BuildShelfChip(path));
         }
         RefreshVisualState(animate: true);
+    }
+
+    private static void SetIslandPillEnabled(Border pill, bool enabled, bool isAccent)
+    {
+        pill.IsHitTestVisible = enabled;
+        pill.Opacity = enabled ? 1.0 : 0.36;
+        if (isAccent)
+            pill.SetResourceReference(Border.BackgroundProperty, enabled ? "NotchAccentSoftFill" : "NotchSubtleFill");
     }
 
     public void Expand(bool autoSelectContext)
@@ -697,13 +735,15 @@ public sealed class DynamicIslandWindow : Window
 
         foreach (var kv in _modeButtons)
         {
-            kv.Value.SetResourceReference(
-                Border.BackgroundProperty,
-                kv.Key == view ? "NotchHoverFill" : "NotchSubtleFill");
-            kv.Value.Opacity = kv.Key == view ? 1.0 : 0.65;
+            bool active = kv.Key == view;
+            if (active)
+                kv.Value.SetResourceReference(Border.BackgroundProperty, "NotchHoverFill");
+            else
+                kv.Value.Background = Brushes.Transparent;
+            kv.Value.Opacity = active ? 1.0 : 0.56;
         }
 
-        _ambientWash.Opacity = (view == IslandView.Media && _mediaSnap.HasSession) ? 0.24 : 0.0;
+        _ambientWash.Opacity = (view == IslandView.Media && _mediaSnap.HasSession) ? 1.0 : 0.0;
 
         if (_isExpanded)
             AnimateCapsuleGeometry(SpringConfig.OsdMorph);
@@ -728,7 +768,7 @@ public sealed class DynamicIslandWindow : Window
             _eqBarsPanel.Visibility = Visibility.Collapsed;
             _focusCompactBadge.Visibility = Visibility.Collapsed;
 
-            _osdIconHost.Child = VerreIcons.CreateFixed(ResolveOsdIconPath(osd), 13, (Brush)Application.Current.FindResource("NotchTextPrimary"));
+            _osdIconHost.Child = VerreIcons.Create(ResolveOsdIconPath(osd), 13, "NotchTextPrimary");
             _osdIconHost.Visibility = Visibility.Visible;
             _compactLabel.Text = osd.Title;
             _compactLabel.Visibility = Visibility.Visible;
@@ -736,7 +776,7 @@ public sealed class DynamicIslandWindow : Window
             if (osd.Progress01 is double prog)
             {
                 _osdProgressTrack.Visibility = Visibility.Visible;
-                _osdProgressFill.Width = Math.Clamp(prog, 0.0, 1.0) * 54.0;
+                _osdProgressFill.Width = Math.Clamp(prog, 0.0, 1.0) * 56.0;
             }
             else
             {
@@ -803,7 +843,7 @@ public sealed class DynamicIslandWindow : Window
                 _idleNotchIndicator.Visibility = Visibility.Collapsed;
                 _miniArtHost.Visibility = Visibility.Collapsed;
                 _eqBarsPanel.Visibility = Visibility.Collapsed;
-                _osdIconHost.Child = VerreIcons.CreateFixed(VerreIcons.Folder, 12.5, (Brush)Application.Current.FindResource("NotchTextSecondary"));
+                _osdIconHost.Child = VerreIcons.Create(VerreIcons.Folder, 12.5, "NotchTextSecondary");
                 _osdIconHost.Visibility = Visibility.Visible;
                 _compactLabel.Text = $"{_shelfFiles.Count} on shelf";
                 _compactLabel.Visibility = Visibility.Visible;
@@ -836,19 +876,19 @@ public sealed class DynamicIslandWindow : Window
     {
         bool isMacNotch = _settingsStore.Current.Notch.Style == NotchVisualStyle.MacNotch;
         double barH = Math.Clamp(_settingsStore.Current.TopBar.HeightPx, 26, 44);
-        double compactH = isMacNotch ? barH : Math.Max(24, barH - 4);
+        double compactH = isMacNotch ? barH : Math.Max(22, barH - 6);
 
         if (_isExpanded)
         {
             double expH = _activeView switch
             {
-                IslandView.Media => HasActiveLyricsToShow() ? 228 : 174,
-                IslandView.Tools => 178,
-                IslandView.Shelf => _shelfFiles.Count == 0 ? 182 : Math.Min(268, 168 + (_shelfFiles.Count * 36)),
-                IslandView.Focus => 206,
-                _ => 182
+                IslandView.Media => HasActiveLyricsToShow() ? 232 : 176,
+                IslandView.Tools => 186,
+                IslandView.Shelf => _shelfFiles.Count == 0 ? 184 : Math.Min(272, 168 + (_shelfFiles.Count * 36)),
+                IslandView.Focus => 224,
+                _ => 184
             };
-            return (ExpandedWidth, expH, 22);
+            return (ExpandedWidth, expH, 20);
         }
 
         double compactW;
@@ -880,9 +920,11 @@ public sealed class DynamicIslandWindow : Window
         _springHost.Animate(_radiusSpring, tr, r =>
         {
             double cr = Math.Max(4, r);
-            _capsuleBorder.CornerRadius = isMacNotch
+            var radius = isMacNotch
                 ? new CornerRadius(0, 0, cr, cr)
                 : new CornerRadius(cr);
+            _capsuleBorder.CornerRadius = radius;
+            _ambientWash.CornerRadius = radius;
         }, config);
 
         _springHost.Animate(_expandSpring, targetExpand, p =>
@@ -907,7 +949,9 @@ public sealed class DynamicIslandWindow : Window
 
         _capsuleBorder.Width = tw;
         _capsuleBorder.Height = th;
-        _capsuleBorder.CornerRadius = isMacNotch ? new CornerRadius(0, 0, tr, tr) : new CornerRadius(tr);
+        var snapRadius = isMacNotch ? new CornerRadius(0, 0, tr, tr) : new CornerRadius(tr);
+        _capsuleBorder.CornerRadius = snapRadius;
+        _ambientWash.CornerRadius = snapRadius;
         _compactStrip.Opacity = _isExpanded ? 0.0 : 1.0;
         _expandedContainer.Opacity = _isExpanded ? 1.0 : 0.0;
     }
@@ -985,15 +1029,24 @@ public sealed class DynamicIslandWindow : Window
     {
         var pill = new Border
         {
-            Width = 26,
-            Height = 24,
-            CornerRadius = new CornerRadius(7),
-            Margin = new Thickness(4, 0, 0, 0),
+            Width = 28,
+            Height = 22,
+            CornerRadius = new CornerRadius(6),
+            Background = Brushes.Transparent,
             Cursor = Cursors.Hand,
             ToolTip = tooltip,
-            Child = VerreIcons.CreateFixed(iconPath, 12.5, (Brush)Application.Current.FindResource("NotchTextPrimary"))
+            Child = VerreIcons.Create(iconPath, 12, "NotchTextPrimary")
         };
-        pill.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
+        pill.MouseEnter += (_, _) =>
+        {
+            if (_activeView != view)
+                pill.Opacity = 0.92;
+        };
+        pill.MouseLeave += (_, _) =>
+        {
+            if (_activeView != view)
+                pill.Opacity = 0.56;
+        };
         pill.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
@@ -1022,16 +1075,16 @@ public sealed class DynamicIslandWindow : Window
         var panel = new StackPanel();
 
         var topRow = new Grid();
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(64) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        coverImage = new Image { Width = 58, Height = 58, Stretch = Stretch.UniformToFill };
+        coverImage = new Image { Width = 56, Height = 56, Stretch = Stretch.UniformToFill };
         RenderOptions.SetBitmapScalingMode(coverImage, BitmapScalingMode.HighQuality);
 
         coverFallback = new Border
         {
-            Child = VerreIcons.CreateFixed(VerreIcons.Music, 22, (Brush)Application.Current.FindResource("NotchTextMuted")),
+            Child = VerreIcons.Create(VerreIcons.Music, 22, "NotchTextMuted"),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -1042,15 +1095,15 @@ public sealed class DynamicIslandWindow : Window
 
         var artBorder = new Border
         {
-            Width = 58,
-            Height = 58,
-            CornerRadius = new CornerRadius(12),
-            ClipToBounds = true,
+            Width = 56,
+            Height = 56,
+            CornerRadius = new CornerRadius(10),
             Cursor = Cursors.Hand,
             ToolTip = "Click to focus media app",
             Child = artGrid
         };
         artBorder.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
+        VerreUiChrome.AttachRoundedClip(artBorder, 10);
         artBorder.MouseLeftButtonUp += (_, e) =>
         {
             e.Handled = true;
@@ -1059,11 +1112,11 @@ public sealed class DynamicIslandWindow : Window
         };
         topRow.Children.Add(artBorder);
 
-        var metaStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 10, 0) };
+        var metaStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 12, 0) };
         titleText = new TextBlock
         {
             Text = "Nothing playing",
-            FontSize = 13.5,
+            FontSize = 13,
             FontWeight = FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
@@ -1082,7 +1135,7 @@ public sealed class DynamicIslandWindow : Window
         sessionSwitcherRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
-            Margin = new Thickness(0, 5, 0, 0),
+            Margin = new Thickness(0, 6, 0, 0),
             Visibility = Visibility.Collapsed
         };
 
@@ -1100,7 +1153,7 @@ public sealed class DynamicIslandWindow : Window
         topRow.Children.Add(transport);
         panel.Children.Add(topRow);
 
-        var seekGrid = new Grid { Margin = new Thickness(0, 10, 0, 0) };
+        var seekGrid = new Grid { Margin = new Thickness(0, 12, 0, 0) };
         seekGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         seekGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         seekGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
@@ -1108,8 +1161,8 @@ public sealed class DynamicIslandWindow : Window
         elapsedText = MakeTimeLabel("0:00", HorizontalAlignment.Left);
         durationText = MakeTimeLabel("0:00", HorizontalAlignment.Right);
 
-        seekSlider = new Slider { Minimum = 0, Maximum = 100, Value = 0, Margin = new Thickness(6, 0, 6, 0) };
-        seekSlider.SetResourceReference(FrameworkElement.StyleProperty, "LiquidSliderStyle");
+        seekSlider = new Slider { Minimum = 0, Maximum = 100, Value = 0, Margin = new Thickness(4, 0, 4, 0) };
+        seekSlider.SetResourceReference(FrameworkElement.StyleProperty, "NotchSliderStyle");
         seekSlider.PreviewMouseLeftButtonDown += (_, _) => _isDraggingSeek = true;
         seekSlider.PreviewMouseLeftButtonUp += (_, _) =>
         {
@@ -1150,11 +1203,11 @@ public sealed class DynamicIslandWindow : Window
         var grid = new Grid();
         for (int c = 0; c < 4; c++)
         {
-            if (c > 0) grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
+            if (c > 0) grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         }
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(7) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(8) });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         void Place(UIElement el, int row, int col)
@@ -1189,7 +1242,7 @@ public sealed class DynamicIslandWindow : Window
         iconHost = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Center,
-            Child = VerreIcons.CreateFixed(iconPath, 16, (Brush)Application.Current.FindResource("NotchTextPrimary"))
+            Child = VerreIcons.Create(iconPath, 16, "NotchTextPrimary")
         };
 
         titleBlock = new TextBlock
@@ -1202,7 +1255,7 @@ public sealed class DynamicIslandWindow : Window
             TextTrimming = TextTrimming.CharacterEllipsis
         };
         titleBlock.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        titleBlock.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextPrimary");
+        titleBlock.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextSecondary");
 
         var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         stack.Children.Add(iconHost);
@@ -1210,17 +1263,27 @@ public sealed class DynamicIslandWindow : Window
 
         var tile = new Border
         {
-            Height = 56,
-            CornerRadius = new CornerRadius(11),
-            Padding = new Thickness(6, 8, 6, 8),
+            Height = 58,
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            BorderBrush = Brushes.Transparent,
+            Padding = new Thickness(8, 8, 8, 8),
             Cursor = Cursors.Hand,
             ToolTip = tooltip,
             Child = stack
         };
         tile.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
-        tile.MouseEnter += (_, _) => tile.SetResourceReference(Border.BackgroundProperty, "NotchHoverFill");
+        var capturedTitle = titleBlock;
+        tile.MouseEnter += (_, _) =>
+        {
+            tile.SetResourceReference(Border.BackgroundProperty, "NotchHoverFill");
+            tile.SetResourceReference(Border.BorderBrushProperty, "NotchBorderBrush");
+            capturedTitle.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextPrimary");
+        };
         tile.MouseLeave += (_, _) =>
         {
+            tile.BorderBrush = Brushes.Transparent;
+            capturedTitle.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextSecondary");
             if (tile == _micToolTile && _privacySnap.IsMicMuted)
                 tile.Background = new SolidColorBrush(Color.FromArgb(62, 255, 92, 92));
             else
@@ -1230,19 +1293,64 @@ public sealed class DynamicIslandWindow : Window
         return tile;
     }
 
-    private UIElement BuildShelfView(out StackPanel shelfList, out TextBlock statusText)
+    private UIElement BuildShelfView(
+        out StackPanel shelfList,
+        out Border dropZone,
+        out TextBlock statusText,
+        out Border dragAllBtn,
+        out Border zipBtn,
+        out Border clearBtn)
     {
         var panel = new StackPanel();
 
         statusText = new TextBlock
         {
-            Text = "Drop files here or stash a clipboard screenshot to carry across workspaces",
+            Text = string.Empty,
             FontSize = 11,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(2, 0, 2, 8)
+            Margin = new Thickness(2, 0, 2, 8),
+            Visibility = Visibility.Collapsed
         };
         statusText.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextSecondary");
         panel.Children.Add(statusText);
+
+        var dropStack = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        dropStack.Children.Add(VerreIcons.Create(VerreIcons.Folder, 18, "NotchTextMuted"));
+        var dropHint = new TextBlock
+        {
+            Text = "Drop files here to carry across workspaces",
+            FontSize = 11.5,
+            Margin = new Thickness(0, 6, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        dropHint.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextSecondary");
+        dropStack.Children.Add(dropHint);
+
+        var dashedRect = new Rectangle
+        {
+            RadiusX = 10,
+            RadiusY = 10,
+            StrokeThickness = 1,
+            StrokeDashArray = new DoubleCollection { 4, 4 },
+            IsHitTestVisible = false
+        };
+        dashedRect.SetResourceReference(Shape.StrokeProperty, "NotchBorderBrush");
+
+        var dropGrid = new Grid { Height = 76 };
+        dropGrid.Children.Add(dashedRect);
+        dropGrid.Children.Add(dropStack);
+
+        dropZone = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            Margin = new Thickness(0, 0, 0, 4),
+            Child = dropGrid
+        };
+        dropZone.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
+        panel.Children.Add(dropZone);
 
         shelfList = new StackPanel();
         var scroller = new ScrollViewer { MaxHeight = 128, Content = shelfList };
@@ -1251,15 +1359,16 @@ public sealed class DynamicIslandWindow : Window
 
         var actionsRow = new Grid { Margin = new Thickness(0, 8, 0, 0) };
         actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var dragAll = MakeIslandActionPill("Drag All Out", accent: true, () => { });
-        dragAll.MouseMove += (_, e) =>
+        dragAllBtn = MakeIslandActionPill("Drag All Out", accent: true, () => { });
+        var capturedDrag = dragAllBtn;
+        dragAllBtn.MouseMove += (_, e) =>
         {
             if (e.LeftButton == MouseButtonState.Pressed && _shelfFiles.Count > 0)
             {
@@ -1267,27 +1376,31 @@ public sealed class DynamicIslandWindow : Window
                 try
                 {
                     var data = new DataObject(DataFormats.FileDrop, _shelfFiles.ToArray());
-                    DragDrop.DoDragDrop(dragAll, data, DragDropEffects.Copy | DragDropEffects.Move);
+                    DragDrop.DoDragDrop(capturedDrag, data, DragDropEffects.Copy | DragDropEffects.Move);
                 }
                 finally { _isDraggingOut = false; }
             }
         };
 
         var stashClip = MakeIslandActionPill("+ Clipboard", accent: false, StashFromClipboard);
-        var zipAll = MakeIslandActionPill("Zip", accent: false, ZipShelfItems);
-        var clearBtn = MakeIslandActionPill("Clear", accent: false, () =>
+        zipBtn = MakeIslandActionPill("Zip", accent: false, ZipShelfItems);
+        clearBtn = MakeIslandActionPill("Clear", accent: false, () =>
         {
             _shelfFiles.Clear();
             RefreshShelf();
         });
 
-        Grid.SetColumn(dragAll, 0);
+        SetIslandPillEnabled(dragAllBtn, false, isAccent: true);
+        SetIslandPillEnabled(zipBtn, false, isAccent: false);
+        SetIslandPillEnabled(clearBtn, false, isAccent: false);
+
+        Grid.SetColumn(dragAllBtn, 0);
         Grid.SetColumn(stashClip, 2);
-        Grid.SetColumn(zipAll, 4);
+        Grid.SetColumn(zipBtn, 4);
         Grid.SetColumn(clearBtn, 6);
-        actionsRow.Children.Add(dragAll);
+        actionsRow.Children.Add(dragAllBtn);
         actionsRow.Children.Add(stashClip);
-        actionsRow.Children.Add(zipAll);
+        actionsRow.Children.Add(zipBtn);
         actionsRow.Children.Add(clearBtn);
         panel.Children.Add(actionsRow);
 
@@ -1318,21 +1431,22 @@ public sealed class DynamicIslandWindow : Window
                 img.Source = bi;
             }
             catch { }
-            thumb = new Border
+            var thumbBorder = new Border
             {
-                Width = 22,
-                Height = 22,
-                CornerRadius = new CornerRadius(5),
-                ClipToBounds = true,
+                Width = 24,
+                Height = 24,
+                CornerRadius = new CornerRadius(4),
                 Child = img
             };
+            VerreUiChrome.AttachRoundedClip(thumbBorder, 4);
+            thumb = thumbBorder;
         }
         else
         {
-            thumb = VerreIcons.CreateFixed(
+            thumb = VerreIcons.Create(
                 Directory.Exists(path) ? VerreIcons.Folder : VerreIcons.FileDoc,
                 14,
-                (Brush)Application.Current.FindResource("NotchTextSecondary"));
+                "NotchTextSecondary");
         }
 
         var name = new TextBlock
@@ -1397,14 +1511,14 @@ public sealed class DynamicIslandWindow : Window
     {
         var b = new Border
         {
-            Width = 22,
-            Height = 22,
+            Width = 24,
+            Height = 24,
             CornerRadius = new CornerRadius(6),
-            Margin = new Thickness(3, 0, 0, 0),
+            Margin = new Thickness(4, 0, 0, 0),
             Cursor = Cursors.Hand,
             ToolTip = tooltip,
             Background = Brushes.Transparent,
-            Child = VerreIcons.CreateFixed(iconPath, 11.5, (Brush)Application.Current.FindResource("NotchTextSecondary"))
+            Child = VerreIcons.Create(iconPath, 12, "NotchTextSecondary")
         };
         b.MouseEnter += (_, _) => b.SetResourceReference(Border.BackgroundProperty, "NotchHoverFill");
         b.MouseLeave += (_, _) => b.Background = Brushes.Transparent;
@@ -1504,6 +1618,7 @@ public sealed class DynamicIslandWindow : Window
     private UIElement BuildFocusView(
         out TextBlock phaseLabel,
         out TextBlock timeLabel,
+        out Border progressTrack,
         out Border progressFill,
         out Button startPauseBtn,
         out TextBlock sessionsLabel)
@@ -1514,6 +1629,7 @@ public sealed class DynamicIslandWindow : Window
         {
             Text = "Focus Timer",
             FontSize = 11,
+            FontWeight = FontWeights.Medium,
             HorizontalAlignment = HorizontalAlignment.Center
         };
         phaseLabel.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextSecondary");
@@ -1521,10 +1637,10 @@ public sealed class DynamicIslandWindow : Window
         timeLabel = new TextBlock
         {
             Text = "25:00",
-            FontSize = 34,
+            FontSize = 32,
             FontWeight = FontWeights.SemiBold,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 2, 0, 6)
+            Margin = new Thickness(0, 2, 0, 8)
         };
         timeLabel.SetResourceReference(TextBlock.FontFamilyProperty, "FontDisplay");
         timeLabel.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextPrimary");
@@ -1537,41 +1653,103 @@ public sealed class DynamicIslandWindow : Window
             CornerRadius = new CornerRadius(2),
             HorizontalAlignment = HorizontalAlignment.Left
         };
-        progressFill.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
+        progressFill.SetResourceReference(Border.BackgroundProperty, "NotchAccentBrush");
 
-        var track = new Border
+        progressTrack = new Border
         {
-            Width = 384,
             Height = 4,
             CornerRadius = new CornerRadius(2),
-            Background = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)),
-            Margin = new Thickness(0, 0, 0, 10),
+            Margin = new Thickness(0, 0, 0, 12),
             Child = progressFill
         };
+        progressTrack.SetResourceReference(Border.BackgroundProperty, "NotchTrackFill");
 
-        var controlsRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-        controlsRow.Children.Add(MakeIslandButton("15m", false, () => { _focus.SetPreset(15, 3); RefreshFocus(); }));
-        controlsRow.Children.Add(MakeIslandButton("25m", false, () => { _focus.SetPreset(25, 5); RefreshFocus(); }));
-        controlsRow.Children.Add(MakeIslandButton("50m", false, () => { _focus.SetPreset(50, 10); RefreshFocus(); }));
+        // Separated clean hierarchy: Duration presets (left segmented pill) + Primary Start/Pause + Reset (right)
+        var actionBar = new Grid();
+        actionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        actionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        actionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var presetStrip = new StackPanel { Orientation = Orientation.Horizontal };
+        int[] presets = [15, 25, 50];
+        foreach (int mins in presets)
+        {
+            int m = mins;
+            var chip = new Border
+            {
+                Padding = new Thickness(8, 4, 8, 4),
+                CornerRadius = new CornerRadius(6),
+                Cursor = Cursors.Hand,
+                Background = Brushes.Transparent,
+                Child = new TextBlock
+                {
+                    Text = $"{m}m",
+                    FontSize = 11,
+                    FontWeight = FontWeights.Medium
+                }
+            };
+            ((TextBlock)chip.Child).SetResourceReference(TextBlock.ForegroundProperty, "NotchTextSecondary");
+            chip.MouseLeftButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                _focus.SetPreset(m, Math.Max(3, m / 5));
+                HighlightFocusPreset(m);
+                RefreshFocus();
+            };
+            _focusPresetChips[m] = chip;
+            presetStrip.Children.Add(chip);
+        }
+        HighlightFocusPreset(25);
+
+        var presetTrack = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(2),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = presetStrip
+        };
+        presetTrack.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
+
+        var primaryRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         startPauseBtn = MakeIslandButton("Start Focus", true, () => { _focus.TogglePause(); RefreshFocus(); });
-        controlsRow.Children.Add(startPauseBtn);
-        controlsRow.Children.Add(MakeIslandButton("Reset", false, () => { _focus.Reset(); RefreshFocus(); }));
+        var resetBtn = MakeIslandButton("Reset", false, () => { _focus.Reset(); RefreshFocus(); });
+        primaryRow.Children.Add(startPauseBtn);
+        primaryRow.Children.Add(resetBtn);
+        Grid.SetColumn(primaryRow, 2);
+
+        actionBar.Children.Add(presetTrack);
+        actionBar.Children.Add(primaryRow);
 
         sessionsLabel = new TextBlock
         {
             Text = "Ready when you are",
-            FontSize = 10.5,
+            FontSize = 11,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 8, 0, 0)
+            Margin = new Thickness(0, 10, 0, 0)
         };
         sessionsLabel.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextMuted");
 
         panel.Children.Add(phaseLabel);
         panel.Children.Add(timeLabel);
-        panel.Children.Add(track);
-        panel.Children.Add(controlsRow);
+        panel.Children.Add(progressTrack);
+        panel.Children.Add(actionBar);
         panel.Children.Add(sessionsLabel);
         return panel;
+    }
+
+    private void HighlightFocusPreset(int activeMinutes)
+    {
+        foreach (var kv in _focusPresetChips)
+        {
+            bool active = kv.Key == activeMinutes;
+            if (active)
+                kv.Value.SetResourceReference(Border.BackgroundProperty, "NotchHoverFill");
+            else
+                kv.Value.Background = Brushes.Transparent;
+
+            if (kv.Value.Child is TextBlock tb)
+                tb.SetResourceReference(TextBlock.ForegroundProperty, active ? "NotchTextPrimary" : "NotchTextSecondary");
+        }
     }
 
     private void UpdateMediaUi()
@@ -1582,7 +1760,7 @@ public sealed class DynamicIslandWindow : Window
             _artistText.Text = "Start audio in Spotify, Chrome, or VLC";
             _coverImage.Source = null;
             _coverFallback.Visibility = Visibility.Visible;
-            _playPauseIconHost.Child = VerreIcons.CreateFixed(VerreIcons.PlayFilled, 14, (Brush)Application.Current.FindResource("NotchTextPrimary"), filled: true);
+            _playPauseIconHost.Child = VerreIcons.Create(VerreIcons.PlayFilled, 14, "NotchTextPrimary", filled: true, opticalOffsetX: 1.5);
             _seekSlider.IsEnabled = false;
             _seekSlider.Value = 0;
             _elapsedText.Text = "0:00";
@@ -1594,11 +1772,12 @@ public sealed class DynamicIslandWindow : Window
 
         _titleText.Text = _mediaSnap.Title;
         _artistText.Text = string.IsNullOrWhiteSpace(_mediaSnap.Artist) ? _mediaSnap.Album : _mediaSnap.Artist;
-        _playPauseIconHost.Child = VerreIcons.CreateFixed(
+        _playPauseIconHost.Child = VerreIcons.Create(
             _mediaSnap.IsPlaying ? VerreIcons.PauseFilled : VerreIcons.PlayFilled,
             14,
-            (Brush)Application.Current.FindResource("NotchTextPrimary"),
-            filled: true);
+            "NotchTextPrimary",
+            filled: true,
+            opticalOffsetX: _mediaSnap.IsPlaying ? 0 : 1.5);
 
         var bmp = BitmapHelper.FromBytes(_mediaSnap.ThumbnailBytes, decodePixelWidth: 128);
         _coverImage.Source = bmp;
@@ -1632,18 +1811,22 @@ public sealed class DynamicIslandWindow : Window
         try
         {
             var color = SampleDominantColor(bmp);
-            var grad = new RadialGradientBrush(
-                Color.FromArgb(145, color.R, color.G, color.B),
-                Color.FromArgb(0, color.R, color.G, color.B))
+            // Diagonal LinearGradientBrush avoids WPF MilCore's RadialGradientBrush white-ring artifact
+            // on dynamically resizing AllowsTransparency=True layered windows.
+            var grad = new LinearGradientBrush
             {
-                GradientOrigin = new Point(0.18, 0.25),
-                Center = new Point(0.18, 0.25),
-                RadiusX = 0.78,
-                RadiusY = 0.92
+                StartPoint = new Point(0.0, 0.0),
+                EndPoint = new Point(0.85, 1.0),
+                GradientStops = new GradientStopCollection
+                {
+                    new(Color.FromArgb(62, color.R, color.G, color.B), 0.0),
+                    new(Color.FromArgb(24, color.R, color.G, color.B), 0.45),
+                    new(Color.FromArgb(0, color.R, color.G, color.B), 1.0)
+                }
             };
             grad.Freeze();
             _ambientWash.Background = grad;
-            _ambientWash.Opacity = _activeView == IslandView.Media ? 0.28 : 0.0;
+            _ambientWash.Opacity = _activeView == IslandView.Media ? 1.0 : 0.0;
         }
         catch
         {
@@ -1697,21 +1880,23 @@ public sealed class DynamicIslandWindow : Window
         foreach (var s in sessions.Take(3))
         {
             string sid = s.Id;
+            var chipLbl = new TextBlock
+            {
+                Text = s.AppName,
+                FontSize = 10,
+                FontWeight = s.IsActive ? FontWeights.SemiBold : FontWeights.Normal
+            };
+            chipLbl.SetResourceReference(TextBlock.ForegroundProperty, s.IsActive ? "NotchTextPrimary" : "NotchTextSecondary");
+
             var chip = new Border
             {
-                CornerRadius = new CornerRadius(5),
+                CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(6, 2, 6, 2),
                 Margin = new Thickness(0, 0, 4, 0),
                 Cursor = Cursors.Hand,
-                Child = new TextBlock
-                {
-                    Text = s.AppName,
-                    FontSize = 10,
-                    FontWeight = s.IsActive ? FontWeights.SemiBold : FontWeights.Normal,
-                    Foreground = (Brush)Application.Current.FindResource(s.IsActive ? "NotchTextPrimary" : "NotchTextSecondary")
-                }
+                Child = chipLbl
             };
-            chip.SetResourceReference(Border.BackgroundProperty, s.IsActive ? "AccentSoftFill" : "NotchSubtleFill");
+            chip.SetResourceReference(Border.BackgroundProperty, s.IsActive ? "NotchAccentSoftFill" : "NotchSubtleFill");
             chip.MouseLeftButtonUp += (_, e) =>
             {
                 e.Handled = true;
@@ -1725,10 +1910,10 @@ public sealed class DynamicIslandWindow : Window
     {
         bool muted = _privacySnap.IsMicMuted;
         _micToolLabel.Text = muted ? "Mic Muted" : _privacySnap.IsMicInUse ? $"Mic · {_privacySnap.MicAppName}" : "Mic Live";
-        _micToolIconHost.Child = VerreIcons.CreateFixed(
+        _micToolIconHost.Child = VerreIcons.Create(
             muted ? VerreIcons.MicOff : VerreIcons.Mic,
             16,
-            (Brush)Application.Current.FindResource(muted ? "StateDangerBrush" : _privacySnap.IsMicInUse ? "PrivacyMicBrush" : "NotchTextPrimary"));
+            muted ? "StateDangerBrush" : _privacySnap.IsMicInUse ? "PrivacyMicBrush" : "NotchTextPrimary");
         if (muted)
             _micToolTile.Background = new SolidColorBrush(Color.FromArgb(62, 255, 92, 92));
         else
@@ -1776,7 +1961,13 @@ public sealed class DynamicIslandWindow : Window
     {
         if (!_mediaSnap.IsPlaying) return;
         for (int i = 0; i < _eqBars.Length; i++)
-            _eqBars[i].Height = _eqRng.Next(3, 12);
+        {
+            _eqPhase[i] += _eqSpeed[i];
+            double wave = 0.5 + 0.5 * Math.Sin(_eqPhase[i]) * Math.Cos(_eqPhase[i] * 0.43 + i);
+            double target = 3.0 + (wave * 9.0);
+            _eqCurrentH[i] += (target - _eqCurrentH[i]) * 0.38;
+            _eqBars[i].Height = Math.Clamp(_eqCurrentH[i], 2.5, 12.0);
+        }
     }
 
     private void HandleFileDrop(DragEventArgs e)
@@ -1821,18 +2012,19 @@ public sealed class DynamicIslandWindow : Window
 
     private static Border MakeMediaButton(string iconPath, string tooltip, Action onClick, bool primary, out Border iconHost)
     {
+        bool isPlay = string.Equals(iconPath, VerreIcons.PlayFilled, StringComparison.Ordinal);
         iconHost = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Child = VerreIcons.CreateFixed(iconPath, primary ? 14 : 11.5, (Brush)Application.Current.FindResource("NotchTextPrimary"), filled: true)
+            Child = VerreIcons.Create(iconPath, primary ? 14 : 11.5, "NotchTextPrimary", filled: true, opticalOffsetX: isPlay ? 1.5 : 0)
         };
 
         var btn = new Border
         {
-            Width = primary ? 34 : 26,
-            Height = primary ? 34 : 26,
-            CornerRadius = new CornerRadius(primary ? 17 : 13),
+            Width = primary ? 36 : 28,
+            Height = primary ? 36 : 28,
+            CornerRadius = new CornerRadius(primary ? 18 : 14),
             Margin = new Thickness(2, 0, 2, 0),
             Cursor = Cursors.Hand,
             ToolTip = tooltip,
@@ -1843,7 +2035,7 @@ public sealed class DynamicIslandWindow : Window
         else
             btn.Background = Brushes.Transparent;
 
-        btn.MouseEnter += (_, _) => btn.SetResourceReference(Border.BackgroundProperty, primary ? "AccentSoftFill" : "NotchSubtleFill");
+        btn.MouseEnter += (_, _) => btn.SetResourceReference(Border.BackgroundProperty, primary ? "NotchAccentSoftFill" : "NotchSubtleFill");
         btn.MouseLeave += (_, _) =>
         {
             if (primary) btn.SetResourceReference(Border.BackgroundProperty, "NotchHoverFill");
@@ -1855,23 +2047,25 @@ public sealed class DynamicIslandWindow : Window
 
     private static Border MakeIslandActionPill(string text, bool accent, Action onClick)
     {
+        var lbl = new TextBlock
+        {
+            Text = text,
+            FontSize = 11,
+            FontWeight = accent ? FontWeights.SemiBold : FontWeights.Medium,
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        lbl.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextPrimary");
+
         var pill = new Border
         {
-            CornerRadius = new CornerRadius(8),
+            CornerRadius = new CornerRadius(6),
             Padding = new Thickness(10, 6, 10, 6),
             Cursor = Cursors.Hand,
-            Child = new TextBlock
-            {
-                Text = text,
-                FontSize = 11,
-                FontWeight = accent ? FontWeights.SemiBold : FontWeights.Medium,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Foreground = (Brush)Application.Current.FindResource("NotchTextPrimary")
-            }
+            Child = lbl
         };
-        pill.SetResourceReference(Border.BackgroundProperty, accent ? "AccentSoftFill" : "NotchSubtleFill");
+        pill.SetResourceReference(Border.BackgroundProperty, accent ? "NotchAccentSoftFill" : "NotchSubtleFill");
         pill.MouseEnter += (_, _) => pill.SetResourceReference(Border.BackgroundProperty, "NotchHoverFill");
-        pill.MouseLeave += (_, _) => pill.SetResourceReference(Border.BackgroundProperty, accent ? "AccentSoftFill" : "NotchSubtleFill");
+        pill.MouseLeave += (_, _) => pill.SetResourceReference(Border.BackgroundProperty, accent ? "NotchAccentSoftFill" : "NotchSubtleFill");
         pill.MouseLeftButtonUp += (_, e) => { e.Handled = true; onClick(); };
         return pill;
     }
@@ -1882,12 +2076,12 @@ public sealed class DynamicIslandWindow : Window
         {
             Content = text,
             FontSize = 11.5,
-            FontWeight = accent ? FontWeights.SemiBold : FontWeights.Normal,
-            Padding = new Thickness(10, 5, 10, 5),
-            Margin = new Thickness(2.5, 0, 2.5, 0)
+            FontWeight = accent ? FontWeights.SemiBold : FontWeights.Medium,
+            Padding = new Thickness(12, 4, 12, 4),
+            Margin = new Thickness(4, 0, 0, 0)
         };
-        btn.SetResourceReference(Control.ForegroundProperty, "NotchTextPrimary");
-        btn.SetResourceReference(Control.BackgroundProperty, accent ? "AccentSoftFill" : "NotchSubtleFill");
+        btn.SetResourceReference(Control.ForegroundProperty, accent ? "NotchAccentForegroundBrush" : "NotchTextPrimary");
+        btn.SetResourceReference(Control.BackgroundProperty, accent ? "NotchAccentBrush" : "NotchSubtleFill");
         btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
         btn.Click += (_, _) => onClick();
         return btn;
