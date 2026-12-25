@@ -26,6 +26,25 @@ public sealed class TopBarWindow : Window
     private const int HotkeyToggleTaskbarId = 0x5645; // 'VE'
     private const double IslandShadowAllowance = 8;
 
+    private static readonly DropShadowEffect IslandShadowLight = CreateFrozenShadow(Colors.Black, 270, 2, 10, 0.14);
+    private static readonly DropShadowEffect IslandShadowDark = CreateFrozenShadow(Colors.Black, 270, 2, 10, 0.28);
+    private static readonly DropShadowEffect BareShadowLight = CreateFrozenShadow(Colors.White, 315, 1, 6, 0.35);
+    private static readonly DropShadowEffect BareShadowDark = CreateFrozenShadow(Colors.Black, 315, 1, 6, 0.45);
+
+    private static DropShadowEffect CreateFrozenShadow(Color color, double direction, double depth, double blurRadius, double opacity)
+    {
+        var fx = new DropShadowEffect
+        {
+            Color = color,
+            Direction = direction,
+            ShadowDepth = depth,
+            BlurRadius = blurRadius,
+            Opacity = opacity
+        };
+        fx.Freeze();
+        return fx;
+    }
+
     private readonly ISettingsStore _settingsStore;
     private readonly ITaskbarGuard _taskbarGuard;
     private readonly AppBarManager _appBar;
@@ -60,6 +79,8 @@ public sealed class TopBarWindow : Window
     private bool _widgetsMounted;
     private bool _isClosed;
     private long _lastAppBarReapplyTick;
+    private int _layoutScheduled;
+    private int _pendingForceAppBar;
 
     // Cached OS state so dragging visual sliders never thrashes SHAppBarMessage / SPI_SETWORKAREA
     private int _lastAppBarHeightPx = -1;
@@ -160,11 +181,23 @@ public sealed class TopBarWindow : Window
         AdaptiveThemeManager.ThemeApplied += OnThemeApplied;
     }
 
-    private void OnThemeApplied(object? sender, EventArgs e)
+    private void ScheduleLayout(bool forceAppBarUpdate)
     {
         if (_isClosed) return;
-        Dispatcher.BeginInvoke(() => ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: false));
+        if (forceAppBarUpdate)
+            Interlocked.Exchange(ref _pendingForceAppBar, 1);
+        if (Interlocked.Exchange(ref _layoutScheduled, 1) != 0)
+            return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref _layoutScheduled, 0);
+            bool force = Interlocked.Exchange(ref _pendingForceAppBar, 0) != 0;
+            ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: force);
+        });
     }
+
+    private void OnThemeApplied(object? sender, EventArgs e) => ScheduleLayout(forceAppBarUpdate: false);
 
     private static Grid CreateIsland(
         UIElement content,
@@ -180,14 +213,7 @@ public sealed class TopBarWindow : Window
         {
             IsHitTestVisible = false,
             CacheMode = new BitmapCache(),
-            Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                Direction = 270,
-                ShadowDepth = 2,
-                BlurRadius = 10,
-                Opacity = 0.20
-            }
+            Effect = IslandShadowDark
         };
         shadowLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
 
@@ -296,7 +322,10 @@ public sealed class TopBarWindow : Window
         _centerZone.Children.Clear();
         _rightZone.Children.Clear();
 
-        foreach (var widget in _widgets.OrderBy(w => w.Order))
+        var ordered = _widgets.OrderBy(w => w.Order).ToList();
+        var startTasks = new List<Task>(ordered.Count);
+
+        foreach (var widget in ordered)
         {
             try
             {
@@ -319,17 +348,32 @@ public sealed class TopBarWindow : Window
                     targetZone.Children.Add(slot);
                 }
 
-                await widget.StartAsync(ct);
+                startTasks.Add(StartWidgetIsolatedAsync(widget, ct));
             }
             catch (Exception ex)
             {
                 // Strict module isolation: one failing widget degrades safely without killing the shell
-                _logger.Error(nameof(TopBarWindow), $"Widget '{widget.Id}' failed to start", ex);
+                _logger.Error(nameof(TopBarWindow), $"Widget '{widget.Id}' failed to create view", ex);
             }
         }
 
+        await Task.WhenAll(startTasks);
+
         _widgetsMounted = true;
         ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: false);
+    }
+
+    private async Task StartWidgetIsolatedAsync(ITopBarWidget widget, CancellationToken ct)
+    {
+        try
+        {
+            await widget.StartAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            // Strict module isolation: one failing widget degrades safely without killing the shell
+            _logger.Error(nameof(TopBarWindow), $"Widget '{widget.Id}' failed to start", ex);
+        }
     }
 
     public void SetFullscreenHidden(bool hidden)
@@ -350,15 +394,9 @@ public sealed class TopBarWindow : Window
         });
     }
 
-    public void ReapplyLayout()
-    {
-        Dispatcher.BeginInvoke(() => ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: true));
-    }
+    public void ReapplyLayout() => ScheduleLayout(forceAppBarUpdate: true);
 
-    private void OnSettingsChanged(object? sender, ShellSettings settings)
-    {
-        Dispatcher.BeginInvoke(() => ApplyLayoutAndStyle(settings, forceAppBarUpdate: false));
-    }
+    private void OnSettingsChanged(object? sender, ShellSettings settings) => ScheduleLayout(forceAppBarUpdate: false);
 
     private static bool IsWidgetSlotVisible(ShellSettings settings, string widgetId)
     {
@@ -513,8 +551,7 @@ public sealed class TopBarWindow : Window
             var cr = new CornerRadius(cornerRadius);
             shadowLayer.CornerRadius = cr;
             shadowLayer.Visibility = Visibility.Visible;
-            if (shadowLayer.Effect is DropShadowEffect fx)
-                fx.Opacity = isLight ? 0.14 : 0.28;
+            shadowLayer.Effect = isLight ? IslandShadowLight : IslandShadowDark;
 
             glassLayer.Visibility = Visibility.Collapsed;
 
@@ -539,13 +576,7 @@ public sealed class TopBarWindow : Window
             rimLayer.Visibility = Visibility.Collapsed;
             zoneContent.Margin = new Thickness(0);
             zoneContent.Effect = bareReadabilityShadow
-                ? new DropShadowEffect
-                {
-                    Color = isLight ? Colors.White : Colors.Black,
-                    ShadowDepth = 1,
-                    BlurRadius = 6,
-                    Opacity = isLight ? 0.35 : 0.45
-                }
+                ? (isLight ? BareShadowLight : BareShadowDark)
                 : null;
         }
     }

@@ -61,12 +61,12 @@ public sealed class CaptureSuiteCoordinator : IDisposable
             }
 
             var mon = _effects.GetMonitorForCursor();
-            byte[]? png = _capture.CaptureMonitorPng(mon);
-            if (png is null) return;
+            CapturedFrame? frame = _capture.CaptureMonitorFrame(mon);
+            if (frame is null) return;
 
             if (colorPicker)
             {
-                var picker = new LoupeColorPickerWindow(mon, png, _settingsStore.Current.Capture.DefaultColorFormat, hex =>
+                var picker = new LoupeColorPickerWindow(mon, frame, _settingsStore.Current.Capture.DefaultColorFormat, hex =>
                 {
                     _clipboard.CopyText(hex);
                     _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE790", $"Copied {hex}", DurationMs: 1300));
@@ -79,7 +79,7 @@ public sealed class CaptureSuiteCoordinator : IDisposable
             }
 
             var regionWin = new RegionCaptureOverlayWindow(
-                mon, png, ocrOnly, _capture, _clipboard, _settingsStore, _osd,
+                mon, frame, ocrOnly, _capture, _clipboard, _settingsStore, _osd,
                 pinnedPng => SpawnPinnedClip(pinnedPng));
             regionWin.Closed += (_, _) => _activeOverlay = null;
             _activeOverlay = regionWin;
@@ -123,8 +123,16 @@ public sealed class CaptureSuiteCoordinator : IDisposable
 
 internal sealed class RegionCaptureOverlayWindow : Window
 {
+    private static readonly SolidColorBrush ScrimBrush = FreezeBrush(Color.FromArgb(116, 6, 8, 14));
+    private static readonly SolidColorBrush SelectionOuterBrush = FreezeBrush(Color.FromArgb(180, 0, 0, 0));
+    private static readonly SolidColorBrush DimLabelBgBrush = FreezeBrush(Color.FromArgb(228, 14, 16, 22));
+    private static readonly SolidColorBrush ModeBannerBgBrush = FreezeBrush(Color.FromArgb(232, 14, 16, 22));
+    private static readonly SolidColorBrush ModeBannerFgBrush = FreezeBrush(Color.FromRgb(245, 247, 250));
+    private static readonly SolidColorBrush ActionBarBgBrush = FreezeBrush(Color.FromArgb(238, 16, 19, 27));
+    private static readonly DropShadowEffect BannerShadowEffect = FreezeShadow(3, 12, 0.36);
+    private static readonly DropShadowEffect ActionBarShadowEffect = FreezeShadow(4, 16, 0.42);
+
     private readonly DisplayMonitorInfo _monitor;
-    private readonly byte[] _monitorPng;
     private readonly bool _ocrOnly;
     private readonly IScreenCaptureService _capture;
     private readonly IClipboardHistoryService _clipboard;
@@ -132,6 +140,8 @@ internal sealed class RegionCaptureOverlayWindow : Window
     private readonly IOsdBus _osd;
     private readonly Action<byte[]> _pinClip;
 
+    private CapturedFrame? _monitorFrame;
+    private Image? _bgImage;
     private readonly Canvas _canvas;
     private readonly Rectangle _dimTop;
     private readonly Rectangle _dimBottom;
@@ -140,15 +150,36 @@ internal sealed class RegionCaptureOverlayWindow : Window
     private readonly Border _selectionBox;
     private readonly Border _dimLabel;
     private readonly TextBlock _dimText;
-    private readonly Border _actionBar;
+    private readonly Grid _actionBarHost;
 
     private Point _dragStart;
     private bool _isDragging;
     private Rect _selectionDip;
 
+    private static SolidColorBrush FreezeBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static DropShadowEffect FreezeShadow(double depth, double blur, double opacity)
+    {
+        var effect = new DropShadowEffect
+        {
+            Color = Colors.Black,
+            Direction = 270,
+            ShadowDepth = depth,
+            BlurRadius = blur,
+            Opacity = opacity
+        };
+        effect.Freeze();
+        return effect;
+    }
+
     public RegionCaptureOverlayWindow(
         DisplayMonitorInfo monitor,
-        byte[] monitorPng,
+        CapturedFrame monitorFrame,
         bool ocrOnly,
         IScreenCaptureService capture,
         IClipboardHistoryService clipboard,
@@ -157,7 +188,7 @@ internal sealed class RegionCaptureOverlayWindow : Window
         Action<byte[]> pinClip)
     {
         _monitor = monitor;
-        _monitorPng = monitorPng;
+        _monitorFrame = monitorFrame;
         _ocrOnly = ocrOnly;
         _capture = capture;
         _clipboard = clipboard;
@@ -178,17 +209,24 @@ internal sealed class RegionCaptureOverlayWindow : Window
 
         var root = new Grid();
 
-        var frozenBmp = BitmapHelper.FromBytes(monitorPng);
-        if (frozenBmp is not null)
-            root.Children.Add(new Image { Source = frozenBmp, Stretch = Stretch.Fill });
+        var frozenBmp = BitmapSource.Create(
+            monitorFrame.Width,
+            monitorFrame.Height,
+            96.0 * scale,
+            96.0 * scale,
+            PixelFormats.Bgr32,
+            null,
+            monitorFrame.BgraPixels,
+            monitorFrame.Stride);
+        frozenBmp.Freeze();
+        _bgImage = new Image { Source = frozenBmp, Stretch = Stretch.Fill };
+        root.Children.Add(_bgImage);
 
         // 4-panel cutout dimming scrim (selected capture area stays 100% crisp un-dimmed pixels!)
-        var scrimBrush = new SolidColorBrush(Color.FromArgb(116, 6, 8, 14));
-        scrimBrush.Freeze();
-        _dimTop = new Rectangle { Fill = scrimBrush, Width = Width, Height = Height, IsHitTestVisible = false };
-        _dimBottom = new Rectangle { Fill = scrimBrush, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
-        _dimLeft = new Rectangle { Fill = scrimBrush, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
-        _dimRight = new Rectangle { Fill = scrimBrush, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+        _dimTop = new Rectangle { Fill = ScrimBrush, Width = Width, Height = Height, IsHitTestVisible = false };
+        _dimBottom = new Rectangle { Fill = ScrimBrush, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+        _dimLeft = new Rectangle { Fill = ScrimBrush, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
+        _dimRight = new Rectangle { Fill = ScrimBrush, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
 
         _canvas = new Canvas();
         Canvas.SetLeft(_dimTop, 0);
@@ -205,7 +243,7 @@ internal sealed class RegionCaptureOverlayWindow : Window
         _selectionBox = new Border
         {
             BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(180, 0, 0, 0)),
+            BorderBrush = SelectionOuterBrush,
             Background = Brushes.Transparent,
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
@@ -220,56 +258,79 @@ internal sealed class RegionCaptureOverlayWindow : Window
             Padding = new Thickness(8, 3, 8, 3),
             CornerRadius = new CornerRadius(6),
             BorderThickness = new Thickness(1),
-            Background = new SolidColorBrush(Color.FromArgb(228, 14, 16, 22)),
+            Background = DimLabelBgBrush,
             Child = _dimText,
             Visibility = Visibility.Collapsed
         };
         _dimLabel.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
 
-        // Top-center mode hint pill
-        var modeBanner = new Border
+        // Top-center mode hint pill with cached sibling shadow
+        var modeBannerShadow = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Background = ModeBannerBgBrush,
+            Effect = BannerShadowEffect,
+            CacheMode = new BitmapCache(),
+            IsHitTestVisible = false
+        };
+        var modeBannerContent = new Border
         {
             Padding = new Thickness(12, 6, 12, 6),
             CornerRadius = new CornerRadius(8),
-            Background = new SolidColorBrush(Color.FromArgb(232, 14, 16, 22)),
+            Background = ModeBannerBgBrush,
             BorderThickness = new Thickness(1),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 44, 0, 0),
-            Effect = new DropShadowEffect { Color = Colors.Black, Direction = 270, ShadowDepth = 3, BlurRadius = 12, Opacity = 0.36 },
             Child = new TextBlock
             {
                 Text = ocrOnly ? "Screen OCR · Drag over text to extract & copy · Esc to cancel"
                                : "Region Capture · Drag area to Copy, Save, OCR, or Pin · Esc to cancel",
                 FontSize = 12,
-                Foreground = new SolidColorBrush(Color.FromRgb(245, 247, 250))
+                Foreground = ModeBannerFgBrush
             }
         };
-        modeBanner.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+        modeBannerContent.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+        var modeBanner = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 44, 0, 0),
+            IsHitTestVisible = false
+        };
+        modeBanner.Children.Add(modeBannerShadow);
+        modeBanner.Children.Add(modeBannerContent);
 
-        // Post-selection action bar (unified CoveIcons + keyboard shortcuts)
+        // Post-selection action bar (unified CoveIcons + keyboard shortcuts) with cached sibling shadow
         var actionRow = new StackPanel { Orientation = Orientation.Horizontal };
         actionRow.Children.Add(MakeBarBtn(CoveIcons.Copy, "Copy", "Enter", () => FinishRegion(CopyAction)));
         actionRow.Children.Add(MakeBarBtn(CoveIcons.Save, "Save", "S", () => FinishRegion(SaveAction)));
         actionRow.Children.Add(MakeBarBtn(CoveIcons.ScanText, "OCR", "O", () => FinishRegion(OcrAction)));
-        actionRow.Children.Add(MakeBarBtn(CoveIcons.Pin, "Pin", "P", () => FinishRegion(PinAction)));
+        actionRow.Children.Add(MakeBarBtn(CoveIcons.Pin, "Pin", "P", () => FinishRegion(PinAction, invokeOnUiThread: true)));
         actionRow.Children.Add(MakeBarBtn(CoveIcons.Close, "Cancel", "Esc", Close));
 
-        _actionBar = new Border
+        var actionBarShadow = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Background = ActionBarBgBrush,
+            Effect = ActionBarShadowEffect,
+            CacheMode = new BitmapCache(),
+            IsHitTestVisible = false
+        };
+        var actionBarCard = new Border
         {
             Padding = new Thickness(4),
             CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
-            Background = new SolidColorBrush(Color.FromArgb(238, 16, 19, 27)),
-            Effect = new DropShadowEffect { Color = Colors.Black, Direction = 270, ShadowDepth = 4, BlurRadius = 16, Opacity = 0.42 },
-            Visibility = Visibility.Collapsed,
+            Background = ActionBarBgBrush,
             Child = actionRow
         };
-        _actionBar.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+        actionBarCard.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+
+        _actionBarHost = new Grid { Visibility = Visibility.Collapsed };
+        _actionBarHost.Children.Add(actionBarShadow);
+        _actionBarHost.Children.Add(actionBarCard);
 
         _canvas.Children.Add(_selectionBox);
         _canvas.Children.Add(_dimLabel);
-        _canvas.Children.Add(_actionBar);
+        _canvas.Children.Add(_actionBarHost);
 
         root.Children.Add(_canvas);
         root.Children.Add(modeBanner);
@@ -281,19 +342,19 @@ internal sealed class RegionCaptureOverlayWindow : Window
         KeyDown += (_, e) =>
         {
             if (e.Key == Key.Escape) { Close(); return; }
-            if (_actionBar.Visibility != Visibility.Visible) return;
+            if (_actionBarHost.Visibility != Visibility.Visible) return;
             if (e.Key == Key.Enter) FinishRegion(CopyAction);
             else if (e.Key == Key.S) FinishRegion(SaveAction);
             else if (e.Key == Key.O) FinishRegion(OcrAction);
-            else if (e.Key == Key.P) FinishRegion(PinAction);
+            else if (e.Key == Key.P) FinishRegion(PinAction, invokeOnUiThread: true);
         };
         MouseRightButtonUp += (_, _) => Close();
     }
 
     private void OnMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (_actionBar.IsMouseOver) return;
-        _actionBar.Visibility = Visibility.Collapsed;
+        if (_actionBarHost.IsMouseOver) return;
+        _actionBarHost.Visibility = Visibility.Collapsed;
         _dragStart = e.GetPosition(_canvas);
         _isDragging = true;
         CaptureMouse();
@@ -329,9 +390,9 @@ internal sealed class RegionCaptureOverlayWindow : Window
         }
 
         // Position action bar below selection box
-        Canvas.SetLeft(_actionBar, Math.Clamp(_selectionDip.Left, 12, Math.Max(12, ActualWidth - 320)));
-        Canvas.SetTop(_actionBar, Math.Min(ActualHeight - 54, _selectionDip.Bottom + 8));
-        _actionBar.Visibility = Visibility.Visible;
+        Canvas.SetLeft(_actionBarHost, Math.Clamp(_selectionDip.Left, 12, Math.Max(12, ActualWidth - 320)));
+        Canvas.SetTop(_actionBarHost, Math.Min(ActualHeight - 54, _selectionDip.Bottom + 8));
+        _actionBarHost.Visibility = Visibility.Visible;
     }
 
     private void UpdateSelectionRect(Point current)
@@ -379,7 +440,7 @@ internal sealed class RegionCaptureOverlayWindow : Window
         Canvas.SetTop(_dimLabel, Math.Max(8, y - 28));
     }
 
-    private void FinishRegion(Action<byte[]> handler)
+    private void FinishRegion(Action<byte[]> handler, bool invokeOnUiThread = false)
     {
         double scale = Math.Max(0.5, _monitor.DpiScale);
         var cropPx = new ScreenRect(
@@ -388,11 +449,26 @@ internal sealed class RegionCaptureOverlayWindow : Window
             (int)Math.Round(_selectionDip.Right * scale),
             (int)Math.Round(_selectionDip.Bottom * scale));
 
+        var frame = _monitorFrame;
+        _monitorFrame = null;
         Close();
 
-        byte[]? cropped = _capture.CropPng(_monitorPng, cropPx);
-        if (cropped is not null)
-            handler(cropped);
+        if (frame is null) return;
+
+        _ = Task.Run(() =>
+        {
+            byte[]? cropped = _capture.CropFrameToPng(frame, cropPx);
+            if (cropped is null) return;
+
+            if (invokeOnUiThread)
+            {
+                Application.Current?.Dispatcher.BeginInvoke(() => handler(cropped));
+            }
+            else
+            {
+                handler(cropped);
+            }
+        });
     }
 
     private void CopyAction(byte[] png)
@@ -431,6 +507,18 @@ internal sealed class RegionCaptureOverlayWindow : Window
         _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE718", "Pinned clip to screen", DurationMs: 1100));
     }
 
+    protected override void OnClosed(EventArgs e)
+    {
+        _monitorFrame = null;
+        if (_bgImage is not null)
+        {
+            _bgImage.Source = null;
+            _bgImage = null;
+        }
+        Content = null;
+        base.OnClosed(e);
+    }
+
     private static Button MakeBarBtn(string iconPath, string label, string shortcutTip, Action click)
     {
         var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -460,38 +548,79 @@ internal sealed class RegionCaptureOverlayWindow : Window
 
 internal sealed class LoupeColorPickerWindow : Window
 {
+    private const int MinZoomRadius = 3;
+    private const int MaxZoomRadius = 14;
+    private const int MaxLoupeSize = (MaxZoomRadius * 2) + 1;
+
+    private static readonly SolidColorBrush CrossInnerBrush = FreezeBrush(Color.FromArgb(160, 0, 0, 0));
+    private static readonly SolidColorBrush ZoomBorderBrush = FreezeBrush(Color.FromArgb(156, 255, 255, 255));
+    private static readonly SolidColorBrush SwatchBorderBrush = FreezeBrush(Color.FromArgb(80, 255, 255, 255));
+    private static readonly SolidColorBrush HintFgBrush = FreezeBrush(Color.FromRgb(165, 178, 198));
+    private static readonly SolidColorBrush LoupeBgBrush = FreezeBrush(Color.FromArgb(236, 14, 16, 24));
+    private static readonly DropShadowEffect LoupeShadowEffect = FreezeShadow(4, 16, 0.42);
+
     private readonly DisplayMonitorInfo _monitor;
-    private readonly BitmapSource _frozenSource;
     private readonly Action<string> _onPicked;
 
+    private CapturedFrame? _monitorFrame;
+    private Image? _bgImage;
     private readonly Canvas _canvas;
-    private readonly Border _loupeCard;
+    private readonly Grid _loupeHost;
     private readonly Image _zoomImage;
-    private readonly Border _swatchDot;
+    private readonly SolidColorBrush _swatchBrush = new(Colors.Transparent);
     private readonly TextBlock _colorLabel;
-    private readonly TextBlock _formatHint;
+    private readonly byte[] _loupePatchBuf = new byte[MaxLoupeSize * MaxLoupeSize * 4];
 
+    private WriteableBitmap? _loupeBitmap;
+    private int _loupeBitmapSize;
     private int _formatMode; // 0 = HEX, 1 = RGB, 2 = HSL
     private int _zoomRadius = 6; // 13x13 pixel grid
     private RgbColor _currentColor;
+    private bool _hasColor;
+    private Point _lastPosDip;
+    private bool _hasLastPos;
 
-    public LoupeColorPickerWindow(DisplayMonitorInfo monitor, byte[] monitorPng, string defaultFormat, Action<string> onPicked)
+    private static SolidColorBrush FreezeBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static DropShadowEffect FreezeShadow(double depth, double blur, double opacity)
+    {
+        var effect = new DropShadowEffect
+        {
+            Color = Colors.Black,
+            Direction = 270,
+            ShadowDepth = depth,
+            BlurRadius = blur,
+            Opacity = opacity
+        };
+        effect.Freeze();
+        return effect;
+    }
+
+    public LoupeColorPickerWindow(DisplayMonitorInfo monitor, CapturedFrame monitorFrame, string defaultFormat, Action<string> onPicked)
     {
         _monitor = monitor;
+        _monitorFrame = monitorFrame;
         _onPicked = onPicked;
         _formatMode = defaultFormat.Equals("RGB", StringComparison.OrdinalIgnoreCase) ? 1
             : defaultFormat.Equals("HSL", StringComparison.OrdinalIgnoreCase) ? 2 : 0;
 
-        using var ms = new MemoryStream(monitorPng);
-        var bi = new BitmapImage();
-        bi.BeginInit();
-        bi.CacheOption = BitmapCacheOption.OnLoad;
-        bi.StreamSource = ms;
-        bi.EndInit();
-        bi.Freeze();
-        _frozenSource = bi;
-
         double scale = Math.Max(0.5, monitor.DpiScale);
+        var frozenBmp = BitmapSource.Create(
+            monitorFrame.Width,
+            monitorFrame.Height,
+            96.0 * scale,
+            96.0 * scale,
+            PixelFormats.Bgr32,
+            null,
+            monitorFrame.BgraPixels,
+            monitorFrame.Stride);
+        frozenBmp.Freeze();
+
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
         ShowInTaskbar = false;
@@ -503,7 +632,8 @@ internal sealed class LoupeColorPickerWindow : Window
         Height = monitor.BoundsPx.Height / scale;
 
         var root = new Grid();
-        root.Children.Add(new Image { Source = _frozenSource, Stretch = Stretch.Fill });
+        _bgImage = new Image { Source = frozenBmp, Stretch = Stretch.Fill };
+        root.Children.Add(_bgImage);
 
         _zoomImage = new Image { Width = 110, Height = 110, Stretch = Stretch.Fill };
         RenderOptions.SetBitmapScalingMode(_zoomImage, BitmapScalingMode.NearestNeighbor);
@@ -516,7 +646,7 @@ internal sealed class LoupeColorPickerWindow : Window
             BorderThickness = new Thickness(1.5),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Child = new Border { BorderBrush = new SolidColorBrush(Color.FromArgb(160, 0, 0, 0)), BorderThickness = new Thickness(0.75) }
+            Child = new Border { BorderBrush = CrossInnerBrush, BorderThickness = new Thickness(0.75) }
         };
 
         var zoomHost = new Grid { Width = 112, Height = 112 };
@@ -531,17 +661,18 @@ internal sealed class LoupeColorPickerWindow : Window
             Height = 112,
             CornerRadius = new CornerRadius(56),
             BorderThickness = new Thickness(1.5),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(156, 255, 255, 255)),
+            BorderBrush = ZoomBorderBrush,
             Child = zoomHost
         };
 
-        _swatchDot = new Border
+        var swatchDot = new Border
         {
             Width = 14,
             Height = 14,
             CornerRadius = new CornerRadius(4),
             BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(80, 255, 255, 255)),
+            BorderBrush = SwatchBorderBrush,
+            Background = _swatchBrush,
             Margin = new Thickness(0, 0, 6, 0)
         };
         _colorLabel = new TextBlock { FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
@@ -549,14 +680,14 @@ internal sealed class LoupeColorPickerWindow : Window
         Typography.SetNumeralAlignment(_colorLabel, FontNumeralAlignment.Tabular);
 
         var readout = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 8, 0, 0) };
-        readout.Children.Add(_swatchDot);
+        readout.Children.Add(swatchDot);
         readout.Children.Add(_colorLabel);
 
-        _formatHint = new TextBlock
+        var formatHint = new TextBlock
         {
             Text = "Click copy · Right-click format · Esc",
             FontSize = 10,
-            Foreground = new SolidColorBrush(Color.FromRgb(165, 178, 198)),
+            Foreground = HintFgBrush,
             HorizontalAlignment = HorizontalAlignment.Center,
             Margin = new Thickness(0, 4, 0, 0)
         };
@@ -564,22 +695,36 @@ internal sealed class LoupeColorPickerWindow : Window
         var loupeStack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
         loupeStack.Children.Add(zoomClip);
         loupeStack.Children.Add(readout);
-        loupeStack.Children.Add(_formatHint);
+        loupeStack.Children.Add(formatHint);
 
-        _loupeCard = new Border
+        // Put the frozen DropShadowEffect on a cached sibling backdrop so repainting
+        // _zoomImage/_colorLabel at 120Hz never re-rasterizes the blur pass.
+        var shadowBackdrop = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            Background = LoupeBgBrush,
+            Effect = LoupeShadowEffect,
+            CacheMode = new BitmapCache(),
+            IsHitTestVisible = false
+        };
+
+        var loupeCard = new Border
         {
             Padding = new Thickness(12, 12, 12, 10),
             CornerRadius = new CornerRadius(12),
-            Background = new SolidColorBrush(Color.FromArgb(236, 14, 16, 24)),
+            Background = LoupeBgBrush,
             BorderThickness = new Thickness(1),
             IsHitTestVisible = false,
-            Effect = new DropShadowEffect { Color = Colors.Black, Direction = 270, ShadowDepth = 4, BlurRadius = 16, Opacity = 0.42 },
             Child = loupeStack
         };
-        _loupeCard.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+        loupeCard.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
+
+        _loupeHost = new Grid { IsHitTestVisible = false };
+        _loupeHost.Children.Add(shadowBackdrop);
+        _loupeHost.Children.Add(loupeCard);
 
         _canvas = new Canvas();
-        _canvas.Children.Add(_loupeCard);
+        _canvas.Children.Add(_loupeHost);
         root.Children.Add(_canvas);
         Content = root;
 
@@ -597,40 +742,81 @@ internal sealed class LoupeColorPickerWindow : Window
         };
         MouseWheel += (_, e) =>
         {
-            _zoomRadius = Math.Clamp(_zoomRadius + (e.Delta > 0 ? -1 : 1), 3, 14);
+            int nextRadius = Math.Clamp(_zoomRadius + (e.Delta > 0 ? -1 : 1), MinZoomRadius, MaxZoomRadius);
+            if (nextRadius != _zoomRadius)
+            {
+                _zoomRadius = nextRadius;
+                if (_hasLastPos)
+                    UpdateLoupe(_lastPosDip);
+            }
         };
         KeyDown += (_, e) => { if (e.Key == Key.Escape) Close(); };
     }
 
+    private void EnsureLoupeBitmap(int size)
+    {
+        if (_loupeBitmap is not null && _loupeBitmapSize == size)
+            return;
+
+        _loupeBitmap = new WriteableBitmap(size, size, 96, 96, PixelFormats.Bgr32, null);
+        _loupeBitmapSize = size;
+        _zoomImage.Source = _loupeBitmap;
+    }
+
     private void UpdateLoupe(Point posDip)
     {
+        var frame = _monitorFrame;
+        if (frame is null || frame.Width <= 0 || frame.Height <= 0)
+            return;
+
+        _lastPosDip = posDip;
+        _hasLastPos = true;
+
         double scale = Math.Max(0.5, _monitor.DpiScale);
-        int px = Math.Clamp((int)Math.Round(posDip.X * scale), 0, _frozenSource.PixelWidth - 1);
-        int py = Math.Clamp((int)Math.Round(posDip.Y * scale), 0, _frozenSource.PixelHeight - 1);
+        int px = Math.Clamp((int)Math.Round(posDip.X * scale), 0, frame.Width - 1);
+        int py = Math.Clamp((int)Math.Round(posDip.Y * scale), 0, frame.Height - 1);
 
-        // Read single center pixel
-        byte[] pixel = new byte[4];
-        _frozenSource.CopyPixels(new Int32Rect(px, py, 1, 1), pixel, 4, 0);
-        _currentColor = new RgbColor(pixel[2], pixel[1], pixel[0]);
+        // Read single center pixel directly from raw BGRA32 buffer (zero allocations).
+        int pixelOffset = (py * frame.Stride) + (px * 4);
+        if (pixelOffset + 2 < frame.BgraPixels.Length)
+        {
+            byte b = frame.BgraPixels[pixelOffset];
+            byte g = frame.BgraPixels[pixelOffset + 1];
+            byte r = frame.BgraPixels[pixelOffset + 2];
+            var nextColor = new RgbColor(r, g, b);
+            if (!_hasColor || nextColor != _currentColor)
+            {
+                _hasColor = true;
+                _currentColor = nextColor;
+                _swatchBrush.Color = Color.FromRgb(r, g, b);
+                _colorLabel.Text = FormatCurrentColor();
+            }
+        }
 
-        _swatchDot.Background = new SolidColorBrush(Color.FromRgb(_currentColor.R, _currentColor.G, _currentColor.B));
-        _colorLabel.Text = FormatCurrentColor();
+        // Update crisp zoomed patch via reusable WriteableBitmap + pre-allocated scratch buffer.
+        int size = Math.Min((_zoomRadius * 2) + 1, Math.Min(frame.Width, frame.Height));
+        if (size > 0)
+        {
+            int rx = Math.Clamp(px - (size / 2), 0, frame.Width - size);
+            int ry = Math.Clamp(py - (size / 2), 0, frame.Height - size);
+            int patchStride = size * 4;
 
-        // Update crisp zoomed patch
-        int size = (_zoomRadius * 2) + 1;
-        int rx = Math.Clamp(px - _zoomRadius, 0, Math.Max(0, _frozenSource.PixelWidth - size));
-        int ry = Math.Clamp(py - _zoomRadius, 0, Math.Max(0, _frozenSource.PixelHeight - size));
-        int rw = Math.Min(size, _frozenSource.PixelWidth - rx);
-        int rh = Math.Min(size, _frozenSource.PixelHeight - ry);
-        if (rw > 0 && rh > 0)
-            _zoomImage.Source = new CroppedBitmap(_frozenSource, new Int32Rect(rx, ry, rw, rh));
+            EnsureLoupeBitmap(size);
+            for (int row = 0; row < size; row++)
+            {
+                int srcOffset = ((ry + row) * frame.Stride) + (rx * 4);
+                Buffer.BlockCopy(frame.BgraPixels, srcOffset, _loupePatchBuf, row * patchStride, patchStride);
+            }
+
+            _loupeBitmap!.WritePixels(new Int32Rect(0, 0, size, size), _loupePatchBuf, patchStride, 0);
+        }
 
         double lx = posDip.X + 20;
         double ly = posDip.Y + 20;
         if (lx + 170 > ActualWidth) lx = posDip.X - 185;
         if (ly + 175 > ActualHeight) ly = posDip.Y - 185;
-        Canvas.SetLeft(_loupeCard, Math.Max(8, lx));
-        Canvas.SetTop(_loupeCard, Math.Max(8, ly));
+        Canvas.SetLeft(_loupeHost, Math.Max(8, lx));
+        Canvas.SetTop(_loupeHost, Math.Max(8, ly));
     }
 
     private string FormatCurrentColor()
@@ -640,6 +826,20 @@ internal sealed class LoupeColorPickerWindow : Window
         var (h, s, l) = InlineToolEvaluator.RgbToHsl(_currentColor.R, _currentColor.G, _currentColor.B);
         return $"hsl({Math.Round(h)}, {Math.Round(s * 100)}%, {Math.Round(l * 100)}%)";
     }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        _monitorFrame = null;
+        if (_bgImage is not null)
+        {
+            _bgImage.Source = null;
+            _bgImage = null;
+        }
+        _zoomImage.Source = null;
+        _loupeBitmap = null;
+        Content = null;
+        base.OnClosed(e);
+    }
 }
 
 /// <summary>
@@ -648,9 +848,19 @@ internal sealed class LoupeColorPickerWindow : Window
 /// </summary>
 public sealed class PinnedClipWindow : Window
 {
+    private static readonly SolidColorBrush CloseButtonBgBrush = CreateFrozenBrush(215, 16, 18, 24);
+
+    private Image? _img;
     private double _baseWidth;
     private double _baseHeight;
     private double _zoom = 1.0;
+
+    private static SolidColorBrush CreateFrozenBrush(byte a, byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+        brush.Freeze();
+        return brush;
+    }
 
     public PinnedClipWindow(byte[] pngBytes)
     {
@@ -666,16 +876,16 @@ public sealed class PinnedClipWindow : Window
         _baseWidth = Math.Clamp(bmp?.PixelWidth ?? 360, 140, 760);
         _baseHeight = Math.Clamp(bmp?.PixelHeight ?? 240, 100, 560);
 
-        var img = new Image
+        _img = new Image
         {
             Source = bmp,
             Width = _baseWidth,
             Height = _baseHeight,
             Stretch = Stretch.Uniform
         };
-        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+        RenderOptions.SetBitmapScalingMode(_img, BitmapScalingMode.HighQuality);
 
-        var imgFrame = new Border { CornerRadius = new CornerRadius(8), Child = img };
+        var imgFrame = new Border { CornerRadius = new CornerRadius(8), Child = _img };
         CoveUiChrome.AttachRoundedClip(imgFrame, 8);
 
         var closeBtn = new Border
@@ -683,7 +893,7 @@ public sealed class PinnedClipWindow : Window
             Width = 22,
             Height = 22,
             CornerRadius = new CornerRadius(11),
-            Background = new SolidColorBrush(Color.FromArgb(215, 16, 18, 24)),
+            Background = CloseButtonBgBrush,
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
@@ -725,13 +935,24 @@ public sealed class PinnedClipWindow : Window
             {
                 Opacity = Math.Clamp(Opacity + (e.Delta > 0 ? 0.08 : -0.08), 0.30, 1.0);
             }
-            else
+            else if (_img is not null)
             {
                 _zoom = Math.Clamp(_zoom + (e.Delta > 0 ? 0.1 : -0.1), 0.4, 2.6);
-                img.Width = _baseWidth * _zoom;
-                img.Height = _baseHeight * _zoom;
+                _img.Width = _baseWidth * _zoom;
+                _img.Height = _baseHeight * _zoom;
             }
         };
         KeyDown += (_, e) => { if (e.Key == Key.Escape) Close(); };
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        if (_img is not null)
+        {
+            _img.Source = null;
+            _img = null;
+        }
+        Content = null;
+        base.OnClosed(e);
     }
 }

@@ -24,7 +24,9 @@ public sealed class TelemetryWidget : ITopBarWidget
     private readonly TextBlock _statText;
     private readonly DispatcherTimer _pollTimer;
     private TelemetryFlyout? _flyout;
-    private bool _disposed;
+    private int _pollInFlight;
+    private string? _lastStatText;
+    private volatile bool _disposed;
 
     public string Id => "telemetry";
     public string DisplayName => "Live System Stats & Processes";
@@ -98,16 +100,41 @@ public sealed class TelemetryWidget : ITopBarWidget
 
     private void PollOnce()
     {
-        var snap = _telemetry.Sample();
-        if (snap.DownloadKbps >= 512)
+        if (_disposed || Interlocked.CompareExchange(ref _pollInFlight, 1, 0) != 0)
+            return;
+
+        _ = Task.Run(() =>
         {
-            string dl = snap.DownloadKbps >= 1024 ? $"{snap.DownloadKbps / 1024.0:0.0}M" : $"{snap.DownloadKbps:0}K";
-            _statText.Text = $"{snap.CpuPercent}% · ↓{dl}";
-        }
-        else
-        {
-            _statText.Text = $"{snap.CpuPercent}% · {snap.RamUsedGb:0.0}G";
-        }
+            try
+            {
+                var snap = _telemetry.Sample();
+                if (_disposed) return;
+
+                string nextText;
+                if (snap.DownloadKbps >= 512)
+                {
+                    string dl = snap.DownloadKbps >= 1024 ? $"{snap.DownloadKbps / 1024.0:0.0}M" : $"{snap.DownloadKbps:0}K";
+                    nextText = $"{snap.CpuPercent}% · ↓{dl}";
+                }
+                else
+                {
+                    nextText = $"{snap.CpuPercent}% · {snap.RamUsedGb:0.0}G";
+                }
+
+                _ = _triggerButton.Dispatcher.BeginInvoke(() =>
+                {
+                    if (_disposed || string.Equals(_lastStatText, nextText, StringComparison.Ordinal))
+                        return;
+                    _lastStatText = nextText;
+                    _statText.Text = nextText;
+                });
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _pollInFlight, 0);
+            }
+        });
     }
 
     private void ToggleFlyout()
@@ -119,10 +146,12 @@ public sealed class TelemetryWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        _flyout = new TelemetryFlyout(_telemetry);
+        var flyout = new TelemetryFlyout(_telemetry);
+        flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
+        _flyout = flyout;
 
         var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_triggerButton, FlyoutAnchorAlignment.Center);
-        _flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Center);
+        flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Center);
     }
 
     public void Dispose()
@@ -140,6 +169,8 @@ public sealed class TelemetryWidget : ITopBarWidget
 
     private sealed class TelemetryFlyout : FluidFlyoutWindow
     {
+        private const int MaxProcessRows = 6;
+
         private readonly ISystemTelemetryService _telemetry;
         private readonly TextBlock _cpuVal;
         private readonly ColumnDefinition _cpuFillCol;
@@ -148,8 +179,10 @@ public sealed class TelemetryWidget : ITopBarWidget
         private readonly ColumnDefinition _ramFillCol;
         private readonly ColumnDefinition _ramRestCol;
         private readonly TextBlock _netVal;
-        private readonly StackPanel _procList;
+        private readonly ProcessRowRef[] _processRows = new ProcessRowRef[MaxProcessRows];
         private readonly DispatcherTimer _timer;
+        private int _refreshInFlight;
+        private volatile bool _isClosed;
 
         public TelemetryFlyout(ISystemTelemetryService telemetry)
         {
@@ -178,8 +211,14 @@ public sealed class TelemetryWidget : ITopBarWidget
 
             root.Children.Add(CoveUiChrome.MakeSectionLabel("Top Memory Apps", new Thickness(2, 0, 2, 6)));
 
-            _procList = new StackPanel();
-            root.Children.Add(_procList);
+            var procList = new StackPanel();
+            for (int i = 0; i < MaxProcessRows; i++)
+            {
+                var rowRef = CreateReusableProcessRow();
+                _processRows[i] = rowRef;
+                procList.Children.Add(rowRef.Row);
+            }
+            root.Children.Add(procList);
 
             root.Children.Add(CoveUiChrome.MakeHairlineDivider(verticalMargin: 10));
 
@@ -188,7 +227,7 @@ public sealed class TelemetryWidget : ITopBarWidget
             taskMgrBtn.SetResourceReference(Control.BackgroundProperty, "SubtleControlFill");
             taskMgrBtn.Click += (_, _) =>
             {
-                try { Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true }); } catch { }
+                try { using var _ = Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true }); } catch { }
                 AnimateClose();
             };
             root.Children.Add(taskMgrBtn);
@@ -204,9 +243,98 @@ public sealed class TelemetryWidget : ITopBarWidget
             };
         }
 
+        private ProcessRowRef CreateReusableProcessRow()
+        {
+            var row = new Grid { Margin = new Thickness(2, 2, 0, 2), Visibility = Visibility.Collapsed };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var name = new TextBlock { FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            name.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+
+            var mem = new TextBlock { FontSize = 11, Margin = new Thickness(8, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+            mem.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            Typography.SetNumeralAlignment(mem, FontNumeralAlignment.Tabular);
+
+            var killIcon = CoveIcons.Create(CoveIcons.Close, 10, "TextMutedBrush");
+            var killIconHost = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = killIcon
+            };
+
+            var killBtn = new Button
+            {
+                Content = killIconHost,
+                Width = 22,
+                Height = 22,
+                MinHeight = 22,
+                Padding = new Thickness(0)
+            };
+            killBtn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
+            killBtn.MouseEnter += (_, _) =>
+            {
+                killBtn.SetResourceReference(Control.BackgroundProperty, "StateDangerSoftFill");
+                CoveIcons.SetBrushKey(killIcon, "StateDangerBrush");
+            };
+            killBtn.MouseLeave += (_, _) =>
+            {
+                killBtn.Background = Brushes.Transparent;
+                CoveIcons.SetBrushKey(killIcon, "TextMutedBrush");
+            };
+
+            Grid.SetColumn(mem, 1);
+            Grid.SetColumn(killBtn, 2);
+            row.Children.Add(name);
+            row.Children.Add(mem);
+            row.Children.Add(killBtn);
+
+            var rowRef = new ProcessRowRef(row, name, mem, killBtn);
+            killBtn.Click += (_, _) =>
+            {
+                int pid = rowRef.CurrentPid;
+                if (pid <= 0) return;
+                _ = Task.Run(() =>
+                {
+                    _telemetry.TryKillProcess(pid);
+                    if (!_isClosed)
+                        _ = Dispatcher.BeginInvoke(RefreshData);
+                });
+            };
+            return rowRef;
+        }
+
         private void RefreshData()
         {
-            var snap = _telemetry.Sample();
+            if (_isClosed || Interlocked.CompareExchange(ref _refreshInFlight, 1, 0) != 0)
+                return;
+
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    var snap = _telemetry.Sample();
+                    var topProcs = _telemetry.GetTopProcesses(MaxProcessRows);
+                    if (_isClosed) return;
+
+                    _ = Dispatcher.BeginInvoke(() =>
+                    {
+                        if (_isClosed) return;
+                        ApplyTelemetrySnapshot(snap, topProcs);
+                    });
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _refreshInFlight, 0);
+                }
+            });
+        }
+
+        private void ApplyTelemetrySnapshot(SystemTelemetrySnapshot snap, IReadOnlyList<TopProcessInfo> topProcs)
+        {
             double cpuFrac = Math.Clamp(snap.CpuPercent / 100.0, 0.0, 1.0);
             _cpuVal.Text = $"{snap.CpuPercent}%";
             _cpuFillCol.Width = new GridLength(cpuFrac, GridUnitType.Star);
@@ -221,58 +349,31 @@ public sealed class TelemetryWidget : ITopBarWidget
             string ul = snap.UploadKbps >= 1024 ? $"{snap.UploadKbps / 1024.0:0.0} MB/s" : $"{snap.UploadKbps:0} KB/s";
             _netVal.Text = $"↓ {dl}  ↑ {ul}";
 
-            _procList.Children.Clear();
-            foreach (var p in _telemetry.GetTopProcesses(6))
+            int count = Math.Min(topProcs.Count, _processRows.Length);
+            for (int i = 0; i < _processRows.Length; i++)
             {
-                int pid = p.ProcessId;
-                var row = new Grid { Margin = new Thickness(2, 2, 0, 2) };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var name = new TextBlock { Text = p.Name, FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-                name.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
-
-                string memStr = p.MemoryMb >= 1024 ? $"{p.MemoryMb / 1024.0:0.00} GB" : $"{p.MemoryMb:0} MB";
-                var mem = new TextBlock { Text = memStr, FontSize = 11, Margin = new Thickness(8, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
-                mem.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-                Typography.SetNumeralAlignment(mem, FontNumeralAlignment.Tabular);
-
-                var killIconHost = new Border
+                var rowRef = _processRows[i];
+                if (i < count)
                 {
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Child = CoveIcons.Create(CoveIcons.Close, 10, "TextMutedBrush")
-                };
-
-                var killBtn = new Button
+                    var p = topProcs[i];
+                    rowRef.CurrentPid = p.ProcessId;
+                    if (!string.Equals(rowRef.Name.Text, p.Name, StringComparison.Ordinal))
+                    {
+                        rowRef.Name.Text = p.Name;
+                        rowRef.KillButton.ToolTip = $"End {p.Name}";
+                    }
+                    string memStr = p.MemoryMb >= 1024 ? $"{p.MemoryMb / 1024.0:0.00} GB" : $"{p.MemoryMb:0} MB";
+                    if (!string.Equals(rowRef.Mem.Text, memStr, StringComparison.Ordinal))
+                        rowRef.Mem.Text = memStr;
+                    if (rowRef.Row.Visibility != Visibility.Visible)
+                        rowRef.Row.Visibility = Visibility.Visible;
+                }
+                else
                 {
-                    Content = killIconHost,
-                    Width = 22,
-                    Height = 22,
-                    MinHeight = 22,
-                    Padding = new Thickness(0),
-                    ToolTip = $"End {p.Name}"
-                };
-                killBtn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
-                killBtn.MouseEnter += (_, _) =>
-                {
-                    killBtn.SetResourceReference(Control.BackgroundProperty, "StateDangerSoftFill");
-                    killIconHost.Child = CoveIcons.Create(CoveIcons.Close, 10, "StateDangerBrush");
-                };
-                killBtn.MouseLeave += (_, _) =>
-                {
-                    killBtn.Background = Brushes.Transparent;
-                    killIconHost.Child = CoveIcons.Create(CoveIcons.Close, 10, "TextMutedBrush");
-                };
-                killBtn.Click += (_, _) => { _telemetry.TryKillProcess(pid); RefreshData(); };
-
-                Grid.SetColumn(mem, 1);
-                Grid.SetColumn(killBtn, 2);
-                row.Children.Add(name);
-                row.Children.Add(mem);
-                row.Children.Add(killBtn);
-                _procList.Children.Add(row);
+                    rowRef.CurrentPid = 0;
+                    if (rowRef.Row.Visibility != Visibility.Collapsed)
+                        rowRef.Row.Visibility = Visibility.Collapsed;
+                }
             }
         }
 
@@ -309,6 +410,22 @@ public sealed class TelemetryWidget : ITopBarWidget
             stack.Children.Add(top);
             stack.Children.Add(track);
             return stack;
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _isClosed = true;
+            _timer.Stop();
+            base.OnClosed(e);
+        }
+
+        private sealed class ProcessRowRef(Grid row, TextBlock name, TextBlock mem, Button killButton)
+        {
+            public Grid Row { get; } = row;
+            public TextBlock Name { get; } = name;
+            public TextBlock Mem { get; } = mem;
+            public Button KillButton { get; } = killButton;
+            public int CurrentPid { get; set; }
         }
     }
 }

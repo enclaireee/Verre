@@ -29,7 +29,8 @@ public sealed class AppBarManager : IDisposable
 
         if (!_isRegistered)
         {
-            _callbackId = Win32Interop.RegisterWindowMessage("CoveAppBarCallback_" + Guid.NewGuid().ToString("N"));
+            if (_callbackId == 0)
+                _callbackId = Win32Interop.RegisterWindowMessage("Cove.Shell.AppBarCallback");
             var data = new Win32Interop.APPBARDATA
             {
                 cbSize = Marshal.SizeOf<Win32Interop.APPBARDATA>(),

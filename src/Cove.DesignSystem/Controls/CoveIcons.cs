@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -12,6 +13,17 @@ namespace Cove.DesignSystem.Controls;
 /// </summary>
 public static class CoveIcons
 {
+    private static readonly ConcurrentDictionary<string, Geometry> GeometryCache = new(StringComparer.Ordinal);
+
+    private static Geometry GetGeometry(string pathData) =>
+        GeometryCache.GetOrAdd(pathData, static data =>
+        {
+            var g = Geometry.Parse(data);
+            if (g.CanFreeze)
+                g.Freeze();
+            return g;
+        });
+
     // Signature Cove architectural brand mark: unified rounded display frame with recessed upper Cove bay & indirect light bar
     public const string CoveMark = "M 5,5 H 8.5 V 7.5 A 1.5,1.5 0 0 0 10,9 H 14 A 1.5,1.5 0 0 0 15.5,7.5 V 5 H 19 A 2.5,2.5 0 0 1 21.5,7.5 V 16.5 A 2.5,2.5 0 0 1 19,19 H 5 A 2.5,2.5 0 0 1 2.5,16.5 V 7.5 A 2.5,2.5 0 0 1 5,5 Z M 9,12.5 H 15";
 
@@ -107,7 +119,7 @@ public static class CoveIcons
     {
         var path = new Path
         {
-            Data = Geometry.Parse(pathData),
+            Data = GetGeometry(pathData),
             Width = 24,
             Height = 24,
             Stretch = Stretch.None,
@@ -147,6 +159,15 @@ public static class CoveIcons
     }
 
     /// <summary>
+    /// Updates the dynamic resource brush key on an existing icon created by <see cref="Create"/> without rebuilding its visual tree.
+    /// </summary>
+    public static void SetBrushKey(UIElement icon, string brushKey, bool filled = false)
+    {
+        if (icon is Viewbox { Child: Canvas { Children.Count: > 0 } canvas } && canvas.Children[0] is Shape shape)
+            shape.SetResourceReference(filled ? Shape.FillProperty : Shape.StrokeProperty, brushKey);
+    }
+
+    /// <summary>
     /// Creates a crisp path bound to a fixed brush or dynamic resource (useful inside always-dark Dynamic Island).
     /// </summary>
     public static UIElement CreateFixed(
@@ -160,7 +181,7 @@ public static class CoveIcons
     {
         var path = new Path
         {
-            Data = Geometry.Parse(pathData),
+            Data = GetGeometry(pathData),
             Width = 24,
             Height = 24,
             Stretch = Stretch.None,

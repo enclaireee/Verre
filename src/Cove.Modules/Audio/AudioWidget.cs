@@ -23,7 +23,7 @@ public sealed class AudioWidget : ITopBarWidget
     private readonly IAudioOutputDeviceService _devices;
     private readonly IPrivacyMonitorService _privacy;
     private readonly IOsdBus _osd;
-    private readonly IIconProvider _icons;
+    private readonly IBitmapIconCache _iconCache;
 
     private readonly Button _triggerButton;
     private readonly Border _iconHost;
@@ -41,13 +41,13 @@ public sealed class AudioWidget : ITopBarWidget
         IAudioOutputDeviceService devices,
         IPrivacyMonitorService privacy,
         IOsdBus osd,
-        IIconProvider icons)
+        IBitmapIconCache iconCache)
     {
         _audio = audio;
         _devices = devices;
         _privacy = privacy;
         _osd = osd;
-        _icons = icons;
+        _iconCache = iconCache;
 
         _iconHost = new Border { VerticalAlignment = VerticalAlignment.Center };
         _micActiveDot = new Ellipse
@@ -107,18 +107,24 @@ public sealed class AudioWidget : ITopBarWidget
         return Task.CompletedTask;
     }
 
+    private string? _lastIconState;
+
     private void OnAudioChanged(object? sender, EventArgs e) =>
         _triggerButton.Dispatcher.BeginInvoke(() =>
         {
+            if (_disposed) return;
             UpdateVisual();
-            _flyout?.RefreshAudio();
+            if (_flyout is { IsVisible: true } f)
+                f.RefreshAudio();
         });
 
     private void OnPrivacyChanged(object? sender, PrivacyStatusSnapshot snap) =>
         _triggerButton.Dispatcher.BeginInvoke(() =>
         {
+            if (_disposed) return;
             UpdateVisual();
-            _flyout?.RefreshMic(snap);
+            if (_flyout is { IsVisible: true } f)
+                f.RefreshMic(snap);
         });
 
     private void UpdateVisual()
@@ -127,8 +133,15 @@ public sealed class AudioWidget : ITopBarWidget
         string path = muted ? CoveIcons.SpeakerMute
             : _audio.MasterVolume < 0.45f ? CoveIcons.SpeakerLow
             : CoveIcons.SpeakerHigh;
+        string brushKey = muted ? "StateDangerBrush" : "TextPrimaryBrush";
+        string stateKey = $"{path}|{brushKey}";
 
-        _iconHost.Child = CoveIcons.Create(path, 13.5, muted ? "StateDangerBrush" : "TextPrimaryBrush");
+        if (!string.Equals(stateKey, _lastIconState, StringComparison.Ordinal))
+        {
+            _lastIconState = stateKey;
+            _iconHost.Child = CoveIcons.Create(path, 13.5, brushKey);
+        }
+
         _micActiveDot.Visibility = _privacy.Current.IsMicInUse ? Visibility.Visible : Visibility.Collapsed;
         _triggerButton.ToolTip = muted
             ? "Muted · Scroll to adjust · Right-click switch output"
@@ -148,7 +161,8 @@ public sealed class AudioWidget : ITopBarWidget
         if (_devices.SetDefaultOutputDevice(next.Id))
         {
             _osd.Publish(new OsdNotification(OsdKind.Volume, "\uE7F5", next.FriendlyName, DurationMs: 1300));
-            _flyout?.RefreshOutputDevices();
+            if (_flyout is { IsVisible: true } f)
+                f.RefreshOutputDevices();
         }
     }
 
@@ -161,10 +175,12 @@ public sealed class AudioWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        _flyout = new AudioFlyout(_audio, _devices, _privacy, _osd, _icons);
+        var flyout = new AudioFlyout(_audio, _devices, _privacy, _osd, _iconCache);
+        flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
+        _flyout = flyout;
 
         var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_triggerButton, FlyoutAnchorAlignment.Center);
-        _flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Center);
+        flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Center);
     }
 
     public void Dispose()
@@ -186,7 +202,7 @@ public sealed class AudioWidget : ITopBarWidget
         private readonly IAudioOutputDeviceService _devices;
         private readonly IPrivacyMonitorService _privacy;
         private readonly IOsdBus _osd;
-        private readonly IIconProvider _icons;
+        private readonly IBitmapIconCache _iconCache;
 
         private readonly Slider _masterSlider;
         private readonly TextBlock _masterPct;
@@ -208,13 +224,13 @@ public sealed class AudioWidget : ITopBarWidget
             IAudioOutputDeviceService devices,
             IPrivacyMonitorService privacy,
             IOsdBus osd,
-            IIconProvider icons)
+            IBitmapIconCache iconCache)
         {
             _audio = audio;
             _devices = devices;
             _privacy = privacy;
             _osd = osd;
-            _icons = icons;
+            _iconCache = iconCache;
 
             var root = new StackPanel { Width = 316 };
 
@@ -366,6 +382,8 @@ public sealed class AudioWidget : ITopBarWidget
             }
         }
 
+        private bool? _lastMasterMuted;
+
         public void RefreshAudio()
         {
             _updating = true;
@@ -377,7 +395,11 @@ public sealed class AudioWidget : ITopBarWidget
                     _masterPct.Text = $"{Math.Round(_audio.MasterVolume * 100)}%";
                 }
                 bool muted = _audio.IsMasterMuted || _audio.MasterVolume <= 0.005f;
-                _masterIconHost.Child = CoveIcons.Create(muted ? CoveIcons.SpeakerMute : CoveIcons.SpeakerHigh, 13.5, muted ? "StateDangerBrush" : "TextPrimaryBrush");
+                if (_lastMasterMuted != muted)
+                {
+                    _lastMasterMuted = muted;
+                    _masterIconHost.Child = CoveIcons.Create(muted ? CoveIcons.SpeakerMute : CoveIcons.SpeakerHigh, 13.5, muted ? "StateDangerBrush" : "TextPrimaryBrush");
+                }
             }
             finally { _updating = false; }
 
@@ -424,11 +446,15 @@ public sealed class AudioWidget : ITopBarWidget
                         rowRef.PercentText.Text = $"{Math.Round(session.Volume * 100)}%";
                     }
 
-                    rowRef.MuteIconHost.Child = CoveIcons.Create(
-                        session.IsMuted ? CoveIcons.SpeakerMute : CoveIcons.SpeakerHigh,
-                        12,
-                        session.IsMuted ? "StateDangerBrush" : "TextSecondaryBrush");
-                    rowRef.MuteButton.ToolTip = session.IsMuted ? "Unmute" : "Mute";
+                    if (rowRef.LastMuted != session.IsMuted)
+                    {
+                        rowRef.LastMuted = session.IsMuted;
+                        rowRef.MuteIconHost.Child = CoveIcons.Create(
+                            session.IsMuted ? CoveIcons.SpeakerMute : CoveIcons.SpeakerHigh,
+                            12,
+                            session.IsMuted ? "StateDangerBrush" : "TextSecondaryBrush");
+                        rowRef.MuteButton.ToolTip = session.IsMuted ? "Unmute" : "Mute";
+                    }
                 }
             }
             finally { _updating = false; }
@@ -443,10 +469,32 @@ public sealed class AudioWidget : ITopBarWidget
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
 
-            var bmp = BitmapHelper.FromBytes(_icons.GetAppIconPng(session.ExecutablePath), decodePixelWidth: 36);
-            UIElement iconVisual = bmp is not null
-                ? new Image { Source = bmp, Width = 16, Height = 16, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center }
-                : CoveIcons.Create(CoveIcons.Music, 12.5, "TextSecondaryBrush");
+            var iconHost = new Border { Width = 18, Height = 18, VerticalAlignment = VerticalAlignment.Center };
+            if (_iconCache.TryGet(session.ExecutablePath, 0, decodePx: 32, out var bmp))
+            {
+                iconHost.Child = bmp is not null
+                    ? new Image { Source = bmp, Width = 16, Height = 16, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center }
+                    : CoveIcons.Create(CoveIcons.Music, 12.5, "TextSecondaryBrush");
+            }
+            else
+            {
+                iconHost.Child = CoveIcons.Create(CoveIcons.Music, 12.5, "TextSecondaryBrush");
+                if (!string.IsNullOrWhiteSpace(session.ExecutablePath))
+                {
+                    string exePath = session.ExecutablePath;
+                    _ = _iconCache.GetOrLoadAsync(exePath, 0, decodePx: 32).ContinueWith(t =>
+                    {
+                        var loaded = t.Status == TaskStatus.RanToCompletion ? t.Result : null;
+                        if (loaded is null) return;
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (!IsLoaded) return;
+                            iconHost.Child = new Image { Source = loaded, Width = 16, Height = 16, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center };
+                        });
+                    }, TaskScheduler.Default);
+                }
+            }
+            UIElement iconVisual = iconHost;
 
             var nameLbl = new TextBlock
             {
@@ -512,7 +560,7 @@ public sealed class AudioWidget : ITopBarWidget
             row.Children.Add(pctText);
             row.Children.Add(muteBtn);
 
-            return new MixerRowRef(row, slider, pctText, muteBtn, muteIconHost);
+            return new MixerRowRef(row, slider, pctText, muteBtn, muteIconHost, session.IsMuted);
         }
 
         private static Grid MakeHeader(string title, string rightVal, out TextBlock valueText)
@@ -529,6 +577,14 @@ public sealed class AudioWidget : ITopBarWidget
             return g;
         }
 
-        private sealed record MixerRowRef(Grid Root, Slider Slider, TextBlock PercentText, Button MuteButton, Border MuteIconHost);
+        private sealed class MixerRowRef(Grid root, Slider slider, TextBlock percentText, Button muteButton, Border muteIconHost, bool initialMuted)
+        {
+            public Grid Root { get; } = root;
+            public Slider Slider { get; } = slider;
+            public TextBlock PercentText { get; } = percentText;
+            public Button MuteButton { get; } = muteButton;
+            public Border MuteIconHost { get; } = muteIconHost;
+            public bool LastMuted { get; set; } = initialMuted;
+        }
     }
 }

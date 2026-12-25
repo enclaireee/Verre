@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
@@ -6,18 +5,24 @@ using System.Runtime.InteropServices;
 namespace Cove.Win32.Shell;
 
 /// <summary>
-/// Extracts crisp high-resolution (up to 256x256) PNG icon bytes using Windows Shell
-/// IShellItemImageFactory (with full 32-bit ARGB alpha preservation via GetDIBits),
+/// Extracts crisp high-resolution (128x128, strictly off-LOH) PNG icon bytes using Windows Shell
+/// IShellItemImageFactory (with zero-intermediate-buffer GetDIBits directly into LockBits.Scan0),
 /// live WM_GETICON for UWP/PWA/dynamic windows, and SHGetFileInfo fallback.
+/// Backed by a thread-safe bounded LRU cache with negative-lookup caching and PATH directory caching.
 /// </summary>
 public static class ExecutableIconExtractor
 {
+    private const int DefaultIconSizePx = 128; // 128x128x4 = 64 KB (strictly < 85 KB LOH threshold)
+    private const int MaxCacheEntries = 192;
+
     private const uint WM_GETICON = 0x007F;
     private const nint ICON_BIG = 1;
     private const nint ICON_SMALL2 = 2;
     private const int GCLP_HICON = -14;
     private const uint SHGFI_ICON = 0x000000100;
     private const uint SHGFI_LARGEICON = 0x000000000;
+    private const uint SHGFI_USEFILEATTRIBUTES = 0x000000010;
+    private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
     private const uint BI_RGB = 0;
     private const uint DIB_RGB_COLORS = 0;
 
@@ -96,6 +101,17 @@ public static class ExecutableIconExtractor
     }
 
     private static readonly Guid IidShellItemImageFactory = new("bcc18b79-ba16-442f-80c4-8a59c30c463b");
+    private static readonly int BitmapStructSize = Marshal.SizeOf<BITMAP>();
+    private static readonly uint BitmapInfoHeaderSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>();
+    private static readonly uint ShFileInfoSize = (uint)Marshal.SizeOf<SHFILEINFO>();
+
+    private static readonly Lazy<string[]> CachedPathDirs = new(() =>
+    {
+        string? envPath = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrWhiteSpace(envPath))
+            return Array.Empty<string>();
+        return envPath.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    });
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
     private static extern int SHCreateItemFromParsingName(
@@ -131,45 +147,112 @@ public static class ExecutableIconExtractor
 
     [DllImport("gdi32.dll", SetLastError = true)]
     private static extern int GetDIBits(
-        nint hdc, nint hbm, uint start, uint cLines, [Out] byte[] lpvBits, ref BITMAPINFO lpbmi, uint usage);
+        nint hdc, nint hbm, uint start, uint cLines, nint lpvBits, ref BITMAPINFO lpbmi, uint usage);
 
-    private static readonly ConcurrentDictionary<string, byte[]?> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object CacheLock = new();
+    private static readonly Dictionary<string, LinkedListNode<CacheEntry>> CacheMap = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly LinkedList<CacheEntry> CacheLru = new();
+
+    private readonly record struct CacheEntry(string Key, nint Hwnd, byte[]? Bytes);
 
     public static byte[]? TryExtractIconPng(string? exePath, nint hwnd = 0)
     {
-        bool preferWindowIcon = IsHostProxyExecutable(exePath);
+        bool isExtLookup = !string.IsNullOrWhiteSpace(exePath) &&
+                           exePath.StartsWith("ext:", StringComparison.OrdinalIgnoreCase);
+        bool preferWindowIcon = !isExtLookup && IsHostProxyExecutable(exePath);
         string cacheKey = !string.IsNullOrWhiteSpace(exePath) && !preferWindowIcon
             ? exePath
             : $"hwnd:{hwnd}:{exePath}";
 
-        if (Cache.TryGetValue(cacheKey, out var cached) && cached is not null)
-            return cached;
+        if (TryGetCached(cacheKey, out var cachedBytes))
+            return cachedBytes;
 
         byte[]? bytes = null;
 
-        if (preferWindowIcon && hwnd != 0)
-            bytes = TryExtractFromWindow(hwnd);
-
-        // 1. High-res 256x256 Shell Icon via IShellItemImageFactory (razor-sharp at 1.45x HiDPI magnification!)
-        if (bytes is null && !string.IsNullOrWhiteSpace(exePath))
-            bytes = TryExtractHighResFromFile(exePath, targetSizePx: 256);
-
-        // 2. Fallback to live window icon (useful for UWP, Electron PWAs, or virtual processes)
-        if (bytes is null && hwnd != 0)
-            bytes = TryExtractFromWindow(hwnd);
-
-        // 3. Final fallback to SHGetFileInfo
-        if (bytes is null && !string.IsNullOrWhiteSpace(exePath))
-            bytes = TryExtractLegacyFromFile(exePath);
-
-        if (bytes is not null)
+        if (isExtLookup)
         {
-            if (Cache.Count > 256)
-                Cache.Clear();
-            Cache[cacheKey] = bytes;
+            string ext = exePath!["ext:".Length..];
+            bytes = TryExtractByExtension(ext);
+        }
+        else
+        {
+            if (preferWindowIcon && hwnd != 0)
+                bytes = TryExtractFromWindow(hwnd);
+
+            string? resolved = !string.IsNullOrWhiteSpace(exePath) ? ResolveExecutablePath(exePath) : null;
+
+            // 1. Crisp 128x128 Shell Icon via IShellItemImageFactory (off-LOH & sharp at HiDPI magnification)
+            if (bytes is null && resolved is not null)
+                bytes = TryExtractHighResFromFile(resolved, targetSizePx: DefaultIconSizePx);
+
+            // 2. Fallback to live window icon (useful for UWP, Electron PWAs, or virtual processes)
+            if (bytes is null && hwnd != 0)
+                bytes = TryExtractFromWindow(hwnd);
+
+            // 3. Final fallback to SHGetFileInfo
+            if (bytes is null && resolved is not null)
+                bytes = TryExtractLegacyFromFile(resolved);
         }
 
+        // Cache both hits and negative misses (avoids repeated COM/SHGetFileInfo/PATH scans on missing icons)
+        PutCached(cacheKey, preferWindowIcon || string.IsNullOrWhiteSpace(exePath) ? hwnd : 0, bytes);
         return bytes;
+    }
+
+    private static bool TryGetCached(string key, out byte[]? bytes)
+    {
+        lock (CacheLock)
+        {
+            if (CacheMap.TryGetValue(key, out var node))
+            {
+                CacheLru.Remove(node);
+                CacheLru.AddFirst(node);
+                bytes = node.Value.Bytes;
+                return true;
+            }
+        }
+        bytes = null;
+        return false;
+    }
+
+    private static void PutCached(string key, nint hwnd, byte[]? bytes)
+    {
+        lock (CacheLock)
+        {
+            if (CacheMap.TryGetValue(key, out var existing))
+            {
+                CacheLru.Remove(existing);
+                existing.Value = new CacheEntry(key, hwnd, bytes);
+                CacheLru.AddFirst(existing);
+                return;
+            }
+
+            // Prune stale window-handle entries first when approaching capacity
+            if (CacheMap.Count >= MaxCacheEntries)
+            {
+                var cur = CacheLru.Last;
+                while (cur is not null && CacheMap.Count >= MaxCacheEntries)
+                {
+                    var prev = cur.Previous;
+                    if (cur.Value.Hwnd != 0 && !Cove.Win32.Native.Win32Interop.IsWindow(cur.Value.Hwnd))
+                    {
+                        CacheMap.Remove(cur.Value.Key);
+                        CacheLru.Remove(cur);
+                    }
+                    cur = prev;
+                }
+
+                while (CacheMap.Count >= MaxCacheEntries && CacheLru.Last is { } oldest)
+                {
+                    CacheMap.Remove(oldest.Value.Key);
+                    CacheLru.RemoveLast();
+                }
+            }
+
+            var node = new LinkedListNode<CacheEntry>(new CacheEntry(key, hwnd, bytes));
+            CacheLru.AddFirst(node);
+            CacheMap[key] = node;
+        }
     }
 
     private static bool IsHostProxyExecutable(string? exePath)
@@ -183,16 +266,43 @@ public static class ExecutableIconExtractor
                name.Equals("msedge_proxy", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static byte[]? TryExtractHighResFromFile(string rawPath, int targetSizePx)
+    private static byte[]? TryExtractByExtension(string extension)
     {
         try
         {
-            string? resolved = ResolveExecutablePath(rawPath);
-            if (resolved is null || !File.Exists(resolved))
-                return null;
+            string fakeFile = extension.StartsWith('.') ? $"file{extension}" : $"file.{extension}";
+            var shfi = new SHFILEINFO();
+            nint res = SHGetFileInfo(
+                fakeFile,
+                FILE_ATTRIBUTE_NORMAL,
+                ref shfi,
+                ShFileInfoSize,
+                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES);
 
+            if (res != 0 && shfi.hIcon != 0)
+            {
+                try
+                {
+                    using var icon = Icon.FromHandle(shfi.hIcon);
+                    return IconToPng(icon);
+                }
+                finally
+                {
+                    DestroyIcon(shfi.hIcon);
+                }
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
+    private static byte[]? TryExtractHighResFromFile(string resolvedPath, int targetSizePx)
+    {
+        try
+        {
             Guid iid = IidShellItemImageFactory;
-            int hr = SHCreateItemFromParsingName(resolved, 0, ref iid, out var factory);
+            int hr = SHCreateItemFromParsingName(resolvedPath, 0, ref iid, out var factory);
             if (hr != 0 || factory is null)
                 return null;
 
@@ -222,21 +332,19 @@ public static class ExecutableIconExtractor
         }
     }
 
-    private static byte[]? HBitmapToArgbPng(nint hBitmap)
+    private static unsafe byte[]? HBitmapToArgbPng(nint hBitmap)
     {
-        if (GetObject(hBitmap, Marshal.SizeOf<BITMAP>(), out var bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0)
+        if (GetObject(hBitmap, BitmapStructSize, out var bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0)
             return null;
 
         int width = bm.bmWidth;
         int height = bm.bmHeight;
-        int byteCount = width * height * 4;
-        var pixels = new byte[byteCount];
 
         var bmi = new BITMAPINFO
         {
             bmiHeader = new BITMAPINFOHEADER
             {
-                biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                biSize = BitmapInfoHeaderSize,
                 biWidth = width,
                 biHeight = -height, // Top-down DIB
                 biPlanes = 1,
@@ -251,47 +359,48 @@ public static class ExecutableIconExtractor
 
         try
         {
-            int lines = GetDIBits(hdc, hBitmap, 0, (uint)height, pixels, ref bmi, DIB_RGB_COLORS);
-            if (lines == 0)
-                return null;
+            using var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            var rect = new Rectangle(0, 0, width, height);
+            var data = bmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            try
+            {
+                // Copy DIB bits directly into Bitmap.Scan0 (zero intermediate pixel byte[] allocation!)
+                int lines = GetDIBits(hdc, hBitmap, 0, (uint)height, data.Scan0, ref bmi, DIB_RGB_COLORS);
+                if (lines == 0)
+                    return null;
+
+                // Verify alpha channel isn't completely zeroed (some legacy 24-bit icons have all-0 alpha)
+                byte* ptr = (byte*)data.Scan0;
+                int totalBytes = Math.Abs(data.Stride) * height;
+                bool hasAnyAlpha = false;
+                for (int i = 3; i < totalBytes; i += 4)
+                {
+                    if (ptr[i] != 0)
+                    {
+                        hasAnyAlpha = true;
+                        break;
+                    }
+                }
+
+                if (!hasAnyAlpha)
+                {
+                    for (int i = 3; i < totalBytes; i += 4)
+                        ptr[i] = 255;
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+
+            using var ms = new MemoryStream(8192);
+            bmp.Save(ms, ImageFormat.Png);
+            return ms.ToArray();
         }
         finally
         {
             DeleteDC(hdc);
         }
-
-        // Verify alpha channel isn't completely zeroed (some legacy 24-bit icons have all-0 alpha)
-        bool hasAnyAlpha = false;
-        for (int i = 3; i < pixels.Length; i += 4)
-        {
-            if (pixels[i] != 0)
-            {
-                hasAnyAlpha = true;
-                break;
-            }
-        }
-
-        if (!hasAnyAlpha)
-        {
-            for (int i = 3; i < pixels.Length; i += 4)
-                pixels[i] = 255;
-        }
-
-        using var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        var rect = new Rectangle(0, 0, width, height);
-        var data = bmp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
-        try
-        {
-            Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
-        }
-        finally
-        {
-            bmp.UnlockBits(data);
-        }
-
-        using var ms = new MemoryStream();
-        bmp.Save(ms, ImageFormat.Png);
-        return ms.ToArray();
     }
 
     private static byte[]? TryExtractFromWindow(nint hwnd)
@@ -317,16 +426,12 @@ public static class ExecutableIconExtractor
         }
     }
 
-    private static byte[]? TryExtractLegacyFromFile(string rawPath)
+    private static byte[]? TryExtractLegacyFromFile(string resolvedPath)
     {
         try
         {
-            string? resolved = ResolveExecutablePath(rawPath);
-            if (resolved is null || !File.Exists(resolved))
-                return null;
-
             var shfi = new SHFILEINFO();
-            nint res = SHGetFileInfo(resolved, 0, ref shfi, (uint)Marshal.SizeOf<SHFILEINFO>(), SHGFI_ICON | SHGFI_LARGEICON);
+            nint res = SHGetFileInfo(resolvedPath, 0, ref shfi, ShFileInfoSize, SHGFI_ICON | SHGFI_LARGEICON);
             if (res != 0 && shfi.hIcon != 0)
             {
                 try
@@ -340,7 +445,7 @@ public static class ExecutableIconExtractor
                 }
             }
 
-            using var fallback = Icon.ExtractAssociatedIcon(resolved);
+            using var fallback = Icon.ExtractAssociatedIcon(resolvedPath);
             return fallback is null ? null : IconToPng(fallback);
         }
         catch
@@ -352,25 +457,22 @@ public static class ExecutableIconExtractor
     private static byte[] IconToPng(Icon icon)
     {
         using var bmp = icon.ToBitmap();
-        using var ms = new MemoryStream();
+        using var ms = new MemoryStream(4096);
         bmp.Save(ms, ImageFormat.Png);
         return ms.ToArray();
     }
 
     private static string? ResolveExecutablePath(string rawPath)
     {
-        if (File.Exists(rawPath))
+        if (File.Exists(rawPath) || Directory.Exists(rawPath))
             return rawPath;
 
-        string? envPath = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrWhiteSpace(envPath))
-            return null;
-
-        foreach (string dir in envPath.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        string[] dirs = CachedPathDirs.Value;
+        for (int i = 0; i < dirs.Length; i++)
         {
             try
             {
-                string candidate = Path.Combine(dir.Trim(), rawPath);
+                string candidate = Path.Combine(dirs[i], rawPath);
                 if (File.Exists(candidate))
                     return candidate;
             }

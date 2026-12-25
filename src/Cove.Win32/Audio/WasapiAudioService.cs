@@ -1,6 +1,6 @@
-using System.Diagnostics;
 using NAudio.CoreAudioApi;
 using Cove.Core.Contracts;
+using Cove.Win32.Native;
 
 namespace Cove.Win32.Audio;
 
@@ -10,8 +10,10 @@ namespace Cove.Win32.Audio;
 public sealed class WasapiAudioService : IAudioMixerService
 {
     private readonly IShellLogger _logger;
+    private readonly object _deviceLock = new();
     private readonly MMDeviceEnumerator _enumerator = new();
     private MMDevice? _defaultDevice;
+    private volatile bool _disposed;
 
     public event EventHandler? AudioStateChanged;
 
@@ -19,14 +21,18 @@ public sealed class WasapiAudioService : IAudioMixerService
     {
         get
         {
-            try
+            lock (_deviceLock)
             {
-                EnsureDevice();
-                return _defaultDevice?.AudioEndpointVolume.MasterVolumeLevelScalar ?? 0.5f;
-            }
-            catch
-            {
-                return 0.5f;
+                if (_disposed) return 0.5f;
+                try
+                {
+                    EnsureDeviceLocked();
+                    return _defaultDevice?.AudioEndpointVolume.MasterVolumeLevelScalar ?? 0.5f;
+                }
+                catch
+                {
+                    return 0.5f;
+                }
             }
         }
     }
@@ -35,14 +41,18 @@ public sealed class WasapiAudioService : IAudioMixerService
     {
         get
         {
-            try
+            lock (_deviceLock)
             {
-                EnsureDevice();
-                return _defaultDevice?.AudioEndpointVolume.Mute ?? false;
-            }
-            catch
-            {
-                return false;
+                if (_disposed) return false;
+                try
+                {
+                    EnsureDeviceLocked();
+                    return _defaultDevice?.AudioEndpointVolume.Mute ?? false;
+                }
+                catch
+                {
+                    return false;
+                }
             }
         }
     }
@@ -50,16 +60,17 @@ public sealed class WasapiAudioService : IAudioMixerService
     public WasapiAudioService(IShellLogger logger)
     {
         _logger = logger;
-        EnsureDevice();
+        lock (_deviceLock)
+            EnsureDeviceLocked();
     }
 
-    private void EnsureDevice()
+    private void EnsureDeviceLocked()
     {
+        if (_disposed || _defaultDevice is not null)
+            return;
+
         try
         {
-            if (_defaultDevice is not null)
-                return;
-
             _defaultDevice = _enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
             _defaultDevice.AudioEndpointVolume.OnVolumeNotification += OnVolumeNotification;
         }
@@ -71,22 +82,31 @@ public sealed class WasapiAudioService : IAudioMixerService
 
     private void OnVolumeNotification(AudioVolumeNotificationData data)
     {
-        AudioStateChanged?.Invoke(this, EventArgs.Empty);
+        if (!_disposed)
+            AudioStateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void SetMasterVolume(float volume01)
     {
-        try
+        bool changed = false;
+        lock (_deviceLock)
         {
-            EnsureDevice();
-            if (_defaultDevice is null) return;
-            float clamped = Math.Clamp(volume01, 0f, 1f);
-            _defaultDevice.AudioEndpointVolume.MasterVolumeLevelScalar = clamped;
-            if (clamped > 0f && _defaultDevice.AudioEndpointVolume.Mute)
-                _defaultDevice.AudioEndpointVolume.Mute = false;
-            AudioStateChanged?.Invoke(this, EventArgs.Empty);
+            if (_disposed) return;
+            try
+            {
+                EnsureDeviceLocked();
+                if (_defaultDevice is null) return;
+                float clamped = Math.Clamp(volume01, 0f, 1f);
+                _defaultDevice.AudioEndpointVolume.MasterVolumeLevelScalar = clamped;
+                if (clamped > 0f && _defaultDevice.AudioEndpointVolume.Mute)
+                    _defaultDevice.AudioEndpointVolume.Mute = false;
+                changed = true;
+            }
+            catch { }
         }
-        catch { }
+
+        if (changed)
+            AudioStateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void AdjustMasterVolume(float delta01)
@@ -96,71 +116,73 @@ public sealed class WasapiAudioService : IAudioMixerService
 
     public void ToggleMasterMute()
     {
-        try
+        bool changed = false;
+        lock (_deviceLock)
         {
-            EnsureDevice();
-            if (_defaultDevice is null) return;
-            _defaultDevice.AudioEndpointVolume.Mute = !_defaultDevice.AudioEndpointVolume.Mute;
-            AudioStateChanged?.Invoke(this, EventArgs.Empty);
+            if (_disposed) return;
+            try
+            {
+                EnsureDeviceLocked();
+                if (_defaultDevice is null) return;
+                _defaultDevice.AudioEndpointVolume.Mute = !_defaultDevice.AudioEndpointVolume.Mute;
+                changed = true;
+            }
+            catch { }
         }
-        catch { }
+
+        if (changed)
+            AudioStateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public IReadOnlyList<AudioSessionInfo> GetSessions()
     {
         var list = new List<AudioSessionInfo>();
-        try
+        lock (_deviceLock)
         {
-            EnsureDevice();
-            if (_defaultDevice is null) return list;
-
-            var mgr = _defaultDevice.AudioSessionManager;
-            mgr.RefreshSessions();
-            var sessions = mgr.Sessions;
-            var seenPids = new HashSet<int>();
-
-            for (int i = 0; i < sessions.Count; i++)
+            if (_disposed) return list;
+            try
             {
-                var s = sessions[i];
-                if (s.IsSystemSoundsSession) continue;
-                int pid = (int)s.GetProcessID;
-                if (pid <= 0 || !seenPids.Add(pid)) continue;
+                EnsureDeviceLocked();
+                if (_defaultDevice is null) return list;
 
-                string? exePath = null;
-                string name = s.DisplayName;
-                try
+                var mgr = _defaultDevice.AudioSessionManager;
+                mgr.RefreshSessions();
+                var sessions = mgr.Sessions;
+                var seenPids = new HashSet<int>();
+
+                for (int i = 0; i < sessions.Count; i++)
                 {
-                    using var proc = Process.GetProcessById(pid);
-                    exePath = proc.MainModule?.FileName;
-                    if (string.IsNullOrWhiteSpace(name) || name.StartsWith("@"))
+                    using var s = sessions[i];
+                    if (s.IsSystemSoundsSession) continue;
+                    int pid = (int)s.GetProcessID;
+                    if (pid <= 0 || !seenPids.Add(pid)) continue;
+
+                    string? exePath = ProcessMetadataCache.TryGetExecutablePath((uint)pid);
+                    string name = s.DisplayName;
+                    if (string.IsNullOrWhiteSpace(name) || name.StartsWith('@'))
                     {
-                        var ver = exePath is not null ? FileVersionInfo.GetVersionInfo(exePath) : null;
-                        name = !string.IsNullOrWhiteSpace(ver?.FileDescription) && ver.FileDescription.Length <= 28
-                            ? ver.FileDescription.Trim()
-                            : char.ToUpperInvariant(proc.ProcessName[0]) + proc.ProcessName[1..];
+                        var resolved = ProcessMetadataCache.Resolve((uint)pid);
+                        exePath ??= resolved.ExePath;
+                        name = resolved.FriendlyName;
                     }
-                }
-                catch
-                {
-                    if (string.IsNullOrWhiteSpace(name))
-                        name = $"App #{pid}";
-                }
 
-                list.Add(new AudioSessionInfo(
-                    SessionId: s.GetSessionInstanceIdentifier ?? pid.ToString(),
-                    ProcessId: pid,
-                    DisplayName: name,
-                    ExecutablePath: exePath,
-                    Volume: s.SimpleAudioVolume.Volume,
-                    IsMuted: s.SimpleAudioVolume.Mute));
+                    list.Add(new AudioSessionInfo(
+                        SessionId: s.GetSessionInstanceIdentifier ?? pid.ToString(),
+                        ProcessId: pid,
+                        DisplayName: name,
+                        ExecutablePath: exePath,
+                        Volume: s.SimpleAudioVolume.Volume,
+                        IsMuted: s.SimpleAudioVolume.Mute));
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn(nameof(WasapiAudioService), $"Failed listing audio sessions: {ex.Message}");
             }
         }
-        catch (Exception ex)
-        {
-            _logger.Warn(nameof(WasapiAudioService), $"Failed listing audio sessions: {ex.Message}");
-        }
 
-        return list.OrderBy(s => s.DisplayName, StringComparer.OrdinalIgnoreCase).ToList();
+        list.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.DisplayName, b.DisplayName));
+        return list;
     }
 
     public void SetSessionVolume(string sessionId, float volume01)
@@ -181,75 +203,100 @@ public sealed class WasapiAudioService : IAudioMixerService
 
     public void ToggleProcessMute(int processId)
     {
-        try
+        bool changed = false;
+        lock (_deviceLock)
         {
-            EnsureDevice();
-            if (_defaultDevice is null) return;
-            var sessions = _defaultDevice.AudioSessionManager.Sessions;
-            for (int i = 0; i < sessions.Count; i++)
+            if (_disposed) return;
+            try
             {
-                var s = sessions[i];
-                if ((int)s.GetProcessID == processId)
+                EnsureDeviceLocked();
+                if (_defaultDevice is null) return;
+                var sessions = _defaultDevice.AudioSessionManager.Sessions;
+                for (int i = 0; i < sessions.Count; i++)
                 {
-                    s.SimpleAudioVolume.Mute = !s.SimpleAudioVolume.Mute;
+                    using var s = sessions[i];
+                    if ((int)s.GetProcessID == processId)
+                    {
+                        s.SimpleAudioVolume.Mute = !s.SimpleAudioVolume.Mute;
+                        changed = true;
+                    }
                 }
             }
-            AudioStateChanged?.Invoke(this, EventArgs.Empty);
+            catch { }
         }
-        catch { }
+
+        if (changed)
+            AudioStateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public bool IsProcessMuted(int processId)
     {
-        try
+        lock (_deviceLock)
         {
-            EnsureDevice();
-            if (_defaultDevice is null) return false;
-            var sessions = _defaultDevice.AudioSessionManager.Sessions;
-            for (int i = 0; i < sessions.Count; i++)
+            if (_disposed) return false;
+            try
             {
-                var s = sessions[i];
-                if ((int)s.GetProcessID == processId)
-                    return s.SimpleAudioVolume.Mute;
+                EnsureDeviceLocked();
+                if (_defaultDevice is null) return false;
+                var sessions = _defaultDevice.AudioSessionManager.Sessions;
+                for (int i = 0; i < sessions.Count; i++)
+                {
+                    using var s = sessions[i];
+                    if ((int)s.GetProcessID == processId)
+                        return s.SimpleAudioVolume.Mute;
+                }
             }
+            catch { }
+            return false;
         }
-        catch { }
-        return false;
     }
 
     private void WithSession(string sessionId, Action<AudioSessionControl> action)
     {
-        try
+        bool changed = false;
+        lock (_deviceLock)
         {
-            EnsureDevice();
-            if (_defaultDevice is null) return;
-            var sessions = _defaultDevice.AudioSessionManager.Sessions;
-            for (int i = 0; i < sessions.Count; i++)
+            if (_disposed) return;
+            try
             {
-                var s = sessions[i];
-                if (string.Equals(s.GetSessionInstanceIdentifier, sessionId, StringComparison.Ordinal))
+                EnsureDeviceLocked();
+                if (_defaultDevice is null) return;
+                var sessions = _defaultDevice.AudioSessionManager.Sessions;
+                for (int i = 0; i < sessions.Count; i++)
                 {
-                    action(s);
-                    AudioStateChanged?.Invoke(this, EventArgs.Empty);
-                    break;
+                    using var s = sessions[i];
+                    if (string.Equals(s.GetSessionInstanceIdentifier, sessionId, StringComparison.Ordinal))
+                    {
+                        action(s);
+                        changed = true;
+                        break;
+                    }
                 }
             }
+            catch { }
         }
-        catch { }
+
+        if (changed)
+            AudioStateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void Dispose()
     {
-        try
+        lock (_deviceLock)
         {
-            if (_defaultDevice is not null)
+            if (_disposed) return;
+            _disposed = true;
+            try
             {
-                _defaultDevice.AudioEndpointVolume.OnVolumeNotification -= OnVolumeNotification;
-                _defaultDevice.Dispose();
-                _defaultDevice = null;
+                if (_defaultDevice is not null)
+                {
+                    _defaultDevice.AudioEndpointVolume.OnVolumeNotification -= OnVolumeNotification;
+                    _defaultDevice.Dispose();
+                    _defaultDevice = null;
+                }
+                _enumerator.Dispose();
             }
-            _enumerator.Dispose();
+            catch { }
         }
-        catch { }
     }
 }

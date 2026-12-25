@@ -41,10 +41,27 @@ public sealed class GlassSurface : ContentControl
         set => SetValue(ShowElevationShadowProperty, value);
     }
 
+    private static readonly ControlTemplate SharedTemplate = BuildTemplate();
+    private static readonly DropShadowEffect FrozenElevationShadow = CreateFrozenShadow();
+
     public GlassSurface()
     {
         Focusable = false;
-        Template = BuildTemplate();
+        Template = SharedTemplate;
+    }
+
+    private static DropShadowEffect CreateFrozenShadow()
+    {
+        var fx = new DropShadowEffect
+        {
+            Color = Colors.Black,
+            Direction = 270,
+            ShadowDepth = 4,
+            BlurRadius = 16,
+            Opacity = 0.22
+        };
+        fx.Freeze();
+        return fx;
     }
 
     private static ControlTemplate BuildTemplate()
@@ -84,6 +101,7 @@ public sealed class GlassSurface : ContentControl
         innerGrid.AppendChild(presenter);
         outerBorder.AppendChild(innerGrid);
         template.VisualTree = outerBorder;
+        template.Seal();
 
         return template;
     }
@@ -95,15 +113,6 @@ public sealed class GlassSurface : ContentControl
             SetResourceReference(SurfaceBrushProperty, "GlassFlyoutFill");
 
         if (ShowElevationShadow)
-        {
-            Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                Direction = 270,
-                ShadowDepth = 4,
-                BlurRadius = 16,
-                Opacity = 0.22
-            };
-        }
+            Effect = FrozenElevationShadow;
     }
 }

@@ -39,6 +39,7 @@ public sealed class FocusTimerEngine
     public int CompletedSessions { get; private set; }
 
     public event EventHandler<FocusPhase>? PhaseCompleted;
+    public event EventHandler? StateChanged;
 
     public FocusTimerSnapshot Snapshot => new(Phase, IsRunning, Remaining, TotalDuration, CompletedSessions);
 
@@ -59,6 +60,7 @@ public sealed class FocusTimerEngine
         TotalDuration = FocusDuration;
         Remaining = FocusDuration;
         IsRunning = true;
+        StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void StartBreak()
@@ -67,6 +69,7 @@ public sealed class FocusTimerEngine
         TotalDuration = BreakDuration;
         Remaining = BreakDuration;
         IsRunning = true;
+        StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void TogglePause()
@@ -77,6 +80,7 @@ public sealed class FocusTimerEngine
             return;
         }
         IsRunning = !IsRunning;
+        StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void Reset()
@@ -85,6 +89,7 @@ public sealed class FocusTimerEngine
         IsRunning = false;
         TotalDuration = FocusDuration;
         Remaining = FocusDuration;
+        StateChanged?.Invoke(this, EventArgs.Empty);
     }
 
     public void Tick(TimeSpan elapsed)
@@ -113,6 +118,7 @@ public sealed class FocusTimerEngine
             IsRunning = false;
         }
 
+        StateChanged?.Invoke(this, EventArgs.Empty);
         PhaseCompleted?.Invoke(this, finished);
     }
 }

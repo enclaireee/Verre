@@ -49,6 +49,9 @@ public sealed class VirtualDesktopService : IVirtualDesktopService
         }
     }
 
+    private readonly object _switchSync = new();
+    private CancellationTokenSource? _switchCts;
+
     public void SwitchToNext() =>
         Win32Interop.SendKeyChord(Win32Interop.VK_LWIN, Win32Interop.VK_LCONTROL, Win32Interop.VK_RIGHT);
 
@@ -65,12 +68,45 @@ public sealed class VirtualDesktopService : IVirtualDesktopService
         if (delta == 0) return;
 
         int steps = Math.Abs(delta);
-        for (int i = 0; i < steps; i++)
+        bool forward = delta > 0;
+
+        CancellationTokenSource cts;
+        lock (_switchSync)
         {
-            if (delta > 0) SwitchToNext();
-            else SwitchToPrevious();
-            Thread.Sleep(35);
+            try { _switchCts?.Cancel(); } catch { }
+            cts = new CancellationTokenSource();
+            _switchCts = cts;
         }
+
+        // Single step fires immediately with zero delay; multi-step runs asynchronously off the UI thread
+        if (steps == 1)
+        {
+            if (forward) SwitchToNext();
+            else SwitchToPrevious();
+            cts.Dispose();
+            return;
+        }
+
+        var ct = cts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                for (int i = 0; i < steps; i++)
+                {
+                    if (ct.IsCancellationRequested) return;
+                    if (forward) SwitchToNext();
+                    else SwitchToPrevious();
+                    if (i + 1 < steps)
+                        await Task.Delay(35, ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                cts.Dispose();
+            }
+        });
     }
 
     public void OpenTaskView() =>

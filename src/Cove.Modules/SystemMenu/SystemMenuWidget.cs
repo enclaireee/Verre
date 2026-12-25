@@ -67,9 +67,11 @@ public sealed class SystemMenuWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        _flyout = new SystemMenuFlyout(_settingsStore, _taskbarGuard, _systemStatus, _actions);
+        var flyout = new SystemMenuFlyout(_settingsStore, _taskbarGuard, _systemStatus, _actions);
+        flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
+        _flyout = flyout;
         var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_triggerButton, FlyoutAnchorAlignment.Left);
-        _flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Left);
+        flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Left);
     }
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
@@ -150,7 +152,7 @@ public sealed class SystemMenuWidget : ITopBarWidget
                 string.Empty,
                 () =>
                 {
-                    try { Process.Start(new ProcessStartInfo(settingsStore.SettingsFilePath) { UseShellExecute = true }); } catch { }
+                    try { using var _ = Process.Start(new ProcessStartInfo(settingsStore.SettingsFilePath) { UseShellExecute = true }); } catch { }
                     AnimateClose();
                 }));
 

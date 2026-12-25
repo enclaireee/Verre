@@ -6,7 +6,9 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
@@ -24,11 +26,20 @@ namespace Cove.Modules.Settings;
 /// </summary>
 public sealed class SettingsWindow : AcrylicGlassWindow
 {
+    private static readonly SolidColorBrush PresetNotchBrush = CreateFrozenBrush(Color.FromRgb(10, 12, 16));
+
+    private static SolidColorBrush CreateFrozenBrush(Color color)
+    {
+        var b = new SolidColorBrush(color);
+        b.Freeze();
+        return b;
+    }
+
     private readonly ISettingsStore _settingsStore;
     private readonly ITaskbarGuard _taskbarGuard;
     private readonly IWorkspaceService _workspaceService;
     private readonly IStartupService _startupService;
-    private readonly IIconProvider _iconProvider;
+    private readonly IBitmapIconCache _iconCache;
     private readonly IReadOnlyList<ITopBarWidget> _widgets;
 
     private readonly SpringHost _springHost = new();
@@ -36,10 +47,18 @@ public sealed class SettingsWindow : AcrylicGlassWindow
     private readonly DampedSpring _sectionSpring = new(1, SpringConfig.FlyoutOpen);
     private readonly TranslateTransform _sectionSlide = new(0, 0);
 
+    private readonly DispatcherTimer _sliderPreviewTimer;
+    private readonly DispatcherTimer _sliderSaveTimer;
+    private bool _sliderPreviewDirty;
+    private bool _sliderDiskDirty;
+
     private readonly StackPanel _navPanel;
     private readonly ScrollViewer _contentScroller;
     private readonly StackPanel _contentHost;
     private readonly Dictionary<string, NavItemRef> _navItems = new();
+    private StackPanel? _pinnedAppsStack;
+    private long _pinnedListGen;
+    private string? _selectedNavId;
     private string _activeSection = "top-bar";
 
     public SettingsWindow(
@@ -47,15 +66,21 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         ITaskbarGuard taskbarGuard,
         IWorkspaceService workspaceService,
         IStartupService startupService,
-        IIconProvider iconProvider,
+        IBitmapIconCache iconCache,
         IEnumerable<ITopBarWidget> widgets)
     {
         _settingsStore = settingsStore;
         _taskbarGuard = taskbarGuard;
         _workspaceService = workspaceService;
         _startupService = startupService;
-        _iconProvider = iconProvider;
+        _iconCache = iconCache;
         _widgets = widgets.OrderBy(w => w.Zone).ThenBy(w => w.Order).ToList();
+
+        _sliderPreviewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        _sliderPreviewTimer.Tick += (_, _) => FlushSliderPreview();
+
+        _sliderSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _sliderSaveTimer.Tick += (_, _) => FlushSliderChanges();
 
         Title = "Cove Settings";
         Width = 884;
@@ -165,7 +190,11 @@ public sealed class SettingsWindow : AcrylicGlassWindow
             _springHost.Animate(_openSpring, 1.0, p => ApplySpringPresence(p, slideDistanceDip: -8, minScale: 0.976), SpringConfig.SpotlightOpen);
         };
 
-        Closed += (_, _) => _springHost.Dispose();
+        Closed += (_, _) =>
+        {
+            FlushSliderChanges();
+            _springHost.Dispose();
+        };
 
         SelectSection("top-bar", animate: false, resetScroll: true);
     }
@@ -288,11 +317,12 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         };
         activeBar.SetResourceReference(Border.BackgroundProperty, "AccentBrush");
 
+        var icon = CoveIcons.Create(iconPath, 13.5, "TextSecondaryBrush");
         var iconHost = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
-            Child = CoveIcons.Create(iconPath, 13.5, "TextSecondaryBrush")
+            Child = icon
         };
         Grid.SetColumn(iconHost, 1);
 
@@ -322,26 +352,33 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         btn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidRowButtonStyle");
         btn.Click += (_, _) => SelectSection(id, animate: true, resetScroll: true);
 
-        _navItems[id] = new NavItemRef(btn, activeBar, iconHost, iconPath, text);
+        _navItems[id] = new NavItemRef(btn, activeBar, icon, text);
         _navPanel.Children.Add(btn);
+    }
+
+    private static void ApplyNavItemState(NavItemRef item, bool active)
+    {
+        if (active)
+            item.Button.SetResourceReference(Control.BackgroundProperty, "AccentSoftFill");
+        else
+            item.Button.Background = Brushes.Transparent;
+
+        item.ActiveBar.Visibility = active ? Visibility.Visible : Visibility.Hidden;
+        CoveIcons.SetBrushKey(item.Icon, active ? "AccentBrush" : "TextSecondaryBrush");
+        item.Label.SetResourceReference(TextBlock.ForegroundProperty, active ? "TextPrimaryBrush" : "TextSecondaryBrush");
+        item.Label.FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
     }
 
     private void SelectSection(string sectionId, bool animate = true, bool resetScroll = true)
     {
         _activeSection = sectionId;
-        foreach (var kv in _navItems)
-        {
-            bool active = kv.Key == sectionId;
-            if (active)
-                kv.Value.Button.SetResourceReference(Control.BackgroundProperty, "AccentSoftFill");
-            else
-                kv.Value.Button.Background = Brushes.Transparent;
+        _pinnedAppsStack = null;
 
-            kv.Value.ActiveBar.Visibility = active ? Visibility.Visible : Visibility.Hidden;
-            kv.Value.IconHost.Child = CoveIcons.Create(kv.Value.IconPath, 13.5, active ? "AccentBrush" : "TextSecondaryBrush");
-            kv.Value.Label.SetResourceReference(TextBlock.ForegroundProperty, active ? "TextPrimaryBrush" : "TextSecondaryBrush");
-            kv.Value.Label.FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
-        }
+        if (_selectedNavId is not null && _selectedNavId != sectionId && _navItems.TryGetValue(_selectedNavId, out var prevNav))
+            ApplyNavItemState(prevNav, active: false);
+        if (_navItems.TryGetValue(sectionId, out var nextNav))
+            ApplyNavItemState(nextNav, active: true);
+        _selectedNavId = sectionId;
 
         _contentHost.Children.Clear();
         switch (sectionId)
@@ -381,9 +418,54 @@ public sealed class SettingsWindow : AcrylicGlassWindow
 
     private void Mutate(Action<ShellSettings> update)
     {
+        FlushSliderChanges();
         var cur = _settingsStore.Current;
         update(cur);
         _settingsStore.Save(cur);
+    }
+
+    private void MutateSlider(Action<ShellSettings> update)
+    {
+        var cur = _settingsStore.Current;
+        update(cur);
+        _sliderPreviewDirty = true;
+        _sliderDiskDirty = true;
+        if (!_sliderPreviewTimer.IsEnabled)
+            _sliderPreviewTimer.Start();
+        _sliderSaveTimer.Stop();
+        _sliderSaveTimer.Start();
+    }
+
+    private void FlushSliderPreview()
+    {
+        _sliderPreviewTimer.Stop();
+        if (!_sliderPreviewDirty) return;
+        _sliderPreviewDirty = false;
+        _settingsStore.NotifyPreview(_settingsStore.Current);
+    }
+
+    private void FlushSliderChanges()
+    {
+        _sliderPreviewTimer.Stop();
+        _sliderSaveTimer.Stop();
+        if (_sliderPreviewDirty)
+        {
+            _sliderPreviewDirty = false;
+            _settingsStore.NotifyPreview(_settingsStore.Current);
+        }
+        if (_sliderDiskDirty)
+        {
+            _sliderDiskDirty = false;
+            _settingsStore.PersistCurrent();
+        }
+    }
+
+    private void CancelPendingSliderSave()
+    {
+        _sliderPreviewTimer.Stop();
+        _sliderSaveTimer.Stop();
+        _sliderPreviewDirty = false;
+        _sliderDiskDirty = false;
     }
 
     private void RenderTopBarSection()
@@ -399,16 +481,16 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                     v => Mutate(c => c.TopBar.Style = v))),
             MakeSettingRow("Bar Height", "Device-independent height in pixels (default 30px).",
                 MakeSliderWithReadout(26, 48, s.HeightPx, v => $"{(int)Math.Round(v)} px",
-                    v => Mutate(c => c.TopBar.HeightPx = (int)Math.Round(v)))),
+                    v => MutateSlider(c => c.TopBar.HeightPx = (int)Math.Round(v)))),
             MakeSettingRow("Top Floating Margin", "Gap above Floating Islands from the top screen edge.",
                 MakeSliderWithReadout(2, 12, s.TopMarginPx, v => $"{(int)Math.Round(v)} px",
-                    v => Mutate(c => c.TopBar.TopMarginPx = (int)Math.Round(v)))),
+                    v => MutateSlider(c => c.TopBar.TopMarginPx = (int)Math.Round(v)))),
             MakeSettingRow("Side Edge Padding", "Breathing room between bar clusters and screen edges.",
                 MakeSliderWithReadout(2, 24, s.HorizontalPaddingPx, v => $"{(int)Math.Round(v)} px",
-                    v => Mutate(c => c.TopBar.HorizontalPaddingPx = (int)Math.Round(v)))),
+                    v => MutateSlider(c => c.TopBar.HorizontalPaddingPx = (int)Math.Round(v)))),
             MakeSettingRow("Island Corner Radius", "Pill curvature for Floating Islands (default 12px).",
                 MakeSliderWithReadout(6, 18, s.IslandCornerRadiusPx, v => $"{(int)Math.Round(v)} px",
-                    v => Mutate(c => c.TopBar.IslandCornerRadiusPx = (int)Math.Round(v)))));
+                    v => MutateSlider(c => c.TopBar.IslandCornerRadiusPx = (int)Math.Round(v)))));
 
         AddGroup("Indicators & Behavior",
             MakeSettingRow("Clock Format", "Display format on the far right (custom .NET strings supported in settings.json).",
@@ -447,7 +529,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeToggle(s.ExpandOnHover, v => Mutate(c => c.Notch.ExpandOnHover = v))),
             MakeSettingRow("Hover Expand Delay", "Prevents accidental opens when sweeping across the top edge.",
                 MakeSliderWithReadout(50, 600, s.HoverExpandDelayMs, v => $"{(int)Math.Round(v)} ms",
-                    v => Mutate(c => c.Notch.HoverExpandDelayMs = (int)Math.Round(v)))));
+                    v => MutateSlider(c => c.Notch.HoverExpandDelayMs = (int)Math.Round(v)))));
 
         AddGroup("Media, Privacy & Unified OSD",
             MakeSettingRow("Live Mic & Camera Privacy Dots", "Shows amber/green indicators whenever an app accesses your microphone or webcam.",
@@ -479,7 +561,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeToggle(ws.DefaultAutoTile, v => Mutate(c => c.Workspaces.DefaultAutoTile = v))),
             MakeSettingRow("Window Gaps", "Uniform spacing used by Win+Alt+Arrows snapping and BSP auto-tiling.",
                 MakeSliderWithReadout(0, 24, ws.GapOuterPx, v => $"{(int)Math.Round(v)} px",
-                    v => Mutate(c => { int g = (int)Math.Round(v); c.Workspaces.GapOuterPx = g; c.Workspaces.GapInnerPx = g; }))),
+                    v => MutateSlider(c => { int g = (int)Math.Round(v); c.Workspaces.GapOuterPx = g; c.Workspaces.GapInnerPx = g; }))),
             MakeSettingRow("Emergency Workspace Recovery", "Immediately uncloak every background window across all workspaces (Ctrl+Alt+Shift+W).",
                 MakeActionButton("Restore All Windows", () => _workspaceService.RestoreAllWindows())));
 
@@ -512,7 +594,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeToggle(sp.EnableBookmarks, v => Mutate(c => c.Spotlight.EnableBookmarks = v))),
             MakeSettingRow("Maximum Results", "Visible rows in Spotlight list before scrolling (default 8).",
                 MakeSliderWithReadout(4, 14, sp.MaxResults, v => $"{(int)Math.Round(v)}",
-                    v => Mutate(c => c.Spotlight.MaxResults = (int)Math.Round(v)))));
+                    v => MutateSlider(c => c.Spotlight.MaxResults = (int)Math.Round(v)))));
     }
 
     private void RenderUtilitiesSection()
@@ -528,7 +610,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeToggle(cb.CaptureImages, v => Mutate(c => c.Clipboard.CaptureImages = v))),
             MakeSettingRow("Maximum History Items", "Unpinned entries retained locally on disk.",
                 MakeSliderWithReadout(50, 500, cb.MaxItems, v => $"{(int)Math.Round(v)}",
-                    v => Mutate(c => c.Clipboard.MaxItems = (int)Math.Round(v)))));
+                    v => MutateSlider(c => c.Clipboard.MaxItems = (int)Math.Round(v)))));
 
         AddGroup("Quick Screen Capture Suite",
             MakeSettingRow("Enable Capture Suite", "Enable Alt+Shift+O (WinRT OCR), Alt+Shift+C (Color Loupe), and Alt+Shift+S (Region + Pin).",
@@ -636,21 +718,21 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         AddGroup("Sizing & Physics",
             MakeSettingRow("Icon Size", "Dock icon dimensions (auto-scales smoothly when many apps are open).",
                 MakeSliderWithReadout(28, 56, s.IconSizePx, v => $"{(int)Math.Round(v)} px",
-                    v => Mutate(c => c.Dock.IconSizePx = (int)Math.Round(v)))),
+                    v => MutateSlider(c => c.Dock.IconSizePx = (int)Math.Round(v)))),
             MakeSettingRow("Icon Spacing", "Horizontal breathing room between dock icons.",
                 MakeSliderWithReadout(4, 18, s.ItemSpacingPx, v => $"{(int)Math.Round(v)} px",
-                    v => Mutate(c => c.Dock.ItemSpacingPx = (int)Math.Round(v)))),
+                    v => MutateSlider(c => c.Dock.ItemSpacingPx = (int)Math.Round(v)))),
             MakeSettingRow("Corner Radius", "Curvature of the floating capsule or shelf corners.",
                 MakeSliderWithReadout(6, 28, s.CornerRadiusPx, v => $"{(int)Math.Round(v)} px",
-                    v => Mutate(c => c.Dock.CornerRadiusPx = (int)Math.Round(v)))),
+                    v => MutateSlider(c => c.Dock.CornerRadiusPx = (int)Math.Round(v)))),
             MakeSettingRow("Bottom Margin", "Floating gap above the bottom monitor edge.",
                 MakeSliderWithReadout(0, 28, s.BottomMarginPx, v => $"{(int)Math.Round(v)} px",
-                    v => Mutate(c => c.Dock.BottomMarginPx = (int)Math.Round(v)))),
+                    v => MutateSlider(c => c.Dock.BottomMarginPx = (int)Math.Round(v)))),
             MakeSettingRow("Hover Wave Magnification", "Smooth raised-cosine wave that gently spreads neighboring icons.",
                 MakeToggle(s.EnableHoverMagnification, v => Mutate(c => c.Dock.EnableHoverMagnification = v))),
             MakeSettingRow("Magnification Strength", "Peak hover zoom factor (default 1.28×).",
                 MakeSliderWithReadout(105, 155, s.MagnificationStrength * 100.0, v => $"{(v / 100.0):0.00}×",
-                    v => Mutate(c => c.Dock.MagnificationStrength = Math.Round(v / 100.0, 2)))));
+                    v => MutateSlider(c => c.Dock.MagnificationStrength = Math.Round(v / 100.0, 2)))));
 
         AddGroup("Chrome & Indicators",
             MakeSettingRow("Show Spotlight Search Icon", "Adds a quick Search launcher squircle on the left of the dock.",
@@ -688,20 +770,78 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         pinHeader.Children.Add(addBtn);
         _contentHost.Children.Add(pinHeader);
 
-        var pinRows = new List<UIElement>();
-        for (int i = 0; i < s.PinnedApps.Count; i++)
+        _pinnedAppsStack = new StackPanel();
+        var pinCard = new Border
         {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Margin = new Thickness(0, 0, 0, 16),
+            SnapsToDevicePixels = true,
+            Child = _pinnedAppsStack
+        };
+        pinCard.SetResourceReference(Border.BackgroundProperty, "GlassCardFill");
+        pinCard.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+        _contentHost.Children.Add(pinCard);
+
+        RebuildPinnedAppsList();
+    }
+
+    private void RebuildPinnedAppsList()
+    {
+        if (_pinnedAppsStack is null) return;
+        long gen = Interlocked.Increment(ref _pinnedListGen);
+        _pinnedAppsStack.Children.Clear();
+
+        var pinned = _settingsStore.Current.Dock.PinnedApps;
+        if (pinned.Count == 0)
+        {
+            var empty = new TextBlock { Text = "No pinned apps yet · Click Add App or right-click any running Dock icon", FontSize = 12, Margin = new Thickness(16, 14, 16, 14) };
+            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            _pinnedAppsStack.Children.Add(empty);
+            return;
+        }
+
+        for (int i = 0; i < pinned.Count; i++)
+        {
+            if (i > 0)
+                _pinnedAppsStack.Children.Add(CoveUiChrome.MakeHairlineDivider(verticalMargin: 0, horizontalMargin: 16));
+
             int idx = i;
-            var app = s.PinnedApps[i];
+            var app = pinned[i];
             var row = new Grid { Margin = new Thickness(16, 10, 12, 10) };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var bmp = BitmapHelper.FromBytes(_iconProvider.GetAppIconPng(app.ExecutablePath), decodePixelWidth: 40);
-            UIElement iconEl = bmp is not null
-                ? new Image { Source = bmp, Width = 20, Height = 20, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Left }
-                : CoveIcons.Create(CoveIcons.DockLayout, 15, "TextSecondaryBrush");
+            var iconHost = new Border
+            {
+                Width = 22,
+                Height = 22,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Left
+            };
+
+            if (_iconCache.TryGet(app.ExecutablePath, 0, decodePx: 44, out var bmp))
+            {
+                iconHost.Child = bmp is not null
+                    ? new Image { Source = bmp, Width = 20, Height = 20, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Left }
+                    : CoveIcons.Create(CoveIcons.DockLayout, 15, "TextSecondaryBrush");
+            }
+            else
+            {
+                iconHost.Child = CoveIcons.Create(CoveIcons.DockLayout, 15, "TextSecondaryBrush");
+                string exePath = app.ExecutablePath;
+                _ = _iconCache.GetOrLoadAsync(exePath, 0, decodePx: 44).ContinueWith(t =>
+                {
+                    var loaded = t.Status == TaskStatus.RanToCompletion ? t.Result : null;
+                    if (loaded is null || Volatile.Read(ref _pinnedListGen) != gen) return;
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (!IsLoaded || Volatile.Read(ref _pinnedListGen) != gen) return;
+                        iconHost.Child = new Image { Source = loaded, Width = 20, Height = 20, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Left };
+                    });
+                }, TaskScheduler.Default);
+            }
 
             var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
             var name = new TextBlock { Text = app.Name, FontSize = 12.5, FontWeight = FontWeights.Medium };
@@ -714,24 +854,15 @@ public sealed class SettingsWindow : AcrylicGlassWindow
 
             var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             actions.Children.Add(MakeSmallIconButton(CoveIcons.ChevronUp, "Move up", idx > 0, () => MovePinned(idx, -1)));
-            actions.Children.Add(MakeSmallIconButton(CoveIcons.ChevronDown, "Move down", idx < s.PinnedApps.Count - 1, () => MovePinned(idx, 1)));
+            actions.Children.Add(MakeSmallIconButton(CoveIcons.ChevronDown, "Move down", idx < pinned.Count - 1, () => MovePinned(idx, 1)));
             actions.Children.Add(MakeSmallIconButton(CoveIcons.Trash, "Unpin", true, () => RemovePinned(idx), danger: true));
             Grid.SetColumn(actions, 2);
 
-            row.Children.Add(iconEl);
+            row.Children.Add(iconHost);
             row.Children.Add(textStack);
             row.Children.Add(actions);
-            pinRows.Add(row);
+            _pinnedAppsStack.Children.Add(row);
         }
-
-        if (pinRows.Count == 0)
-        {
-            var empty = new TextBlock { Text = "No pinned apps yet · Click Add App or right-click any running Dock icon", FontSize = 12, Margin = new Thickness(16, 14, 16, 14) };
-            empty.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-            pinRows.Add(empty);
-        }
-
-        AddGroup(null, pinRows.ToArray());
     }
 
     private void BrowseAndPinApp()
@@ -749,7 +880,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         string id = rawName.ToLowerInvariant() + "-" + Guid.NewGuid().ToString("N")[..4];
 
         Mutate(c => c.Dock.PinnedApps.Add(new PinnedAppEntry(id, niceName, exePath)));
-        SelectSection("dock", animate: false, resetScroll: false);
+        RebuildPinnedAppsList();
     }
 
     private void MovePinned(int index, int delta)
@@ -760,7 +891,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
             if (target < 0 || target >= c.Dock.PinnedApps.Count) return;
             (c.Dock.PinnedApps[index], c.Dock.PinnedApps[target]) = (c.Dock.PinnedApps[target], c.Dock.PinnedApps[index]);
         });
-        SelectSection("dock", animate: false, resetScroll: false);
+        RebuildPinnedAppsList();
     }
 
     private void RemovePinned(int index)
@@ -770,7 +901,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
             if (index >= 0 && index < c.Dock.PinnedApps.Count)
                 c.Dock.PinnedApps.RemoveAt(index);
         });
-        SelectSection("dock", animate: false, resetScroll: false);
+        RebuildPinnedAppsList();
     }
 
     private void RenderAppearanceSection()
@@ -871,10 +1002,10 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeAccentSwatches(s.Accent, v => Mutate(c => c.Theme.Accent = v))),
             MakeSettingRow("Glass Opacity", "Controls tint density behind the top bar, dock, flyouts, and overlays.",
                 MakeSliderWithReadout(35, 96, s.GlassOpacity * 100.0, v => $"{(int)Math.Round(v)}%",
-                    v => Mutate(c => c.Theme.GlassOpacity = Math.Round(v / 100.0, 2)))),
+                    v => MutateSlider(c => c.Theme.GlassOpacity = Math.Round(v / 100.0, 2)))),
             MakeSettingRow("Specular Rim Intensity", "Brightness of the 1px directional glass edge highlight.",
                 MakeSliderWithReadout(20, 150, s.SpecularRimIntensity * 100.0, v => $"{(int)Math.Round(v)}%",
-                    v => Mutate(c => c.Theme.SpecularRimIntensity = Math.Round(v / 100.0, 2)))),
+                    v => MutateSlider(c => c.Theme.SpecularRimIntensity = Math.Round(v / 100.0, 2)))),
             MakeSettingRow("Respect Reduce Motion", "Replaces spring travel with clean fades when Windows Animations are disabled.",
                 MakeToggle(s.RespectReduceMotion, v => Mutate(c => c.Theme.RespectReduceMotion = v))));
     }
@@ -908,7 +1039,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         }
 
         // Mini Center Notch dot
-        var notch = new Border { Width = 18, Height = 5, CornerRadius = new CornerRadius(2.5), VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 0), Background = new SolidColorBrush(Color.FromRgb(10, 12, 16)) };
+        var notch = new Border { Width = 18, Height = 5, CornerRadius = new CornerRadius(2.5), VerticalAlignment = VerticalAlignment.Top, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 2, 0, 0), Background = PresetNotchBrush };
         screen.Children.Add(notch);
 
         // Mini Dock representation
@@ -1036,6 +1167,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         fileBtns.Children.Add(MakeActionButton("Open JSON", () => LaunchFile(_settingsStore.SettingsFilePath)));
         var reloadBtn = MakeActionButton("Reload", () =>
         {
+            CancelPendingSliderSave();
             _settingsStore.Reload();
             SelectSection(_activeSection, animate: false, resetScroll: false);
         });
@@ -1067,6 +1199,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
             MakeSettingRow("Reset Configuration", "Restore all Cove settings back to clean defaults.",
                 MakeActionButton("Reset to Defaults", () =>
                 {
+                    CancelPendingSliderSave();
                     _settingsStore.Save(new ShellSettings());
                     SelectSection("config", animate: false, resetScroll: false);
                 }, danger: true)));
@@ -1176,12 +1309,13 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         return cb;
     }
 
-    private static UIElement MakeSliderWithReadout(double min, double max, double initial, Func<double, string> format, Action<double> onChanged)
+    private UIElement MakeSliderWithReadout(double min, double max, double initial, Func<double, string> format, Action<double> onChanged)
     {
+        int lastRounded = (int)Math.Round(initial);
         var panel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         var readout = new TextBlock
         {
-            Text = format(initial),
+            Text = format(lastRounded),
             Width = 50,
             FontSize = 11.5,
             FontWeight = FontWeights.Medium,
@@ -1192,12 +1326,35 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         readout.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
         Typography.SetNumeralAlignment(readout, FontNumeralAlignment.Tabular);
 
-        var slider = new Slider { Minimum = min, Maximum = max, Value = initial, Width = 148, VerticalAlignment = VerticalAlignment.Center };
+        var slider = new Slider
+        {
+            Minimum = min,
+            Maximum = max,
+            Value = lastRounded,
+            TickFrequency = 1.0,
+            IsSnapToTickEnabled = true,
+            Width = 148,
+            VerticalAlignment = VerticalAlignment.Center
+        };
         slider.SetResourceReference(FrameworkElement.StyleProperty, "LiquidSliderStyle");
         slider.ValueChanged += (_, e) =>
         {
-            readout.Text = format(e.NewValue);
-            onChanged(e.NewValue);
+            int rounded = (int)Math.Round(e.NewValue);
+            if (rounded == lastRounded) return;
+            lastRounded = rounded;
+            readout.Text = format(rounded);
+            onChanged(rounded);
+        };
+        slider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => FlushSliderChanges()));
+        slider.PreviewMouseLeftButtonUp += (_, _) =>
+        {
+            if (_sliderDiskDirty)
+                FlushSliderChanges();
+        };
+        slider.KeyUp += (_, _) =>
+        {
+            if (_sliderDiskDirty)
+                FlushSliderChanges();
         };
 
         panel.Children.Add(readout);
@@ -1302,12 +1459,14 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 Child = CoveIcons.CreateFixed(spec.IsAdaptive ? CoveIcons.Sparkles : CoveIcons.Check, 10, fgBrush, strokeThickness: 2.2)
             };
 
+            var dotBrush = new SolidColorBrush(spec.Color);
+            dotBrush.Freeze();
             var dot = new Border
             {
                 Width = 18,
                 Height = 18,
                 CornerRadius = new CornerRadius(9),
-                Background = new SolidColorBrush(spec.Color),
+                Background = dotBrush,
                 Cursor = Cursors.Hand,
                 Child = checkHost
             };
@@ -1384,8 +1543,8 @@ public sealed class SettingsWindow : AcrylicGlassWindow
 
     private static void LaunchFile(string path)
     {
-        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); } catch { }
+        try { using var _ = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); } catch { }
     }
 
-    private sealed record NavItemRef(Button Button, Border ActiveBar, Border IconHost, string IconPath, TextBlock Label);
+    private sealed record NavItemRef(Button Button, Border ActiveBar, UIElement Icon, TextBlock Label);
 }

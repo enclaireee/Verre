@@ -18,7 +18,7 @@ public sealed class ActiveAppWidget : ITopBarWidget
     private readonly IForegroundWindowService _foreground;
     private readonly IAudioMixerService _audio;
     private readonly IWorkspaceService _workspaces;
-    private readonly IIconProvider _icons;
+    private readonly IBitmapIconCache _iconCache;
 
     private Button? _button;
     private Image? _appIcon;
@@ -26,6 +26,7 @@ public sealed class ActiveAppWidget : ITopBarWidget
     private Border? _pinIndicator;
     private ActiveAppFlyout? _flyout;
     private string? _lastIconPath;
+    private long _iconGen;
     private bool _disposed;
 
     public string Id => "active-app";
@@ -37,12 +38,12 @@ public sealed class ActiveAppWidget : ITopBarWidget
         IForegroundWindowService foreground,
         IAudioMixerService audio,
         IWorkspaceService workspaces,
-        IIconProvider icons)
+        IBitmapIconCache iconCache)
     {
         _foreground = foreground;
         _audio = audio;
         _workspaces = workspaces;
-        _icons = icons;
+        _iconCache = iconCache;
     }
 
     public object CreateView()
@@ -118,11 +119,31 @@ public sealed class ActiveAppWidget : ITopBarWidget
         if (!string.Equals(snap.ExecutablePath, _lastIconPath, StringComparison.OrdinalIgnoreCase))
         {
             _lastIconPath = snap.ExecutablePath;
+            long gen = Interlocked.Increment(ref _iconGen);
             if (!snap.IsDesktopOrShell && !string.IsNullOrWhiteSpace(snap.ExecutablePath))
             {
-                var bmp = BitmapHelper.FromBytes(_icons.GetAppIconPng(snap.ExecutablePath), decodePixelWidth: 32);
-                _appIcon.Source = bmp;
-                _appIcon.Visibility = bmp is not null ? Visibility.Visible : Visibility.Collapsed;
+                if (_iconCache.TryGet(snap.ExecutablePath, 0, decodePx: 32, out var cached))
+                {
+                    _appIcon.Source = cached;
+                    _appIcon.Visibility = cached is not null ? Visibility.Visible : Visibility.Collapsed;
+                }
+                else
+                {
+                    _appIcon.Source = null;
+                    _appIcon.Visibility = Visibility.Collapsed;
+                    string path = snap.ExecutablePath;
+                    _ = _iconCache.GetOrLoadAsync(path, 0, decodePx: 32).ContinueWith(t =>
+                    {
+                        if (_disposed || Volatile.Read(ref _iconGen) != gen) return;
+                        var loaded = t.Status == TaskStatus.RanToCompletion ? t.Result : null;
+                        _button?.Dispatcher.BeginInvoke(() =>
+                        {
+                            if (_disposed || Volatile.Read(ref _iconGen) != gen || _appIcon is null) return;
+                            _appIcon.Source = loaded;
+                            _appIcon.Visibility = loaded is not null ? Visibility.Visible : Visibility.Collapsed;
+                        });
+                    }, TaskScheduler.Default);
+                }
             }
             else
             {
@@ -143,9 +164,11 @@ public sealed class ActiveAppWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        _flyout = new ActiveAppFlyout(_foreground.Current, _foreground, _audio, _workspaces);
+        var flyout = new ActiveAppFlyout(_foreground.Current, _foreground, _audio, _workspaces);
+        flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
+        _flyout = flyout;
         var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_button, FlyoutAnchorAlignment.Left);
-        _flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Left);
+        flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Left);
     }
 
     public void Dispose()
@@ -297,7 +320,7 @@ public sealed class ActiveAppWidget : ITopBarWidget
                     "Reveal App Folder",
                     () =>
                     {
-                        try { Process.Start("explorer.exe", $"/select,\"{snap.ExecutablePath}\""); } catch { }
+                        try { using var _ = Process.Start("explorer.exe", $"/select,\"{snap.ExecutablePath}\""); } catch { }
                         AnimateClose();
                     }));
             }

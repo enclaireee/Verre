@@ -20,6 +20,7 @@ public sealed class SmtcMediaService : IMediaService
     private MediaSnapshot _current = MediaSnapshot.Empty;
     private string _lastTrackKey = string.Empty;
     private byte[]? _cachedThumbnail;
+    private volatile bool _disposed;
 
     public MediaSnapshot Current => _current;
     public event EventHandler<MediaSnapshot>? MediaChanged;
@@ -31,9 +32,11 @@ public sealed class SmtcMediaService : IMediaService
 
     public async Task StartAsync(CancellationToken ct)
     {
+        if (_disposed) return;
         try
         {
             _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            if (_disposed) return;
             _manager.CurrentSessionChanged += OnCurrentSessionChanged;
             _manager.SessionsChanged += OnSessionsChanged;
             AttachSession(_manager.GetCurrentSession());
@@ -47,12 +50,14 @@ public sealed class SmtcMediaService : IMediaService
 
     private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args)
     {
+        if (_disposed) return;
         AttachSession(sender.GetCurrentSession());
         _ = RefreshSnapshotAsync(forceThumb: true);
     }
 
     private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args)
     {
+        if (_disposed) return;
         if (_activeSession is null)
         {
             AttachSession(sender.GetCurrentSession());
@@ -64,41 +69,114 @@ public sealed class SmtcMediaService : IMediaService
     {
         if (_activeSession is not null)
         {
-            _activeSession.MediaPropertiesChanged -= OnSessionChanged;
-            _activeSession.PlaybackInfoChanged -= OnSessionChanged;
-            _activeSession.TimelinePropertiesChanged -= OnSessionChanged;
+            _activeSession.MediaPropertiesChanged -= OnMediaPropertiesChanged;
+            _activeSession.PlaybackInfoChanged -= OnPlaybackInfoChanged;
+            _activeSession.TimelinePropertiesChanged -= OnTimelinePropertiesChanged;
         }
 
         _activeSession = session;
 
         if (_activeSession is not null)
         {
-            _activeSession.MediaPropertiesChanged += OnSessionChanged;
-            _activeSession.PlaybackInfoChanged += OnSessionChanged;
-            _activeSession.TimelinePropertiesChanged += OnSessionChanged;
+            _activeSession.MediaPropertiesChanged += OnMediaPropertiesChanged;
+            _activeSession.PlaybackInfoChanged += OnPlaybackInfoChanged;
+            _activeSession.TimelinePropertiesChanged += OnTimelinePropertiesChanged;
         }
     }
 
-    private void OnSessionChanged(GlobalSystemMediaTransportControlsSession sender, object args)
+    private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
     {
-        _ = RefreshSnapshotAsync(forceThumb: false);
+        if (!_disposed && ReferenceEquals(sender, _activeSession))
+            _ = RefreshSnapshotAsync(forceThumb: false);
+    }
+
+    private void OnPlaybackInfoChanged(GlobalSystemMediaTransportControlsSession sender, PlaybackInfoChangedEventArgs args)
+    {
+        if (_disposed || !ReferenceEquals(sender, _activeSession))
+            return;
+
+        var cur = _current;
+        if (!cur.HasSession)
+        {
+            _ = RefreshSnapshotAsync(forceThumb: false);
+            return;
+        }
+
+        try
+        {
+            var playback = sender.GetPlaybackInfo();
+            var timeline = sender.GetTimelineProperties();
+            bool isPlaying = playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            TimeSpan position = timeline?.Position ?? cur.Position;
+            TimeSpan duration = timeline?.EndTime ?? cur.Duration;
+            if (duration < position) duration = position;
+
+            Publish(cur with
+            {
+                IsPlaying = isPlaying,
+                Position = position,
+                Duration = duration,
+                SampledAtUtc = DateTimeOffset.UtcNow
+            });
+        }
+        catch
+        {
+            _ = RefreshSnapshotAsync(forceThumb: false);
+        }
+    }
+
+    private void OnTimelinePropertiesChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
+    {
+        if (_disposed || !ReferenceEquals(sender, _activeSession))
+            return;
+
+        var cur = _current;
+        if (!cur.HasSession)
+        {
+            _ = RefreshSnapshotAsync(forceThumb: false);
+            return;
+        }
+
+        try
+        {
+            var timeline = sender.GetTimelineProperties();
+            if (timeline is null) return;
+
+            TimeSpan position = timeline.Position;
+            TimeSpan duration = timeline.EndTime;
+            if (duration < position) duration = position;
+
+            Publish(cur with
+            {
+                Position = position,
+                Duration = duration,
+                SampledAtUtc = DateTimeOffset.UtcNow
+            });
+        }
+        catch { }
     }
 
     private async Task RefreshSnapshotAsync(bool forceThumb)
     {
-        if (!await _refreshLock.WaitAsync(0))
-            return;
-
+        if (_disposed) return;
+        bool acquired = false;
         try
         {
+            acquired = await _refreshLock.WaitAsync(0);
+            if (!acquired || _disposed)
+                return;
+
             var session = _activeSession;
             if (session is null)
             {
+                _cachedThumbnail = null;
+                _lastTrackKey = string.Empty;
                 Publish(MediaSnapshot.Empty);
                 return;
             }
 
             var props = await session.TryGetMediaPropertiesAsync();
+            if (_disposed) return;
             var playback = session.GetPlaybackInfo();
             var timeline = session.GetTimelineProperties();
 
@@ -112,6 +190,7 @@ public sealed class SmtcMediaService : IMediaService
             {
                 _lastTrackKey = trackKey;
                 thumbBytes = await TryReadThumbnailAsync(props?.Thumbnail);
+                if (_disposed) return;
                 _cachedThumbnail = thumbBytes;
             }
 
@@ -134,13 +213,21 @@ public sealed class SmtcMediaService : IMediaService
 
             Publish(snapshot);
         }
+        catch (ObjectDisposedException)
+        {
+            // Service disposed while refresh was in flight.
+        }
         catch (Exception ex)
         {
             _logger.Warn(nameof(SmtcMediaService), $"Refresh media failed: {ex.Message}");
         }
         finally
         {
-            _refreshLock.Release();
+            if (acquired)
+            {
+                try { _refreshLock.Release(); }
+                catch (ObjectDisposedException) { }
+            }
         }
     }
 
@@ -194,12 +281,13 @@ public sealed class SmtcMediaService : IMediaService
     public IReadOnlyList<MediaSessionSummary> GetSessions()
     {
         var list = new List<MediaSessionSummary>();
-        if (_manager is null) return list;
+        if (_manager is null || _disposed) return list;
 
         try
         {
             var sessions = _manager.GetSessions();
             string? activeId = _activeSession?.SourceAppUserModelId;
+            var cur = _current;
             for (int i = 0; i < sessions.Count; i++)
             {
                 var s = sessions[i];
@@ -208,14 +296,57 @@ public sealed class SmtcMediaService : IMediaService
                 bool playing = playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
                 bool isActive = _activeSession is not null && string.Equals(id, activeId, StringComparison.OrdinalIgnoreCase);
 
-                string title = isActive ? _current.Title : string.Empty;
-                string artist = isActive ? _current.Artist : string.Empty;
+                string appName = FormatAppName(id);
+                string title = isActive && !string.IsNullOrWhiteSpace(cur.Title) ? cur.Title : appName;
+                string artist = isActive ? cur.Artist : string.Empty;
+
+                list.Add(new MediaSessionSummary(
+                    Id: id,
+                    AppName: appName,
+                    Title: title,
+                    Artist: artist,
+                    IsPlaying: playing,
+                    IsActive: isActive));
+            }
+        }
+        catch { }
+
+        return list;
+    }
+
+    public async Task<IReadOnlyList<MediaSessionSummary>> GetSessionsAsync(CancellationToken ct = default)
+    {
+        var list = new List<MediaSessionSummary>();
+        var manager = _manager;
+        if (manager is null || _disposed) return list;
+
+        try
+        {
+            var sessions = manager.GetSessions();
+            string? activeId = _activeSession?.SourceAppUserModelId;
+            var cur = _current;
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                if (ct.IsCancellationRequested || _disposed)
+                    break;
+
+                var s = sessions[i];
+                string id = s.SourceAppUserModelId ?? $"session-{i}";
+                var playback = s.GetPlaybackInfo();
+                bool playing = playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                bool isActive = _activeSession is not null && string.Equals(id, activeId, StringComparison.OrdinalIgnoreCase);
+
+                string title = isActive ? cur.Title : string.Empty;
+                string artist = isActive ? cur.Artist : string.Empty;
                 if (string.IsNullOrWhiteSpace(title))
                 {
                     try
                     {
-                        var task = s.TryGetMediaPropertiesAsync().AsTask();
-                        if (task.Wait(120) && task.Result is { } props)
+                        var props = await s.TryGetMediaPropertiesAsync()
+                            .AsTask()
+                            .WaitAsync(TimeSpan.FromMilliseconds(150), ct)
+                            .ConfigureAwait(false);
+                        if (props is not null)
                         {
                             title = props.Title?.Trim() ?? string.Empty;
                             artist = props.Artist?.Trim() ?? string.Empty;
@@ -224,10 +355,11 @@ public sealed class SmtcMediaService : IMediaService
                     catch { }
                 }
 
+                string appName = FormatAppName(id);
                 list.Add(new MediaSessionSummary(
                     Id: id,
-                    AppName: FormatAppName(id),
-                    Title: string.IsNullOrWhiteSpace(title) ? FormatAppName(id) : title,
+                    AppName: appName,
+                    Title: string.IsNullOrWhiteSpace(title) ? appName : title,
                     Artist: artist,
                     IsPlaying: playing,
                     IsActive: isActive));
@@ -262,26 +394,39 @@ public sealed class SmtcMediaService : IMediaService
 
         string hint = FormatAppName(appId).ToLowerInvariant();
         string rawExe = Path.GetFileNameWithoutExtension(appId).ToLowerInvariant();
+        int ownPid = Environment.ProcessId;
+        nint matchedHwnd = 0;
+
         try
         {
-            foreach (var proc in Process.GetProcesses())
+            Win32Interop.EnumWindows((hwnd, _) =>
             {
-                try
+                if (!Win32Interop.IsWindowVisible(hwnd))
+                    return true;
+
+                Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
+                if (pid == 0 || pid == (uint)ownPid)
+                    return true;
+
+                string? exePath = ProcessMetadataCache.TryGetExecutablePath(pid);
+                if (string.IsNullOrWhiteSpace(exePath))
+                    return true;
+
+                string pname = Path.GetFileNameWithoutExtension(exePath).ToLowerInvariant();
+                if ((!string.IsNullOrEmpty(rawExe) && pname.Contains(rawExe, StringComparison.Ordinal)) ||
+                    (!string.IsNullOrEmpty(hint) && pname.Contains(hint, StringComparison.Ordinal)) ||
+                    (hint == "chrome" && pname == "chrome") ||
+                    (hint == "edge" && pname == "msedge") ||
+                    (hint == "zen" && pname == "zen"))
                 {
-                    if (proc.MainWindowHandle == 0) continue;
-                    string pname = proc.ProcessName.ToLowerInvariant();
-                    if (pname.Contains(rawExe) || pname.Contains(hint) ||
-                        (hint == "chrome" && pname == "chrome") ||
-                        (hint == "edge" && pname == "msedge") ||
-                        (hint == "zen" && pname == "zen"))
-                    {
-                        Win32Interop.ForceSetForegroundWindow(proc.MainWindowHandle);
-                        return;
-                    }
+                    matchedHwnd = hwnd;
+                    return false;
                 }
-                catch { }
-                finally { proc.Dispose(); }
-            }
+                return true;
+            }, 0);
+
+            if (matchedHwnd != 0)
+                Win32Interop.ForceSetForegroundWindow(matchedHwnd);
         }
         catch { }
     }
@@ -314,12 +459,16 @@ public sealed class SmtcMediaService : IMediaService
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         if (_manager is not null)
         {
             _manager.CurrentSessionChanged -= OnCurrentSessionChanged;
             _manager.SessionsChanged -= OnSessionsChanged;
         }
         AttachSession(null);
+        _cachedThumbnail = null;
+        _lastTrackKey = string.Empty;
         _refreshLock.Dispose();
     }
 }

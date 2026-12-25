@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Cove.Core.Contracts;
 using Cove.Win32.Native;
 
@@ -10,14 +9,16 @@ namespace Cove.Win32.Workspaces;
 /// </summary>
 public sealed class ForegroundWindowService : IForegroundWindowService
 {
-    private static readonly HashSet<string> ShellClasses = new(StringComparer.OrdinalIgnoreCase)
-    {
+    private static readonly string[] ShellClasses =
+    [
         "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"
-    };
+    ];
 
     private readonly int _ownProcessId = Environment.ProcessId;
     private Win32Interop.WinEventDelegate? _hookDelegate;
     private nint _hookHandle;
+    private bool _started;
+    private bool _disposed;
     private ActiveAppSnapshot _current = new(0, 0, "Desktop", "Desktop", null, false, true);
 
     public ActiveAppSnapshot Current => _current;
@@ -25,6 +26,9 @@ public sealed class ForegroundWindowService : IForegroundWindowService
 
     public void Start()
     {
+        if (_started || _disposed) return;
+        _started = true;
+
         _hookDelegate = OnWinEvent;
         _hookHandle = Win32Interop.SetWinEventHook(
             Win32Interop.EVENT_SYSTEM_FOREGROUND,
@@ -40,7 +44,8 @@ public sealed class ForegroundWindowService : IForegroundWindowService
 
     private void OnWinEvent(nint hWinEventHook, uint eventType, nint hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
     {
-        UpdateFromHandle(hwnd);
+        if (!_disposed)
+            UpdateFromHandle(hwnd);
     }
 
     private void UpdateFromHandle(nint hwnd)
@@ -52,39 +57,26 @@ public sealed class ForegroundWindowService : IForegroundWindowService
         if (pid == (uint)_ownProcessId)
             return; // Keep previous user app active when clicking Cove's own bar/flyout!
 
-        string cls = Win32Interop.GetWindowClassName(hwnd);
-        if (ShellClasses.Contains(cls))
+        if (Win32Interop.WindowClassMatchesAny(hwnd, ShellClasses))
         {
             Publish(new ActiveAppSnapshot(hwnd, (int)pid, "Desktop", "Desktop", null, false, true));
             return;
         }
 
         string title = Win32Interop.GetWindowTitle(hwnd);
-        string? exePath = null;
-        string appName = "Windows";
-
-        try
+        string? exePath = ProcessMetadataCache.TryGetExecutablePath(pid);
+        string appName;
+        if (!string.IsNullOrWhiteSpace(exePath))
         {
-            using var proc = Process.GetProcessById((int)pid);
-            exePath = proc.MainModule?.FileName;
-            if (!string.IsNullOrWhiteSpace(exePath))
-            {
-                var ver = FileVersionInfo.GetVersionInfo(exePath);
-                appName = !string.IsNullOrWhiteSpace(ver.FileDescription) && ver.FileDescription.Length <= 26
-                    ? ver.FileDescription.Trim()
-                    : !string.IsNullOrWhiteSpace(ver.ProductName) && ver.ProductName.Length <= 26
-                        ? ver.ProductName.Trim()
-                        : char.ToUpperInvariant(proc.ProcessName[0]) + proc.ProcessName[1..];
-            }
-            else
-            {
-                appName = char.ToUpperInvariant(proc.ProcessName[0]) + proc.ProcessName[1..];
-            }
+            appName = ProcessMetadataCache.GetFriendlyName(exePath);
         }
-        catch
+        else if (!string.IsNullOrWhiteSpace(title))
         {
-            if (!string.IsNullOrWhiteSpace(title))
-                appName = title.Length > 24 ? title[..24] + "…" : title;
+            appName = title.Length > 24 ? title[..24] + "…" : title;
+        }
+        else
+        {
+            appName = "Windows";
         }
 
         int exStyle = Win32Interop.GetWindowLong(hwnd, Win32Interop.GWL_EXSTYLE);
@@ -123,10 +115,14 @@ public sealed class ForegroundWindowService : IForegroundWindowService
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _started = false;
         if (_hookHandle != 0)
         {
             Win32Interop.UnhookWinEvent(_hookHandle);
             _hookHandle = 0;
         }
+        _hookDelegate = null;
     }
 }

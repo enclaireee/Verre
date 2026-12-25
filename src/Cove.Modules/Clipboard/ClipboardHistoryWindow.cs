@@ -4,6 +4,8 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
 using Cove.Core.Physics;
@@ -16,13 +18,15 @@ namespace Cove.Modules.Clipboard;
 /// <summary>
 /// Pre-warmed Cove Indirect Glass Clipboard History &amp; Quick Snippets manager (Alt+V).
 /// Features 120Hz gliding selection pill, intentional hover tracking, auto-scrolling keyboard nav,
-/// unified segmented filter bar, unified CoveIcons, preview quick actions, and true rounded image clipping.
+/// unified segmented filter bar, async LRU image preview cache, debounced search, and hide-time memory cleanup.
 /// </summary>
 public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 {
     private const double PopupWidth = 768;
     private const double PopupHeight = 472;
     private const double RowHeight = 52;
+    private const int MaxRenderedRows = 120;
+    private const int MaxCachedPreviews = 12;
 
     private enum FilterTab { All, Text, Images, Pinned, Snippets }
 
@@ -39,6 +43,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     private readonly TextBox _searchBox;
     private readonly TextBlock _placeholder;
     private readonly StackPanel _tabsPanel;
+    private readonly Dictionary<FilterTab, (Border Pill, TextBlock Label)> _tabVisuals = new();
     private readonly Button _pauseBtn;
     private readonly Border _pauseIconHost;
     private readonly Border _selectionPill;
@@ -46,12 +51,22 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     private readonly ScrollViewer _listScroller;
     private readonly StackPanel _previewPanel;
     private readonly TextBlock _footerInfo;
+    private readonly DispatcherTimer _searchDebounceTimer;
+
+    // Bounded LRU cache for decoded preview bitmaps (cleared on hide so closed popup retains 0 MB)
+    private readonly Dictionary<string, LinkedListNode<(string Key, BitmapSource Bitmap)>> _previewCacheMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<(string Key, BitmapSource Bitmap)> _previewCacheLru = new();
 
     private FilterTab _activeTab = FilterTab.All;
-    private List<DisplayRow> _rows = new();
+    private readonly List<DisplayRow> _rows = new();
+    private int _totalMatchCount;
     private int _selectedIndex;
     private bool _isOpen;
     private bool _prewarmed;
+    private bool _isResettingSearch;
+    private int _rebuildScheduled;
+    private long _previewGeneration;
+    private CancellationTokenSource? _previewCts;
     private Point _lastMousePos = new(-1, -1);
     private bool _mouseMovedSinceRender;
 
@@ -72,6 +87,14 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         Width = PopupWidth;
         Height = PopupHeight;
         Opacity = 0;
+
+        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(60) };
+        _searchDebounceTimer.Tick += (_, _) =>
+        {
+            _searchDebounceTimer.Stop();
+            if (_isOpen && !_disposed)
+                RebuildList();
+        };
 
         var root = new Grid();
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(48) }); // search bar
@@ -121,7 +144,9 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         _searchBox.TextChanged += (_, _) =>
         {
             _placeholder.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
-            RebuildList();
+            if (_isResettingSearch || !_isOpen) return;
+            _searchDebounceTimer.Stop();
+            _searchDebounceTimer.Start();
         };
 
         inputHost.Children.Add(_placeholder);
@@ -142,11 +167,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         _pauseBtn.SetResourceReference(FrameworkElement.StyleProperty, "LiquidBarButtonStyle");
         _pauseBtn.Click += (_, _) => TogglePause();
 
-        var clearBtn = MakeMiniIconButton(CoveIcons.Trash, "Clear Unpinned History", () =>
-        {
-            _clipboard.ClearUnpinned();
-            RebuildList();
-        });
+        var clearBtn = MakeMiniIconButton(CoveIcons.Trash, "Clear Unpinned History", () => _clipboard.ClearUnpinned());
         headerActions.Children.Add(_pauseBtn);
         headerActions.Children.Add(clearBtn);
         Grid.SetColumn(headerActions, 2);
@@ -156,8 +177,9 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         searchRow.Children.Add(headerActions);
         root.Children.Add(searchRow);
 
-        // 2. Unified Segmented Filter Track
+        // 2. Unified Segmented Filter Track (built once, updated in-place!)
         _tabsPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        BuildTabsOnce();
         var tabsTrack = new Border
         {
             CornerRadius = new CornerRadius(8),
@@ -263,17 +285,38 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
             _lastMousePos = pos;
         };
         Deactivated += (_, _) => { if (_isOpen) HideSmoothly(); };
-        _clipboard.HistoryChanged += (_, _) =>
+        _historyChangedHandler = (_, _) =>
         {
-            if (_isOpen) Dispatcher.BeginInvoke(RebuildList);
+            if (_isOpen && !_disposed)
+                ScheduleRebuild();
         };
-        _settingsStore.SettingsChanged += (_, s) =>
-            Dispatcher.BeginInvoke(() => _springHost.RespectReduceMotion = s.Theme.RespectReduceMotion);
+        _settingsChangedHandler = (_, s) =>
+        {
+            if (!_disposed) Dispatcher.BeginInvoke(() => _springHost.RespectReduceMotion = s.Theme.RespectReduceMotion);
+        };
+        _clipboard.HistoryChanged += _historyChangedHandler;
+        _settingsStore.SettingsChanged += _settingsChangedHandler;
+    }
+
+    private void ScheduleRebuild()
+    {
+        if (Interlocked.Exchange(ref _rebuildScheduled, 1) != 0)
+            return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref _rebuildScheduled, 0);
+            if (_isOpen && !_disposed)
+                RebuildList();
+        });
     }
 
     public void Prewarm()
     {
-        if (_prewarmed) return;
+        if (_prewarmed || _isOpen || IsVisible || IsLoaded)
+        {
+            _prewarmed = true;
+            return;
+        }
         _prewarmed = true;
         _springHost.RespectReduceMotion = _settingsStore.Current.Theme.RespectReduceMotion;
 
@@ -301,13 +344,17 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     private void OpenPopup()
     {
         _isOpen = true;
+        _searchDebounceTimer.Stop();
         _mouseMovedSinceRender = false;
         _lastMousePos = new Point(-1, -1);
         RefreshAcrylicBackdrop();
+
+        _isResettingSearch = true;
         _searchBox.Text = string.Empty;
+        _isResettingSearch = false;
         _placeholder.Visibility = Visibility.Visible;
 
-        RenderTabs();
+        UpdateTabStyles();
         RebuildList();
 
         Width = PopupWidth;
@@ -329,9 +376,20 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     {
         if (!_isOpen) return;
         _isOpen = false;
+        _searchDebounceTimer.Stop();
+        CancelPreviewLoad();
+
         _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -6, minScale: 0.978), SpringConfig.SpotlightClose, onCompleted: () =>
         {
-            if (!_isOpen) Hide();
+            if (!_isOpen)
+            {
+                Hide();
+                // Release visual trees, rows, and decoded preview bitmaps while hidden
+                _previewPanel.Children.Clear();
+                _listPanel.Children.Clear();
+                _rows.Clear();
+                ClearPreviewCache();
+            }
         });
     }
 
@@ -350,21 +408,17 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         UpdateFooter();
     }
 
-    private void RenderTabs()
+    private void BuildTabsOnce()
     {
-        _tabsPanel.Children.Clear();
         foreach (FilterTab tab in Enum.GetValues<FilterTab>())
         {
             var captured = tab;
-            bool active = tab == _activeTab;
             var lbl = new TextBlock
             {
                 Text = tab.ToString(),
-                FontSize = 11.5,
-                FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal
+                FontSize = 11.5
             };
             lbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-            lbl.SetResourceReference(TextBlock.ForegroundProperty, active ? "TextPrimaryBrush" : "TextSecondaryBrush");
 
             var pill = new Border
             {
@@ -376,6 +430,40 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
                 Cursor = Cursors.Hand,
                 Child = lbl
             };
+            pill.MouseEnter += (_, _) =>
+            {
+                if (_activeTab != captured)
+                    pill.SetResourceReference(Border.BackgroundProperty, "HoverPillFill");
+            };
+            pill.MouseLeave += (_, _) =>
+            {
+                if (_activeTab != captured)
+                    pill.Background = Brushes.Transparent;
+            };
+            pill.MouseLeftButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                if (_activeTab == captured) return;
+                _activeTab = captured;
+                UpdateTabStyles();
+                RebuildList();
+            };
+
+            _tabVisuals[tab] = (pill, lbl);
+            _tabsPanel.Children.Add(pill);
+        }
+
+        UpdateTabStyles();
+    }
+
+    private void UpdateTabStyles()
+    {
+        foreach (var kv in _tabVisuals)
+        {
+            bool active = kv.Key == _activeTab;
+            var (pill, lbl) = kv.Value;
+            lbl.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+            lbl.SetResourceReference(TextBlock.ForegroundProperty, active ? "TextPrimaryBrush" : "TextSecondaryBrush");
             if (active)
             {
                 pill.SetResourceReference(Border.BackgroundProperty, "SurfaceElevatedBrush");
@@ -383,17 +471,9 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
             }
             else
             {
-                pill.MouseEnter += (_, _) => pill.SetResourceReference(Border.BackgroundProperty, "HoverPillFill");
-                pill.MouseLeave += (_, _) => pill.Background = Brushes.Transparent;
+                pill.Background = Brushes.Transparent;
+                pill.BorderBrush = Brushes.Transparent;
             }
-            pill.MouseLeftButtonUp += (_, e) =>
-            {
-                e.Handled = true;
-                _activeTab = captured;
-                RenderTabs();
-                RebuildList();
-            };
-            _tabsPanel.Children.Add(pill);
         }
     }
 
@@ -401,6 +481,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     {
         string q = (_searchBox.Text ?? string.Empty).Trim();
         _rows.Clear();
+        _totalMatchCount = 0;
         _listPanel.Children.Clear();
         _mouseMovedSinceRender = false;
 
@@ -413,7 +494,9 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
                     !FuzzyMatcher.Match(q, snip.Keyword).IsMatch &&
                     !FuzzyMatcher.Match(q, snip.Content).IsMatch)
                     continue;
-                _rows.Add(new DisplayRow(null, snip));
+                _totalMatchCount++;
+                if (_rows.Count < MaxRenderedRows)
+                    _rows.Add(new DisplayRow(null, snip));
             }
         }
         else
@@ -433,7 +516,9 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
                     if (!FuzzyMatcher.Match(q, hay).IsMatch) continue;
                 }
 
-                _rows.Add(new DisplayRow(entry, null));
+                _totalMatchCount++;
+                if (_rows.Count < MaxRenderedRows)
+                    _rows.Add(new DisplayRow(entry, null));
             }
         }
 
@@ -553,6 +638,8 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 
     private void HighlightSelectedAndPreview(bool snapSelection)
     {
+        CancelPreviewLoad();
+
         if (_rows.Count == 0 || _selectedIndex < 0 || _selectedIndex >= _rows.Count)
         {
             _selectionPill.Visibility = Visibility.Collapsed;
@@ -590,44 +677,138 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
             $"{entry.Kind} · {entry.CapturedAtUtc.ToLocalTime():ddd, MMM d · HH:mm:ss}" + (entry.IsPinned ? " · Pinned" : ""),
             entry);
 
-        if (entry.Kind == ClipboardContentKind.Image && !string.IsNullOrEmpty(entry.ImagePath) && File.Exists(entry.ImagePath))
+        if (entry.Kind == ClipboardContentKind.Image && !string.IsNullOrEmpty(entry.ImagePath))
         {
-            try
+            string imagePath = entry.ImagePath;
+            string dimsLabel = entry.PreviewText;
+            if (TryGetCachedPreview(imagePath, out var cachedBmp))
             {
-                var bmp = BitmapHelper.FromBytes(File.ReadAllBytes(entry.ImagePath), decodePixelWidth: 520);
-                if (bmp is not null)
-                {
-                    var img = new Image { Source = bmp, MaxHeight = 248, Stretch = Stretch.Uniform };
-                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-                    var frame = new Border { CornerRadius = new CornerRadius(6), Child = img };
-                    CoveUiChrome.AttachRoundedClip(frame, 6);
-                    _previewPanel.Children.Add(frame);
-
-                    var dims = new TextBlock
-                    {
-                        Text = $"{bmp.PixelWidth} × {bmp.PixelHeight} px",
-                        FontSize = 11,
-                        Margin = new Thickness(0, 8, 0, 0)
-                    };
-                    dims.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
-                    Typography.SetNumeralAlignment(dims, FontNumeralAlignment.Tabular);
-                    _previewPanel.Children.Add(dims);
-                }
+                AddImagePreviewControls(cachedBmp, dimsLabel);
             }
-            catch { }
+            else
+            {
+                var loading = new TextBlock { Text = "Loading preview…", FontSize = 11.5, Margin = new Thickness(0, 8, 0, 0) };
+                loading.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+                _previewPanel.Children.Add(loading);
+
+                long gen = Interlocked.Increment(ref _previewGeneration);
+                var cts = new CancellationTokenSource();
+                _previewCts = cts;
+                var ct = cts.Token;
+
+                _ = Task.Run(() =>
+                {
+                    if (ct.IsCancellationRequested || !File.Exists(imagePath))
+                        return (BitmapSource?)null;
+                    try
+                    {
+                        byte[] bytes = File.ReadAllBytes(imagePath);
+                        if (ct.IsCancellationRequested) return null;
+                        return BitmapHelper.FromBytes(bytes, decodePixelWidth: 520);
+                    }
+                    catch { return null; }
+                }, ct).ContinueWith(t =>
+                {
+                    if (ct.IsCancellationRequested || t.Status != TaskStatus.RanToCompletion) return;
+                    var bmp = t.Result;
+                    if (bmp is null) return;
+
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        if (_disposed || !_isOpen || Volatile.Read(ref _previewGeneration) != gen)
+                            return;
+                        PutCachedPreview(imagePath, bmp);
+                        _previewPanel.Children.Remove(loading);
+                        AddImagePreviewControls(bmp, dimsLabel);
+                    });
+                }, TaskScheduler.Default);
+            }
         }
         else if (!string.IsNullOrEmpty(entry.FullText))
         {
             AddPreviewText(entry.FullText, monospace: entry.Kind == ClipboardContentKind.Code);
+            int lineCount = entry.FullText.AsSpan().Count('\n') + 1;
             var stats = new TextBlock
             {
-                Text = $"{entry.FullText.Length} chars · {entry.FullText.Split('\n').Length} line(s)",
+                Text = $"{entry.FullText.Length} chars · {lineCount} line(s)",
                 FontSize = 11,
                 Margin = new Thickness(0, 10, 0, 0)
             };
             stats.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
             Typography.SetNumeralAlignment(stats, FontNumeralAlignment.Tabular);
             _previewPanel.Children.Add(stats);
+        }
+    }
+
+    private void AddImagePreviewControls(BitmapSource bmp, string? originalLabel)
+    {
+        var img = new Image { Source = bmp, MaxHeight = 248, Stretch = Stretch.Uniform };
+        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+        var frame = new Border { CornerRadius = new CornerRadius(6), Child = img };
+        CoveUiChrome.AttachRoundedClip(frame, 6);
+        _previewPanel.Children.Add(frame);
+
+        string label = !string.IsNullOrWhiteSpace(originalLabel) && originalLabel.Contains('×')
+            ? originalLabel
+            : $"{bmp.PixelWidth} × {bmp.PixelHeight} px";
+        var dims = new TextBlock
+        {
+            Text = label,
+            FontSize = 11,
+            Margin = new Thickness(0, 8, 0, 0)
+        };
+        dims.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        Typography.SetNumeralAlignment(dims, FontNumeralAlignment.Tabular);
+        _previewPanel.Children.Add(dims);
+    }
+
+    private bool TryGetCachedPreview(string key, out BitmapSource bmp)
+    {
+        if (_previewCacheMap.TryGetValue(key, out var node))
+        {
+            _previewCacheLru.Remove(node);
+            _previewCacheLru.AddFirst(node);
+            bmp = node.Value.Bitmap;
+            return true;
+        }
+        bmp = null!;
+        return false;
+    }
+
+    private void PutCachedPreview(string key, BitmapSource bmp)
+    {
+        if (_previewCacheMap.TryGetValue(key, out var existing))
+        {
+            _previewCacheLru.Remove(existing);
+            existing.Value = (key, bmp);
+            _previewCacheLru.AddFirst(existing);
+            return;
+        }
+
+        while (_previewCacheMap.Count >= MaxCachedPreviews && _previewCacheLru.Last is { } oldest)
+        {
+            _previewCacheMap.Remove(oldest.Value.Key);
+            _previewCacheLru.RemoveLast();
+        }
+
+        var node = new LinkedListNode<(string Key, BitmapSource Bitmap)>((key, bmp));
+        _previewCacheLru.AddFirst(node);
+        _previewCacheMap[key] = node;
+    }
+
+    private void ClearPreviewCache()
+    {
+        _previewCacheMap.Clear();
+        _previewCacheLru.Clear();
+    }
+
+    private void CancelPreviewLoad()
+    {
+        Interlocked.Increment(ref _previewGeneration);
+        var prev = Interlocked.Exchange(ref _previewCts, null);
+        if (prev is not null)
+        {
+            try { prev.Cancel(); prev.Dispose(); } catch { }
         }
     }
 
@@ -668,16 +849,8 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         {
             var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(8, 0, 0, 0) };
             actions.Children.Add(MakeMiniIconButton(CoveIcons.Copy, "Paste (Enter)", () => PasteSelected(plainText: false)));
-            actions.Children.Add(MakeMiniIconButton(entry.IsPinned ? CoveIcons.Unpin : CoveIcons.Pin, entry.IsPinned ? "Unpin (Ctrl+P)" : "Pin (Ctrl+P)", () =>
-            {
-                _clipboard.TogglePin(entry.Id);
-                RebuildList();
-            }));
-            actions.Children.Add(MakeMiniIconButton(CoveIcons.Trash, "Remove (Del)", () =>
-            {
-                _clipboard.DeleteEntry(entry.Id);
-                RebuildList();
-            }, danger: true));
+            actions.Children.Add(MakeMiniIconButton(entry.IsPinned ? CoveIcons.Unpin : CoveIcons.Pin, entry.IsPinned ? "Unpin (Ctrl+P)" : "Pin (Ctrl+P)", () => _clipboard.TogglePin(entry.Id)));
+            actions.Children.Add(MakeMiniIconButton(CoveIcons.Trash, "Remove (Del)", () => _clipboard.DeleteEntry(entry.Id), danger: true));
             Grid.SetColumn(actions, 1);
             headerGrid.Children.Add(actions);
         }
@@ -728,8 +901,19 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         if (key == Key.Escape)
         {
             e.Handled = true;
-            if (!string.IsNullOrEmpty(_searchBox.Text)) _searchBox.Text = string.Empty;
-            else HideSmoothly();
+            if (!string.IsNullOrEmpty(_searchBox.Text))
+            {
+                _searchDebounceTimer.Stop();
+                _isResettingSearch = true;
+                _searchBox.Text = string.Empty;
+                _isResettingSearch = false;
+                _placeholder.Visibility = Visibility.Visible;
+                RebuildList();
+            }
+            else
+            {
+                HideSmoothly();
+            }
             return;
         }
 
@@ -755,14 +939,12 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         {
             e.Handled = true;
             _clipboard.TogglePin(toPin.Id);
-            RebuildList();
         }
         else if (e.Key == Key.Delete &&
                  _selectedIndex >= 0 && _selectedIndex < _rows.Count && _rows[_selectedIndex].Entry is { } toDel)
         {
             e.Handled = true;
             _clipboard.DeleteEntry(toDel.Id);
-            RebuildList();
         }
     }
 
@@ -786,7 +968,9 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     private void UpdateFooter()
     {
         string status = _clipboard.IsPaused ? "Paused · " : string.Empty;
-        _footerInfo.Text = $"{status}{_rows.Count} item{(_rows.Count == 1 ? "" : "s")}";
+        _footerInfo.Text = _totalMatchCount > _rows.Count
+            ? $"{status}Showing {_rows.Count} of {_totalMatchCount} items"
+            : $"{status}{_rows.Count} item{(_rows.Count == 1 ? "" : "s")}";
     }
 
     private static Button MakeMiniIconButton(string iconPath, string tooltip, Action click, bool danger = false)
@@ -814,6 +998,8 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         return $"{(int)diff.TotalDays}d ago";
     }
 
+    private readonly EventHandler _historyChangedHandler;
+    private readonly EventHandler<ShellSettings> _settingsChangedHandler;
     private bool _disposed;
 
     public void Dispose()
@@ -821,6 +1007,11 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        _searchDebounceTimer.Stop();
+        CancelPreviewLoad();
+        ClearPreviewCache();
+        _clipboard.HistoryChanged -= _historyChangedHandler;
+        _settingsStore.SettingsChanged -= _settingsChangedHandler;
         _springHost.Dispose();
         if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
         {

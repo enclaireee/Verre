@@ -44,8 +44,16 @@ public sealed class SpotlightSearchCoordinator
     private readonly FrecencyStore _frecency;
     private readonly Action _openSettings;
 
-    private Dictionary<string, double>? _liveUsdRates;
-    private bool _fxFetchStarted;
+    private readonly StaticCatalogItem[] _systemAndSettingsCatalog;
+    private readonly StaticCatalogItem[] _settingsOnlyCatalog;
+
+    private readonly object _procCacheSync = new();
+    private List<ProcessSnapshotEntry>? _procSnapshotCache;
+    private long _procSnapshotTickMs;
+    private const long ProcessCacheTtlMs = 2500;
+
+    private volatile Dictionary<string, double>? _liveUsdRates;
+    private int _fxFetchStarted;
 
     public FrecencyStore Frecency => _frecency;
     public bool IsEverythingConnected => _everything.IsAvailable;
@@ -77,14 +85,36 @@ public sealed class SpotlightSearchCoordinator
         _frecency = frecency;
         _openSettings = openSettings;
 
-        EnsureFxRatesLoadedAsync();
+        (_systemAndSettingsCatalog, _settingsOnlyCatalog) = BuildStaticCatalogs();
+    }
+
+    public bool IsProcessKillQuery(string rawQuery)
+    {
+        string q = (rawQuery ?? string.Empty).Trim();
+        return q.StartsWith("kill ", StringComparison.OrdinalIgnoreCase) ||
+               q.Equals("kill", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public bool NeedsAsyncProcessSearch(string rawQuery)
+    {
+        if (!IsProcessKillQuery(rawQuery))
+            return false;
+
+        lock (_procCacheSync)
+        {
+            return _procSnapshotCache is null ||
+                   (Environment.TickCount64 - _procSnapshotTickMs) > ProcessCacheTtlMs;
+        }
     }
 
     /// <summary>
-    /// Full combined search (Phase 1 instant + Phase 2 Everything IPC).
+    /// Full combined search (Phase 1 instant + Phase 2 async process/Everything search).
     /// </summary>
     public async Task<IReadOnlyList<SpotlightResult>> SearchAsync(string rawQuery, CancellationToken ct)
     {
+        if (IsProcessKillQuery(rawQuery))
+            return await SearchProcessesAsync(rawQuery, ct).ConfigureAwait(false);
+
         var instant = SearchInstant(rawQuery);
         if (!NeedsAsyncFileSearch(rawQuery))
             return instant;
@@ -113,8 +143,16 @@ public sealed class SpotlightSearchCoordinator
         if (q.StartsWith('>'))
             return BuildShellResults(q[1..].Trim());
 
-        if (q.StartsWith("kill ", StringComparison.OrdinalIgnoreCase) || q.Equals("kill", StringComparison.OrdinalIgnoreCase))
-            return BuildProcessKillerResults(q.Length > 5 ? q[5..].Trim() : string.Empty, maxResults);
+        if (IsProcessKillQuery(q))
+        {
+            string filter = q.Length > 5 ? q[5..].Trim() : string.Empty;
+            List<ProcessSnapshotEntry>? cached;
+            lock (_procCacheSync)
+                cached = _procSnapshotCache;
+            return cached is not null
+                ? BuildProcessKillerResultsFromSnapshot(cached, filter, maxResults, resolveMissingExePaths: false)
+                : Array.Empty<SpotlightResult>();
+        }
 
         if (q.StartsWith("cb ", StringComparison.OrdinalIgnoreCase) || q.Equals("cb", StringComparison.OrdinalIgnoreCase))
             return BuildClipboardResults(q.Length > 3 ? q[3..].Trim() : string.Empty, maxResults, forcePrefix: true);
@@ -160,7 +198,7 @@ public sealed class SpotlightSearchCoordinator
         if (TryBuildDirectUrlResult(q) is { } urlHit)
             combined.Add(urlHit);
 
-        return FinalizeRanking(q, combined, maxResults, includeWebFallback: true);
+        return FinalizeRanking(q, combined, maxResults, includeWebFallback: true, applyFrecency: true);
     }
 
     public bool NeedsAsyncFileSearch(string rawQuery)
@@ -206,6 +244,32 @@ public sealed class SpotlightSearchCoordinator
         return await BuildEverythingResultsAsync(term, limit, explicitFileScope, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Async process enumeration with a 2.5s snapshot cache; MainModule path is queried
+    /// ONLY for the top <c>maxResults</c> winning processes on the worker thread.
+    /// </summary>
+    public Task<IReadOnlyList<SpotlightResult>> SearchProcessesAsync(string rawQuery, CancellationToken ct)
+    {
+        string q = (rawQuery ?? string.Empty).Trim();
+        if (!IsProcessKillQuery(q) || ct.IsCancellationRequested)
+            return Task.FromResult<IReadOnlyList<SpotlightResult>>(Array.Empty<SpotlightResult>());
+
+        int maxResults = Math.Clamp(_settingsStore.Current.Spotlight.MaxResults, 4, 14);
+        string filter = q.Length > 5 ? q[5..].Trim() : string.Empty;
+
+        return Task.Run<IReadOnlyList<SpotlightResult>>(() =>
+        {
+            if (ct.IsCancellationRequested)
+                return Array.Empty<SpotlightResult>();
+
+            var snapshot = GetOrRefreshProcessSnapshot();
+            if (ct.IsCancellationRequested)
+                return Array.Empty<SpotlightResult>();
+
+            return BuildProcessKillerResultsFromSnapshot(snapshot, filter, maxResults, resolveMissingExePaths: true);
+        }, ct);
+    }
+
     public IReadOnlyList<SpotlightResult> MergeWithEverything(
         string rawQuery,
         IReadOnlyList<SpotlightResult> instantResults,
@@ -218,31 +282,40 @@ public sealed class SpotlightSearchCoordinator
         if (q.StartsWith("f ", StringComparison.OrdinalIgnoreCase))
         {
             return fileHits.Count > 0
-                ? FinalizeRanking(q[2..].Trim(), fileHits, maxResults, includeWebFallback: false)
+                ? FinalizeRanking(q[2..].Trim(), fileHits, maxResults, includeWebFallback: false, applyFrecency: true)
                 : Array.Empty<SpotlightResult>();
         }
 
         if (fileHits.Count == 0)
             return instantResults;
 
+        bool useFrecency = cfg.EnableFrecency;
         var combined = new List<SpotlightResult>(instantResults.Count + fileHits.Count);
+        // instantResults already have frecency boost applied in SearchInstant — never boost them a second time.
         foreach (var item in instantResults)
         {
             if (!string.Equals(item.Id, "web:fallback", StringComparison.Ordinal))
                 combined.Add(item);
         }
-        combined.AddRange(fileHits);
 
-        return FinalizeRanking(q, combined, maxResults, includeWebFallback: true);
+        // Apply frecency boost once to newly arrived fileHits only.
+        foreach (var hit in fileHits)
+        {
+            int boost = useFrecency ? _frecency.GetBoost(hit.Id, q) : 0;
+            combined.Add(boost > 0 ? hit with { Score = hit.Score + boost } : hit);
+        }
+
+        return FinalizeRanking(q, combined, maxResults, includeWebFallback: true, applyFrecency: false);
     }
 
     private IReadOnlyList<SpotlightResult> FinalizeRanking(
         string q,
         IEnumerable<SpotlightResult> items,
         int maxResults,
-        bool includeWebFallback)
+        bool includeWebFallback,
+        bool applyFrecency)
     {
-        bool useFrecency = _settingsStore.Current.Spotlight.EnableFrecency;
+        bool useFrecency = applyFrecency && _settingsStore.Current.Spotlight.EnableFrecency;
 
         var deduped = new Dictionary<string, SpotlightResult>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in items)
@@ -281,9 +354,20 @@ public sealed class SpotlightSearchCoordinator
         q.StartsWith("b ", StringComparison.OrdinalIgnoreCase) ||
         q.StartsWith("s ", StringComparison.OrdinalIgnoreCase);
 
+    private static bool LooksLikeCurrencyQuery(string q)
+    {
+        if (q.Length < 6 || !char.IsDigit(q[0]))
+            return false;
+        return q.Contains(" to ", StringComparison.OrdinalIgnoreCase) ||
+               q.Contains(" in ", StringComparison.OrdinalIgnoreCase);
+    }
+
     private SpotlightResult? BuildInlineToolResult(string q)
     {
         var eval = InlineToolEvaluator.TryEvaluate(q, _liveUsdRates);
+        if (eval?.Kind == SpotlightItemKind.Currency || (eval is null && Volatile.Read(ref _fxFetchStarted) == 0 && LooksLikeCurrencyQuery(q)))
+            EnsureFxRatesLoadedAsync();
+
         if (eval is null) return null;
 
         string copyValue = eval.CopyText;
@@ -336,7 +420,7 @@ public sealed class SpotlightSearchCoordinator
 
     private IReadOnlyList<SpotlightResult> BuildAppResults(string q, int limit)
     {
-        var list = new List<SpotlightResult>();
+        var candidates = new List<(InstalledAppEntry App, int Score, int[] Highlights)>(limit * 2);
         foreach (var app in _apps.GetApps())
         {
             var m = FuzzyMatcher.Match(q, app.Name);
@@ -360,10 +444,21 @@ public sealed class SpotlightSearchCoordinator
                 continue;
             }
 
-            list.Add(CreateAppResult(app, score, highlights));
+            candidates.Add((app, score, highlights));
         }
 
-        return list.OrderByDescending(r => r.Score).Take(limit).ToList();
+        if (candidates.Count == 0)
+            return Array.Empty<SpotlightResult>();
+
+        candidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        int take = Math.Min(limit, candidates.Count);
+        var results = new List<SpotlightResult>(take);
+        for (int i = 0; i < take; i++)
+        {
+            var c = candidates[i];
+            results.Add(CreateAppResult(c.App, c.Score, c.Highlights));
+        }
+        return results;
     }
 
     private SpotlightResult CreateAppResult(InstalledAppEntry app, int score, int[] matchedIndices)
@@ -433,7 +528,7 @@ public sealed class SpotlightSearchCoordinator
         if (hits.Count == 0 || ct.IsCancellationRequested)
             return Array.Empty<SpotlightResult>();
 
-        var results = new List<SpotlightResult>(hits.Count);
+        var candidates = new List<(EverythingFileHit Hit, int Score, int[] Highlights)>(hits.Count);
         foreach (var hit in hits)
         {
             var m = FuzzyMatcher.Match(q, hit.FileName);
@@ -469,6 +564,19 @@ public sealed class SpotlightSearchCoordinator
             if (depth > 6)
                 score -= Math.Min(120, (depth - 6) * 20);
 
+            candidates.Add((hit, score, m.IsMatch ? m.MatchedIndices : Array.Empty<int>()));
+        }
+
+        if (candidates.Count == 0)
+            return Array.Empty<SpotlightResult>();
+
+        candidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        int take = Math.Min(limit, candidates.Count);
+        var results = new List<SpotlightResult>(take);
+
+        for (int i = 0; i < take; i++)
+        {
+            var (hit, score, highlights) = candidates[i];
             string fullPath = hit.FullPath;
             bool isFolder = hit.IsFolder;
             string ext = Path.GetExtension(hit.FileName).ToLowerInvariant();
@@ -482,7 +590,7 @@ public sealed class SpotlightSearchCoordinator
                 Subtitle: shortDir,
                 Kind: isFolder ? SpotlightItemKind.Folder : SpotlightItemKind.File,
                 Score: score,
-                MatchedTitleIndices: m.IsMatch ? m.MatchedIndices : Array.Empty<int>(),
+                MatchedTitleIndices: highlights,
                 IconGlyph: isFolder ? "\uE8B7" : "\uE8A5",
                 IconSourcePath: isFolder ? null : fullPath,
                 BadgeText: shortDir,
@@ -493,7 +601,7 @@ public sealed class SpotlightSearchCoordinator
                 QuickCopyText: fullPath));
         }
 
-        return results.OrderByDescending(r => r.Score).Take(limit).ToList();
+        return results;
     }
 
     private IReadOnlyList<SpotlightAction> BuildFileActions(string fullPath, bool isFolder)
@@ -577,7 +685,7 @@ public sealed class SpotlightSearchCoordinator
     private IReadOnlyList<SpotlightResult> BuildClipboardResults(string q, int limit, bool forcePrefix)
     {
         var entries = _clipboard.GetEntries();
-        var results = new List<SpotlightResult>();
+        var candidates = new List<(ClipboardEntry Entry, int Score, int[] Highlights)>(Math.Min(entries.Count, limit * 2));
 
         foreach (var entry in entries)
         {
@@ -586,6 +694,20 @@ public sealed class SpotlightSearchCoordinator
             if (!m.IsMatch) continue;
             if (!forcePrefix && !entry.IsPinned && m.Score < 550) continue;
 
+            int score = forcePrefix ? (900 + m.Score) : (m.Score + (entry.IsPinned ? 140 : 0));
+            candidates.Add((entry, score, m.MatchedIndices));
+        }
+
+        if (candidates.Count == 0)
+            return Array.Empty<SpotlightResult>();
+
+        candidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        int take = Math.Min(limit, candidates.Count);
+        var results = new List<SpotlightResult>(take);
+
+        for (int i = 0; i < take; i++)
+        {
+            var (entry, score, highlights) = candidates[i];
             var captured = entry;
             bool isRich = entry.Kind is ClipboardContentKind.Image or ClipboardContentKind.Code ||
                           (entry.FullText?.Length > 80);
@@ -595,8 +717,8 @@ public sealed class SpotlightSearchCoordinator
                 Title: entry.PreviewText,
                 Subtitle: $"{entry.SourceApp ?? "Clipboard"} · {FormatRelativeTime(entry.CapturedAtUtc)}",
                 Kind: SpotlightItemKind.Clipboard,
-                Score: forcePrefix ? (900 + m.Score) : (m.Score + (entry.IsPinned ? 140 : 0)),
-                MatchedTitleIndices: m.MatchedIndices,
+                Score: score,
+                MatchedTitleIndices: highlights,
                 IconGlyph: entry.Kind == ClipboardContentKind.Image ? "\uEB9F" : "\uE77F",
                 IconSourcePath: null,
                 BadgeText: entry.IsPinned ? "Pinned" : "Clipboard",
@@ -625,32 +747,47 @@ public sealed class SpotlightSearchCoordinator
                 QuickCopyText: entry.FullText ?? entry.PreviewText));
         }
 
-        return results.OrderByDescending(r => r.Score).Take(limit).ToList();
+        return results;
     }
 
     private IReadOnlyList<SpotlightResult> BuildSnippetResults(string q, int limit)
     {
         bool explicitPrefix = q.StartsWith(';');
-        var list = new List<SpotlightResult>();
+        string titleQuery = explicitPrefix ? q.TrimStart(';') : q;
+        var all = _snippets.GetAll();
+        var candidates = new List<(SnippetItem Snip, int Score, int[] Highlights)>(Math.Min(all.Count, limit * 2));
 
-        foreach (var snip in _snippets.GetAll())
+        foreach (var snip in all)
         {
             var mk = FuzzyMatcher.Match(q, snip.Keyword);
-            var mt = FuzzyMatcher.Match(q.TrimStart(';'), snip.Title);
+            var mt = FuzzyMatcher.Match(titleQuery, snip.Title);
             if (!mk.IsMatch && !mt.IsMatch) continue;
 
             int score = Math.Max(mk.IsMatch ? mk.Score + 300 : 0, mt.IsMatch ? mt.Score + 120 : 0);
             if (explicitPrefix) score += 600;
+            candidates.Add((snip, score, mt.IsMatch ? mt.MatchedIndices : Array.Empty<int>()));
+        }
 
+        if (candidates.Count == 0)
+            return Array.Empty<SpotlightResult>();
+
+        candidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        int take = Math.Min(limit, candidates.Count);
+        var results = new List<SpotlightResult>(take);
+
+        // ExpandTokens & build Preview ONLY for the top winning snippets
+        for (int i = 0; i < take; i++)
+        {
+            var (snip, score, highlights) = candidates[i];
             string expanded = _snippets.ExpandTokens(snip.Content);
             var capturedSnip = snip;
-            list.Add(new SpotlightResult(
+            results.Add(new SpotlightResult(
                 Id: $"snip:{snip.Id}",
                 Title: snip.Title,
                 Subtitle: expanded,
                 Kind: SpotlightItemKind.Snippet,
                 Score: score,
-                MatchedTitleIndices: mt.IsMatch ? mt.MatchedIndices : Array.Empty<int>(),
+                MatchedTitleIndices: highlights,
                 IconGlyph: "\uE943",
                 IconSourcePath: null,
                 BadgeText: snip.Keyword,
@@ -665,7 +802,7 @@ public sealed class SpotlightSearchCoordinator
                 QuickCopyText: expanded));
         }
 
-        return list.OrderByDescending(r => r.Score).Take(limit).ToList();
+        return results;
     }
 
     private IReadOnlyList<SpotlightResult> BuildShellResults(string cmd)
@@ -703,11 +840,17 @@ public sealed class SpotlightSearchCoordinator
         ];
     }
 
-    private IReadOnlyList<SpotlightResult> BuildProcessKillerResults(string filter, int limit)
+    private List<ProcessSnapshotEntry> GetOrRefreshProcessSnapshot()
     {
-        var results = new List<SpotlightResult>();
-        int ownPid = Environment.ProcessId;
+        long now = Environment.TickCount64;
+        lock (_procCacheSync)
+        {
+            if (_procSnapshotCache is not null && (now - _procSnapshotTickMs) <= ProcessCacheTtlMs)
+                return _procSnapshotCache;
+        }
 
+        int ownPid = Environment.ProcessId;
+        var fresh = new List<ProcessSnapshotEntry>(128);
         foreach (var proc in Process.GetProcesses())
         {
             try
@@ -715,46 +858,102 @@ public sealed class SpotlightSearchCoordinator
                 if (proc.Id == ownPid || proc.Id <= 4) continue;
                 string name = proc.ProcessName;
                 string title = proc.MainWindowTitle;
-                string label = string.IsNullOrWhiteSpace(title) ? name : $"{name} — {title}";
-
-                var m = FuzzyMatcher.Match(filter, label);
-                if (!m.IsMatch) continue;
-
+                string searchLabel = string.IsNullOrWhiteSpace(title) ? name : $"{name} — {title}";
                 long memMb = proc.WorkingSet64 / (1024 * 1024);
-                int pid = proc.Id;
-                string? exePath = null;
-                try { exePath = proc.MainModule?.FileName; } catch { }
-
-                results.Add(new SpotlightResult(
-                    Id: $"kill:{pid}",
-                    Title: string.IsNullOrWhiteSpace(title) ? name : $"{name} · {title}",
-                    Subtitle: $"PID {pid} · {memMb} MB",
-                    Kind: SpotlightItemKind.Process,
-                    Score: string.IsNullOrWhiteSpace(filter) ? (int)Math.Min(1200, memMb) : m.Score + 500,
-                    MatchedTitleIndices: m.MatchedIndices,
-                    IconGlyph: "\uE711",
-                    IconSourcePath: exePath,
-                    BadgeText: $"{memMb} MB",
-                    ExecutePrimary: () => KillProcess(pid, entireTree: false, name),
-                    BuildActions: () =>
-                    [
-                        new("kill", $"Terminate {name}", "\uE711", "Enter", true, () => KillProcess(pid, false, name)),
-                        new("killtree", $"Force Kill Process Tree ({name})", "\uEA39", "Shift+Enter", true, () => KillProcess(pid, true, name)),
-                        new("copypid", $"Copy PID ({pid})", "\uE8C8", "Ctrl+C", false, () => _clipboard.CopyText(pid.ToString()))
-                    ],
-                    QuickCopyText: pid.ToString()));
+                fresh.Add(new ProcessSnapshotEntry(proc.Id, name, title, searchLabel, memMb));
             }
             catch { }
             finally { proc.Dispose(); }
         }
 
-        return results.OrderByDescending(r => r.Score).Take(limit).ToList();
+        lock (_procCacheSync)
+        {
+            _procSnapshotCache = fresh;
+            _procSnapshotTickMs = Environment.TickCount64;
+        }
+        return fresh;
+    }
+
+    private IReadOnlyList<SpotlightResult> BuildProcessKillerResultsFromSnapshot(
+        List<ProcessSnapshotEntry> snapshot,
+        string filter,
+        int limit,
+        bool resolveMissingExePaths)
+    {
+        var candidates = new List<(ProcessSnapshotEntry Proc, int Score, int[] Highlights)>(Math.Min(snapshot.Count, limit * 2));
+        bool emptyFilter = string.IsNullOrWhiteSpace(filter);
+
+        foreach (var p in snapshot)
+        {
+            int score;
+            int[] highlights;
+            if (emptyFilter)
+            {
+                score = (int)Math.Min(1200, p.WorkingSetMb);
+                highlights = Array.Empty<int>();
+            }
+            else
+            {
+                var m = FuzzyMatcher.Match(filter, p.SearchLabel);
+                if (!m.IsMatch) continue;
+                score = m.Score + 500;
+                highlights = m.MatchedIndices;
+            }
+            candidates.Add((p, score, highlights));
+        }
+
+        if (candidates.Count == 0)
+            return Array.Empty<SpotlightResult>();
+
+        candidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        int take = Math.Min(limit, candidates.Count);
+        var results = new List<SpotlightResult>(take);
+
+        // Query MainModule ONLY for the winning top `limit` processes (never for all 200+ OS processes!)
+        for (int i = 0; i < take; i++)
+        {
+            var (p, score, highlights) = candidates[i];
+            if (resolveMissingExePaths && Interlocked.CompareExchange(ref p.ExePathState, 1, 0) == 0)
+            {
+                try
+                {
+                    using var proc = Process.GetProcessById(p.Pid);
+                    p.ExePath = proc.MainModule?.FileName;
+                }
+                catch { }
+            }
+
+            int pid = p.Pid;
+            string name = p.Name;
+            results.Add(new SpotlightResult(
+                Id: $"kill:{pid}",
+                Title: string.IsNullOrWhiteSpace(p.MainWindowTitle) ? name : $"{name} · {p.MainWindowTitle}",
+                Subtitle: $"PID {pid} · {p.WorkingSetMb} MB",
+                Kind: SpotlightItemKind.Process,
+                Score: score,
+                MatchedTitleIndices: highlights,
+                IconGlyph: "\uE711",
+                IconSourcePath: p.ExePath,
+                BadgeText: $"{p.WorkingSetMb} MB",
+                ExecutePrimary: () => KillProcess(pid, entireTree: false, name),
+                BuildActions: () =>
+                [
+                    new("kill", $"Terminate {name}", "\uE711", "Enter", true, () => KillProcess(pid, false, name)),
+                    new("killtree", $"Force Kill Process Tree ({name})", "\uEA39", "Shift+Enter", true, () => KillProcess(pid, true, name)),
+                    new("copypid", $"Copy PID ({pid})", "\uE8C8", "Ctrl+C", false, () => _clipboard.CopyText(pid.ToString()))
+                ],
+                QuickCopyText: pid.ToString()));
+        }
+
+        return results;
     }
 
     private IReadOnlyList<SpotlightResult> BuildBookmarkResults(string q, int limit)
     {
-        var list = new List<SpotlightResult>();
-        foreach (var bm in _bookmarks.GetBookmarks())
+        var bookmarks = _bookmarks.GetBookmarks();
+        var candidates = new List<(BrowserBookmarkEntry Bm, int Score, int[] Highlights)>(Math.Min(bookmarks.Count, limit * 2));
+
+        foreach (var bm in bookmarks)
         {
             var m = FuzzyMatcher.Match(q, bm.Title);
             int[] highlights = m.MatchedIndices;
@@ -765,13 +964,26 @@ public sealed class SpotlightSearchCoordinator
             }
             if (!m.IsMatch) continue;
 
+            candidates.Add((bm, m.Score + 90, highlights));
+        }
+
+        if (candidates.Count == 0)
+            return Array.Empty<SpotlightResult>();
+
+        candidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        int take = Math.Min(limit, candidates.Count);
+        var results = new List<SpotlightResult>(take);
+
+        for (int i = 0; i < take; i++)
+        {
+            var (bm, score, highlights) = candidates[i];
             string url = bm.Url;
-            list.Add(new SpotlightResult(
+            results.Add(new SpotlightResult(
                 Id: bm.Id,
                 Title: bm.Title,
                 Subtitle: bm.Url,
                 Kind: SpotlightItemKind.Bookmark,
-                Score: m.Score + 90,
+                Score: score,
                 MatchedTitleIndices: highlights,
                 IconGlyph: "\uE734",
                 IconSourcePath: null,
@@ -787,7 +999,7 @@ public sealed class SpotlightSearchCoordinator
                 QuickCopyText: url));
         }
 
-        return list.OrderByDescending(r => r.Score).Take(limit).ToList();
+        return results;
     }
 
     private IReadOnlyList<SpotlightResult> BuildWebBangResults(string rawQuery)
@@ -798,34 +1010,44 @@ public sealed class SpotlightSearchCoordinator
         string searchTerms = spaceIdx > 0 ? trimmed[(spaceIdx + 1)..].Trim() : string.Empty;
 
         var bangs = _settingsStore.Current.Spotlight.WebBangs;
-        var results = new List<SpotlightResult>();
+        var candidates = new List<(string Key, string Template, int Score)>(Math.Min(bangs.Count, 12));
 
         foreach (var kv in bangs)
         {
             if (string.IsNullOrEmpty(bangKey) || kv.Key.StartsWith(bangKey, StringComparison.OrdinalIgnoreCase))
             {
-                string template = kv.Value;
-                string key = kv.Key;
-                string url = string.IsNullOrEmpty(searchTerms)
-                    ? template.Replace("{q}", string.Empty)
-                    : template.Replace("{q}", Uri.EscapeDataString(searchTerms));
-
-                results.Add(new SpotlightResult(
-                    Id: $"bang:{key}",
-                    Title: string.IsNullOrEmpty(searchTerms) ? $"!{key}" : $"Search !{key} for \"{searchTerms}\"",
-                    Subtitle: url,
-                    Kind: SpotlightItemKind.WebSearch,
-                    Score: string.Equals(key, bangKey, StringComparison.OrdinalIgnoreCase) ? 2400 : 1200,
-                    MatchedTitleIndices: Array.Empty<int>(),
-                    IconGlyph: "\uE774",
-                    IconSourcePath: null,
-                    BadgeText: $"!{key}",
-                    ExecutePrimary: () => OpenShellPath(url),
-                    QuickCopyText: url));
+                int score = string.Equals(kv.Key, bangKey, StringComparison.OrdinalIgnoreCase) ? 2400 : 1200;
+                candidates.Add((kv.Key, kv.Value, score));
             }
         }
 
-        return results.OrderByDescending(r => r.Score).Take(8).ToList();
+        if (candidates.Count == 0)
+            return Array.Empty<SpotlightResult>();
+
+        candidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        int take = Math.Min(8, candidates.Count);
+        string escapedTerms = string.IsNullOrEmpty(searchTerms) ? string.Empty : Uri.EscapeDataString(searchTerms);
+        var results = new List<SpotlightResult>(take);
+
+        for (int i = 0; i < take; i++)
+        {
+            var (key, template, score) = candidates[i];
+            string url = template.Replace("{q}", escapedTerms);
+            results.Add(new SpotlightResult(
+                Id: $"bang:{key}",
+                Title: string.IsNullOrEmpty(searchTerms) ? $"!{key}" : $"Search !{key} for \"{searchTerms}\"",
+                Subtitle: url,
+                Kind: SpotlightItemKind.WebSearch,
+                Score: score,
+                MatchedTitleIndices: Array.Empty<int>(),
+                IconGlyph: "\uE774",
+                IconSourcePath: null,
+                BadgeText: $"!{key}",
+                ExecutePrimary: () => OpenShellPath(url),
+                QuickCopyText: url));
+        }
+
+        return results;
     }
 
     private static SpotlightResult? TryBuildDirectUrlResult(string q)
@@ -878,22 +1100,20 @@ public sealed class SpotlightSearchCoordinator
             QuickCopyText: url);
     }
 
-    private IReadOnlyList<SpotlightResult> BuildSystemAndSettingsResults(string q, int limit, bool onlySettings)
+    private (StaticCatalogItem[] All, StaticCatalogItem[] SettingsOnly) BuildStaticCatalogs()
     {
-        var items = new List<(string Id, string Title, string Sub, string Glyph, string Badge, Action Run)>();
-
-        if (!onlySettings)
-        {
-            items.Add(("sys:cove-settings", "Cove Settings", "Open Cove configuration window", "\uE713", "Cove", _openSettings));
-            items.Add(("sys:toggle-autotile", "Toggle Workspace Auto-Tiling", "Switch between Floating & BSP Auto-Tile (Alt+T)", "\uE80A", "Cove", () => _workspaces.ToggleAutoTiling()));
-            items.Add(("sys:restore-ws", "Restore All Workspace Windows", "Uncloak all background workspace windows", "\uE777", "Cove", () => _workspaces.RestoreAllWindows()));
-            items.Add(("sys:toggle-taskbar", "Toggle Native Windows Taskbar", "Hide or restore native Windows taskbar", "\uE7F4", "Cove", () => _taskbarGuard.ToggleNativeTaskbar()));
-            items.Add(("sys:reload-settings", "Reload settings.json", "Hot-reload Cove settings from disk", "\uE72C", "Cove", () => _settingsStore.Reload()));
-            items.Add(("sys:lock", "Lock PC", "Lock Windows workstation", "\uE72E", "System", () => _systemStatus.TriggerLock()));
-            items.Add(("sys:sleep", "Sleep PC", "Suspend system to sleep", "\uE708", "System", () => _systemStatus.TriggerSleep()));
-            items.Add(("sys:restart", "Restart PC", "Reboot Windows", "\uE777", "System", () => _systemStatus.TriggerRestartPrompt()));
-            items.Add(("sys:recycle", "Empty Recycle Bin", "Permanently clear Windows Recycle Bin", "\uE74D", "System", EmptyRecycleBin));
-        }
+        StaticCatalogItem[] sysItems =
+        [
+            new("sys:cove-settings", "Cove Settings", "Open Cove configuration window", "\uE713", "Cove", SpotlightItemKind.SystemCommand, _openSettings),
+            new("sys:toggle-autotile", "Toggle Workspace Auto-Tiling", "Switch between Floating & BSP Auto-Tile (Alt+T)", "\uE80A", "Cove", SpotlightItemKind.SystemCommand, () => _workspaces.ToggleAutoTiling()),
+            new("sys:restore-ws", "Restore All Workspace Windows", "Uncloak all background workspace windows", "\uE777", "Cove", SpotlightItemKind.SystemCommand, () => _workspaces.RestoreAllWindows()),
+            new("sys:toggle-taskbar", "Toggle Native Windows Taskbar", "Hide or restore native Windows taskbar", "\uE7F4", "Cove", SpotlightItemKind.SystemCommand, () => _taskbarGuard.ToggleNativeTaskbar()),
+            new("sys:reload-settings", "Reload settings.json", "Hot-reload Cove settings from disk", "\uE72C", "Cove", SpotlightItemKind.SystemCommand, () => _settingsStore.Reload()),
+            new("sys:lock", "Lock PC", "Lock Windows workstation", "\uE72E", "System", SpotlightItemKind.SystemCommand, () => _systemStatus.TriggerLock()),
+            new("sys:sleep", "Sleep PC", "Suspend system to sleep", "\uE708", "System", SpotlightItemKind.SystemCommand, () => _systemStatus.TriggerSleep()),
+            new("sys:restart", "Restart PC", "Reboot Windows", "\uE777", "System", SpotlightItemKind.SystemCommand, () => _systemStatus.TriggerRestartPrompt()),
+            new("sys:recycle", "Empty Recycle Bin", "Permanently clear Windows Recycle Bin", "\uE74D", "System", SpotlightItemKind.SystemCommand, EmptyRecycleBin)
+        ];
 
         (string Name, string Uri)[] winSettings =
         [
@@ -910,28 +1130,63 @@ public sealed class SpotlightSearchCoordinator
             ("Privacy & Security", "ms-settings:privacy")
         ];
 
-        foreach (var (name, uri) in winSettings)
-            items.Add(($"winset:{uri}", name, uri, "\uE713", "Settings", () => OpenShellPath(uri)));
+        var settingsOnly = new StaticCatalogItem[winSettings.Length];
+        for (int i = 0; i < winSettings.Length; i++)
+        {
+            string uri = winSettings[i].Uri;
+            settingsOnly[i] = new StaticCatalogItem(
+                $"winset:{uri}",
+                winSettings[i].Name,
+                uri,
+                "\uE713",
+                "Settings",
+                SpotlightItemKind.WindowsSetting,
+                () => OpenShellPath(uri));
+        }
 
-        var results = new List<SpotlightResult>();
-        foreach (var item in items)
+        var all = new StaticCatalogItem[sysItems.Length + settingsOnly.Length];
+        Array.Copy(sysItems, 0, all, 0, sysItems.Length);
+        Array.Copy(settingsOnly, 0, all, sysItems.Length, settingsOnly.Length);
+        return (all, settingsOnly);
+    }
+
+    private IReadOnlyList<SpotlightResult> BuildSystemAndSettingsResults(string q, int limit, bool onlySettings)
+    {
+        var catalog = onlySettings ? _settingsOnlyCatalog : _systemAndSettingsCatalog;
+        int bonus = onlySettings ? 520 : 280;
+        var candidates = new List<(StaticCatalogItem Item, int Score, int[] Highlights)>(Math.Min(catalog.Length, limit * 2));
+
+        foreach (var item in catalog)
         {
             var m = FuzzyMatcher.Match(q, item.Title);
             if (!m.IsMatch) continue;
+            candidates.Add((item, m.Score + bonus, m.MatchedIndices));
+        }
+
+        if (candidates.Count == 0)
+            return Array.Empty<SpotlightResult>();
+
+        candidates.Sort(static (a, b) => b.Score.CompareTo(a.Score));
+        int take = Math.Min(limit, candidates.Count);
+        var results = new List<SpotlightResult>(take);
+
+        for (int i = 0; i < take; i++)
+        {
+            var (item, score, highlights) = candidates[i];
             results.Add(new SpotlightResult(
                 item.Id,
                 item.Title,
                 item.Sub,
-                item.Badge == "Settings" ? SpotlightItemKind.WindowsSetting : SpotlightItemKind.SystemCommand,
-                m.Score + (onlySettings ? 520 : 280),
-                m.MatchedIndices,
+                item.Kind,
+                score,
+                highlights,
                 item.Glyph,
                 null,
                 item.Badge,
                 item.Run));
         }
 
-        return results.OrderByDescending(r => r.Score).Take(limit).ToList();
+        return results;
     }
 
     private void AddForgetRankingActionIfBoosted(List<SpotlightAction> actions, string itemId, string label)
@@ -970,6 +1225,9 @@ public sealed class SpotlightSearchCoordinator
         {
             using var proc = Process.GetProcessById(pid);
             proc.Kill(entireTree);
+            // Invalidate short process cache so next kill query reflects termination immediately
+            lock (_procCacheSync)
+                _procSnapshotCache = null;
             _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE711", $"Terminated {name}", DurationMs: 1100));
         }
         catch (Exception ex)
@@ -980,8 +1238,8 @@ public sealed class SpotlightSearchCoordinator
 
     private void EnsureFxRatesLoadedAsync()
     {
-        if (_fxFetchStarted) return;
-        _fxFetchStarted = true;
+        if (Interlocked.Exchange(ref _fxFetchStarted, 1) != 0)
+            return;
 
         _ = Task.Run(async () =>
         {
@@ -990,7 +1248,8 @@ public sealed class SpotlightSearchCoordinator
             {
                 if (File.Exists(cachePath) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(cachePath)).TotalHours < 24)
                 {
-                    _liveUsdRates = JsonSerializer.Deserialize<Dictionary<string, double>>(File.ReadAllText(cachePath));
+                    string cachedJson = await File.ReadAllTextAsync(cachePath).ConfigureAwait(false);
+                    _liveUsdRates = JsonSerializer.Deserialize<Dictionary<string, double>>(cachedJson);
                     return;
                 }
 
@@ -1007,12 +1266,40 @@ public sealed class SpotlightSearchCoordinator
                     if (dict.Count > 10)
                     {
                         _liveUsdRates = dict;
-                        File.WriteAllText(cachePath, JsonSerializer.Serialize(dict));
+                        string? dir = Path.GetDirectoryName(cachePath);
+                        if (!string.IsNullOrEmpty(dir))
+                            Directory.CreateDirectory(dir);
+                        await File.WriteAllTextAsync(cachePath, JsonSerializer.Serialize(dict)).ConfigureAwait(false);
                     }
                 }
             }
             catch { }
         });
+    }
+
+    private sealed record StaticCatalogItem(
+        string Id,
+        string Title,
+        string Sub,
+        string Glyph,
+        string Badge,
+        SpotlightItemKind Kind,
+        Action Run);
+
+    private sealed class ProcessSnapshotEntry(
+        int pid,
+        string name,
+        string mainWindowTitle,
+        string searchLabel,
+        long workingSetMb)
+    {
+        public int Pid { get; } = pid;
+        public string Name { get; } = name;
+        public string MainWindowTitle { get; } = mainWindowTitle;
+        public string SearchLabel { get; } = searchLabel;
+        public long WorkingSetMb { get; } = workingSetMb;
+        public int ExePathState;
+        public volatile string? ExePath;
     }
 
     private static bool IsInPriorityUserFolder(string dirPath)
@@ -1056,23 +1343,23 @@ public sealed class SpotlightSearchCoordinator
 
     private static void OpenShellPath(string path)
     {
-        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); } catch { }
+        try { using var _ = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); } catch { }
     }
 
     private static void RevealInExplorer(string path)
     {
-        try { Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true }); } catch { }
+        try { using var _ = Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true }); } catch { }
     }
 
     private static void OpenInTerminal(string folder)
     {
         try
         {
-            Process.Start(new ProcessStartInfo("wt.exe", $"-d \"{folder}\"") { UseShellExecute = true });
+            using var _ = Process.Start(new ProcessStartInfo("wt.exe", $"-d \"{folder}\"") { UseShellExecute = true });
         }
         catch
         {
-            try { Process.Start(new ProcessStartInfo("powershell.exe") { WorkingDirectory = folder, UseShellExecute = true }); } catch { }
+            try { using var _ = Process.Start(new ProcessStartInfo("powershell.exe") { WorkingDirectory = folder, UseShellExecute = true }); } catch { }
         }
     }
 
@@ -1085,7 +1372,7 @@ public sealed class SpotlightSearchCoordinator
                 UseShellExecute = true
             };
             if (asAdmin) psi.Verb = "runas";
-            Process.Start(psi);
+            using var _ = Process.Start(psi);
         }
         catch { }
     }
@@ -1094,7 +1381,7 @@ public sealed class SpotlightSearchCoordinator
     {
         try
         {
-            Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -Command \"Clear-RecycleBin -Force -ErrorAction SilentlyContinue\"")
+            using var _ = Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -Command \"Clear-RecycleBin -Force -ErrorAction SilentlyContinue\"")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true

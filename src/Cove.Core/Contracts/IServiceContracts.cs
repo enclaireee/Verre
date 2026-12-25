@@ -40,6 +40,7 @@ public interface IMediaService : IDisposable
     Task PreviousAsync();
     Task SeekAsync(TimeSpan position);
     IReadOnlyList<MediaSessionSummary> GetSessions();
+    Task<IReadOnlyList<MediaSessionSummary>> GetSessionsAsync(CancellationToken ct = default);
     Task SelectSessionAsync(string sessionId);
     void FocusActiveMediaApp();
 }
@@ -75,6 +76,7 @@ public interface IBrightnessService
     int CurrentPercent { get; }
     string StatusNote { get; }
     void Refresh();
+    Task RefreshAsync();
     bool SetBrightness(int percent0To100);
 }
 

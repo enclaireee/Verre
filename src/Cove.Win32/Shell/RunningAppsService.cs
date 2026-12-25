@@ -16,13 +16,13 @@ namespace Cove.Win32.Shell;
 /// </summary>
 public sealed class RunningAppsService : IRunningAppsService
 {
-    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private static readonly int MonitorInfoSize = Marshal.SizeOf<Win32Interop.MONITORINFO>();
 
-    private static readonly HashSet<string> IgnoredClasses = new(StringComparer.OrdinalIgnoreCase)
-    {
+    private static readonly string[] IgnoredClasses =
+    [
         "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
         "Windows.UI.Core.CoreWindow", "ApplicationFrameInputSinkWindow", "ForegroundStaging"
-    };
+    ];
 
     private readonly int _ownProcessId = Environment.ProcessId;
     private readonly IWorkspaceService _workspaces;
@@ -30,8 +30,6 @@ public sealed class RunningAppsService : IRunningAppsService
     private readonly ISettingsStore _settingsStore;
     private readonly IShellLogger _logger;
 
-    private readonly ConcurrentDictionary<string, string> _friendlyNameCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<uint, string> _pidPathCache = new();
     private readonly Timer _pollTimer;
     private readonly Timer _debounceTimer;
     private int _isRefreshing;
@@ -56,7 +54,8 @@ public sealed class RunningAppsService : IRunningAppsService
         _foreground.ForegroundChanged += OnForegroundChanged;
 
         _debounceTimer = new Timer(_ => RefreshSnapshot(forceNotify: false), null, Timeout.Infinite, Timeout.Infinite);
-        _pollTimer = new Timer(_ => RefreshSnapshot(forceNotify: false), null, TimeSpan.FromMilliseconds(120), TimeSpan.FromMilliseconds(450));
+        // WorkspaceChanged and ForegroundChanged drive instant 20ms refreshes; 4s timer is strictly a low-overhead fallback.
+        _pollTimer = new Timer(_ => RefreshSnapshot(forceNotify: false), null, TimeSpan.FromMilliseconds(120), TimeSpan.FromSeconds(4));
     }
 
     private void OnWorkspaceChanged(object? sender, WorkspaceSnapshot snap)
@@ -144,26 +143,66 @@ public sealed class RunningAppsService : IRunningAppsService
         var activeRunning = snap.Running;
         nint fg = snap.ForegroundHandle;
 
-        var allWorkspaceWindows = filterWorkspace
-            ? _workspaces.GetSnapshot().AllWindows
-            : Array.Empty<WorkspaceWindowInfo>();
+        // Pre-index active running groups & other-workspace windows once for O(P + W) lookup
+        Dictionary<string, RunningGroup>? runningByExe = null;
+        Dictionary<string, RunningGroup>? runningByPath = null;
+        if (activeRunning.Count > 0)
+        {
+            runningByExe = new Dictionary<string, RunningGroup>(activeRunning.Count, StringComparer.OrdinalIgnoreCase);
+            runningByPath = new Dictionary<string, RunningGroup>(activeRunning.Count, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < activeRunning.Count; i++)
+            {
+                var r = activeRunning[i];
+                runningByExe.TryAdd(r.ExeNameKey, r);
+                runningByPath.TryAdd(r.Key, r);
+            }
+        }
+
+        Dictionary<string, List<WorkspaceWindowInfo>>? otherByExe = null;
+        Dictionary<string, List<WorkspaceWindowInfo>>? otherByPath = null;
+        if (filterWorkspace)
+        {
+            var allWs = _workspaces.GetSnapshot().AllWindows;
+            if (allWs.Count > 0)
+            {
+                otherByExe = new Dictionary<string, List<WorkspaceWindowInfo>>(StringComparer.OrdinalIgnoreCase);
+                otherByPath = new Dictionary<string, List<WorkspaceWindowInfo>>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < allWs.Count; i++)
+                {
+                    var w = allWs[i];
+                    if (string.IsNullOrWhiteSpace(w.ExecutablePath))
+                        continue;
+
+                    string exeKey = NormalizeExeKey(w.ExecutablePath);
+                    if (!otherByExe.TryGetValue(exeKey, out var byExeList))
+                    {
+                        byExeList = new List<WorkspaceWindowInfo>(2);
+                        otherByExe[exeKey] = byExeList;
+                    }
+                    byExeList.Add(w);
+
+                    if (!otherByPath.TryGetValue(w.ExecutablePath, out var byPathList))
+                    {
+                        byPathList = new List<WorkspaceWindowInfo>(2);
+                        otherByPath[w.ExecutablePath] = byPathList;
+                    }
+                    byPathList.Add(w);
+                }
+            }
+        }
 
         var consumedRunning = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var result = new List<DockAppInfo>(pinnedApps.Count + activeRunning.Count);
 
-        foreach (var pin in pinnedApps)
+        for (int p = 0; p < pinnedApps.Count; p++)
         {
+            var pin = pinnedApps[p];
             string pinExeName = NormalizeExeKey(pin.ExecutablePath);
             RunningGroup? match = null;
-            for (int i = 0; i < activeRunning.Count; i++)
+            if (runningByExe is not null)
             {
-                var r = activeRunning[i];
-                if (string.Equals(r.ExeNameKey, pinExeName, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(r.Key, pin.ExecutablePath, StringComparison.OrdinalIgnoreCase))
-                {
-                    match = r;
-                    break;
-                }
+                if (!runningByExe.TryGetValue(pinExeName, out match))
+                    runningByPath!.TryGetValue(pin.ExecutablePath, out match);
             }
 
             if (match is not null)
@@ -182,19 +221,23 @@ public sealed class RunningAppsService : IRunningAppsService
             }
             else
             {
-                var otherWsWins = filterWorkspace
-                    ? allWorkspaceWindows
-                        .Where(w => !string.IsNullOrWhiteSpace(w.ExecutablePath) &&
-                                    (string.Equals(NormalizeExeKey(w.ExecutablePath), pinExeName, StringComparison.OrdinalIgnoreCase) ||
-                                     string.Equals(w.ExecutablePath, pin.ExecutablePath, StringComparison.OrdinalIgnoreCase)))
-                        .ToList()
-                    : new List<WorkspaceWindowInfo>();
-
-                if (otherWsWins.Count > 0)
+                List<WorkspaceWindowInfo>? otherWsWins = null;
+                if (otherByExe is not null)
                 {
-                    var winItems = otherWsWins
-                        .Select(w => new DockWindowItem(w.Handle, w.WindowTitle, false, w.IsMinimized))
-                        .ToList();
+                    if (!otherByExe.TryGetValue(pinExeName, out otherWsWins))
+                        otherByPath!.TryGetValue(pin.ExecutablePath, out otherWsWins);
+                }
+
+                if (otherWsWins is { Count: > 0 })
+                {
+                    var winItems = new List<DockWindowItem>(otherWsWins.Count);
+                    var handles = new List<nint>(otherWsWins.Count);
+                    for (int i = 0; i < otherWsWins.Count; i++)
+                    {
+                        var w = otherWsWins[i];
+                        handles.Add(w.Handle);
+                        winItems.Add(new DockWindowItem(w.Handle, w.WindowTitle, false, w.IsMinimized));
+                    }
 
                     result.Add(new DockAppInfo(
                         pin.Id,
@@ -204,7 +247,7 @@ public sealed class RunningAppsService : IRunningAppsService
                         IsPinned: true,
                         IsRunning: false,
                         IsFocused: false,
-                        WindowHandles: otherWsWins.Select(w => w.Handle).ToList(),
+                        WindowHandles: handles,
                         IsRunningOnOtherWorkspace: true,
                         OtherWorkspaceIndex: otherWsWins[0].WorkspaceIndex,
                         Windows: winItems));
@@ -225,8 +268,9 @@ public sealed class RunningAppsService : IRunningAppsService
             }
         }
 
-        foreach (var run in activeRunning)
+        for (int i = 0; i < activeRunning.Count; i++)
         {
+            var run = activeRunning[i];
             if (consumedRunning.Contains(run.Key))
                 continue;
 
@@ -338,7 +382,7 @@ public sealed class RunningAppsService : IRunningAppsService
                 Arguments = app.Arguments ?? string.Empty,
                 UseShellExecute = true
             };
-            Process.Start(psi);
+            using var _ = Process.Start(psi);
         }
         catch (Exception ex)
         {
@@ -366,7 +410,7 @@ public sealed class RunningAppsService : IRunningAppsService
         double dockRightPx = double.NaN)
     {
         nint monitor = Win32Interop.MonitorFromWindow(0, Win32Interop.MONITOR_DEFAULTTOPRIMARY);
-        var info = new Win32Interop.MONITORINFO { cbSize = Marshal.SizeOf<Win32Interop.MONITORINFO>() };
+        var info = new Win32Interop.MONITORINFO { cbSize = MonitorInfoSize };
         if (!Win32Interop.GetMonitorInfo(monitor, ref info))
             return false;
 
@@ -375,11 +419,12 @@ public sealed class RunningAppsService : IRunningAppsService
 
         // First check foreground window (fast path)
         nint fg = Win32Interop.GetForegroundWindow();
-        if (IsWindowOverlappingRect(fg, monitor, dockTopThreshold, hasHorizontalBounds, dockLeftPx, dockRightPx))
+        if (IsWindowOverlappingRect(fg, monitor, dockTopThreshold, hasHorizontalBounds, dockLeftPx, dockRightPx, checkShellClass: true))
             return true;
 
-        // Also check any maximized visible window on the primary monitor & active workspace
-        // so the dock stays dodged even if desktop focus momentarily shifts
+        // Also check any visible window on the primary monitor & active workspace
+        // so the dock stays dodged even if desktop focus momentarily shifts.
+        // Windows in _snapshot.Running already passed IsTaskbarEligibleWindow (non-shell, non-own-process).
         var snap = _snapshot;
         for (int i = 0; i < snap.Running.Count; i++)
         {
@@ -388,7 +433,7 @@ public sealed class RunningAppsService : IRunningAppsService
             {
                 nint h = handles[j];
                 if (h == fg) continue;
-                if (IsWindowOverlappingRect(h, monitor, dockTopThreshold, hasHorizontalBounds, dockLeftPx, dockRightPx))
+                if (IsWindowOverlappingRect(h, monitor, dockTopThreshold, hasHorizontalBounds, dockLeftPx, dockRightPx, checkShellClass: false))
                     return true;
             }
         }
@@ -402,21 +447,18 @@ public sealed class RunningAppsService : IRunningAppsService
         int dockTopThreshold,
         bool hasHorizontalBounds,
         double dockLeftPx,
-        double dockRightPx)
+        double dockRightPx,
+        bool checkShellClass)
     {
         if (hwnd == 0 || !Win32Interop.IsWindowVisible(hwnd) || Win32Interop.IsIconic(hwnd))
             return false;
 
-        if (Win32Interop.IsWindowCloaked(hwnd))
-            return false;
-
-        Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == (uint)_ownProcessId)
-            return false;
-
-        string cls = Win32Interop.GetWindowClassName(hwnd);
-        if (IgnoredClasses.Contains(cls))
-            return false;
+        if (checkShellClass)
+        {
+            Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == (uint)_ownProcessId)
+                return false;
+        }
 
         if (Win32Interop.MonitorFromWindow(hwnd, Win32Interop.MONITOR_DEFAULTTONEAREST) != primaryMonitor)
             return false;
@@ -435,6 +477,12 @@ public sealed class RunningAppsService : IRunningAppsService
                 return false;
         }
 
+        if (checkShellClass && Win32Interop.WindowClassMatchesAny(hwnd, IgnoredClasses))
+            return false;
+
+        if (Win32Interop.IsWindowCloaked(hwnd))
+            return false;
+
         return true;
     }
 
@@ -444,7 +492,7 @@ public sealed class RunningAppsService : IRunningAppsService
             return false;
 
         nint monitor = Win32Interop.MonitorFromWindow(0, Win32Interop.MONITOR_DEFAULTTOPRIMARY);
-        var info = new Win32Interop.MONITORINFO { cbSize = Marshal.SizeOf<Win32Interop.MONITORINFO>() };
+        var info = new Win32Interop.MONITORINFO { cbSize = MonitorInfoSize };
         if (!Win32Interop.GetMonitorInfo(monitor, ref info))
             return false;
 
@@ -489,7 +537,7 @@ public sealed class RunningAppsService : IRunningAppsService
             if (pid == 0 || pid == (uint)_ownProcessId)
                 return true;
 
-            string? exePath = TryGetProcessPathFast(pid);
+            string? exePath = ProcessMetadataCache.TryGetExecutablePath(pid);
             if (string.IsNullOrWhiteSpace(exePath))
                 return true;
 
@@ -501,7 +549,7 @@ public sealed class RunningAppsService : IRunningAppsService
 
             if (!groups.TryGetValue(key, out var group))
             {
-                string displayName = GetFriendlyName(exePath, title);
+                string displayName = ProcessMetadataCache.GetFriendlyName(exePath, title);
                 group = new RunningGroup(key, exeNameKey, displayName, exePath, new List<nint>(), new List<DockWindowItem>());
                 groups[key] = group;
             }
@@ -531,76 +579,15 @@ public sealed class RunningAppsService : IRunningAppsService
         if (owner != 0 && (exStyle & Win32Interop.WS_EX_APPWINDOW) == 0)
             return false;
 
-        string cls = Win32Interop.GetWindowClassName(hwnd);
-        if (IgnoredClasses.Contains(cls))
+        if (Win32Interop.WindowClassMatchesAny(hwnd, IgnoredClasses))
             return false;
 
         title = Win32Interop.GetWindowTitle(hwnd);
         return !string.IsNullOrWhiteSpace(title);
     }
 
-    private string? TryGetProcessPathFast(uint pid)
-    {
-        if (_pidPathCache.TryGetValue(pid, out string? cached))
-            return cached;
-
-        nint hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (hProc != 0)
-        {
-            try
-            {
-                var sb = new StringBuilder(512);
-                int size = sb.Capacity;
-                if (QueryFullProcessImageName(hProc, 0, sb, ref size) && size > 0)
-                {
-                    string path = sb.ToString();
-                    if (_pidPathCache.Count > 512)
-                        _pidPathCache.Clear();
-                    _pidPathCache[pid] = path;
-                    return path;
-                }
-            }
-            finally
-            {
-                CloseHandle(hProc);
-            }
-        }
-
-        return null;
-    }
-
     private static string NormalizeExeKey(string path) =>
         Path.GetFileNameWithoutExtension(path).Trim().ToLowerInvariant();
-
-    private string GetFriendlyName(string exePath, string windowTitle)
-    {
-        if (_friendlyNameCache.TryGetValue(exePath, out string? cached))
-            return cached;
-
-        string resolved = string.Empty;
-        try
-        {
-            var ver = FileVersionInfo.GetVersionInfo(exePath);
-            if (!string.IsNullOrWhiteSpace(ver.FileDescription) && ver.FileDescription.Length <= 28)
-                resolved = ver.FileDescription.Trim();
-            else if (!string.IsNullOrWhiteSpace(ver.ProductName) && ver.ProductName.Length <= 28)
-                resolved = ver.ProductName.Trim();
-        }
-        catch { }
-
-        if (string.IsNullOrWhiteSpace(resolved))
-        {
-            string name = Path.GetFileNameWithoutExtension(exePath);
-            resolved = string.IsNullOrWhiteSpace(name)
-                ? windowTitle
-                : char.ToUpperInvariant(name[0]) + name[1..];
-        }
-
-        if (_friendlyNameCache.Count > 256)
-            _friendlyNameCache.Clear();
-        _friendlyNameCache[exePath] = resolved;
-        return resolved;
-    }
 
     public void Dispose()
     {
@@ -611,15 +598,6 @@ public sealed class RunningAppsService : IRunningAppsService
         _debounceTimer.Dispose();
         _pollTimer.Dispose();
     }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern nint OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool QueryFullProcessImageName(nint hProcess, uint dwFlags, StringBuilder lpExeName, ref int lpdwSize);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(nint hObject);
 
     private sealed record RunningGroup(
         string Key,

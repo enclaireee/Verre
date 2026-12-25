@@ -114,6 +114,7 @@ public interface IWindowEffectsService
     void ForceFocusWindow(nint hwnd);
     DisplayMonitorInfo GetPrimaryMonitor();
     DisplayMonitorInfo GetMonitorForCursor();
+    DisplayMonitorInfo GetMonitorByHandle(nint monitorHandle);
     IReadOnlyList<DisplayMonitorInfo> GetAllMonitors();
     nint RegisterDwmThumbnail(nint destinationHwnd, nint sourceHwnd);
     bool UpdateDwmThumbnail(nint thumbnailHandle, ScreenRect destinationRectPx, byte opacity = 255, ScreenRect? sourceRectPx = null);

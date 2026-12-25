@@ -8,16 +8,26 @@ using Cove.Win32.Native;
 namespace Cove.Win32.SystemInfo;
 
 /// <summary>
-/// Keep-Awake (Caffeine) toggle backed by SetThreadExecutionState with optional auto-expiry timer
-/// and guaranteed restoration on Dispose/exit.
+/// Keep-Awake (Caffeine) toggle backed by process-wide Win32 Power Availability Requests
+/// (PowerCreateRequest/PowerSetRequest/PowerClearRequest) so timed auto-expiry on a background
+/// timer thread always clears sleep inhibition reliably, with guaranteed cleanup on Dispose/exit.
 /// </summary>
 public sealed class CaffeineService : ICaffeineService
 {
+    private const uint POWER_REQUEST_CONTEXT_VERSION = 0;
+    private const uint POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x1;
+    private const int PowerRequestDisplayRequired = 0;
+    private const int PowerRequestSystemRequired = 1;
+    private static readonly nint InvalidHandleValue = new(-1);
+
     private readonly IOsdBus _osd;
     private readonly object _sync = new();
     private Timer? _expiryTimer;
     private DateTimeOffset? _expiresAtUtc;
+    private nint _powerRequestHandle;
+    private bool _requestsHeld;
     private bool _active;
+    private bool _disposed;
 
     public bool IsActive => _active;
     public event EventHandler? StateChanged;
@@ -55,13 +65,14 @@ public sealed class CaffeineService : ICaffeineService
 
         lock (_sync)
         {
+            if (_disposed) return;
+
             _expiryTimer?.Dispose();
             _expiryTimer = null;
             _active = true;
             _expiresAtUtc = duration is { } span ? DateTimeOffset.UtcNow + span : null;
 
-            Win32Interop.SetThreadExecutionState(
-                Win32Interop.ES_CONTINUOUS | Win32Interop.ES_DISPLAY_REQUIRED | Win32Interop.ES_SYSTEM_REQUIRED);
+            AcquirePowerRequestLocked();
 
             if (duration is { } timerSpan)
             {
@@ -83,7 +94,7 @@ public sealed class CaffeineService : ICaffeineService
             _expiresAtUtc = null;
             _expiryTimer?.Dispose();
             _expiryTimer = null;
-            Win32Interop.SetThreadExecutionState(Win32Interop.ES_CONTINUOUS);
+            ReleasePowerRequestLocked();
         }
 
         if (wasActive)
@@ -93,25 +104,91 @@ public sealed class CaffeineService : ICaffeineService
         }
     }
 
+    private void AcquirePowerRequestLocked()
+    {
+        if (_powerRequestHandle == 0 || _powerRequestHandle == InvalidHandleValue)
+        {
+            var ctx = new POWER_REQUEST_CONTEXT
+            {
+                Version = POWER_REQUEST_CONTEXT_VERSION,
+                Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                SimpleReasonString = "Cove Keep Awake"
+            };
+            nint handle = PowerCreateRequest(ref ctx);
+            if (handle != 0 && handle != InvalidHandleValue)
+                _powerRequestHandle = handle;
+        }
+
+        if (!_requestsHeld && _powerRequestHandle != 0 && _powerRequestHandle != InvalidHandleValue)
+        {
+            PowerSetRequest(_powerRequestHandle, PowerRequestSystemRequired);
+            PowerSetRequest(_powerRequestHandle, PowerRequestDisplayRequired);
+            _requestsHeld = true;
+        }
+    }
+
+    private void ReleasePowerRequestLocked()
+    {
+        if (_requestsHeld && _powerRequestHandle != 0 && _powerRequestHandle != InvalidHandleValue)
+        {
+            PowerClearRequest(_powerRequestHandle, PowerRequestDisplayRequired);
+            PowerClearRequest(_powerRequestHandle, PowerRequestSystemRequired);
+            _requestsHeld = false;
+        }
+    }
+
     public void Dispose()
     {
         lock (_sync)
         {
+            if (_disposed) return;
+            _disposed = true;
+
             _expiryTimer?.Dispose();
             _expiryTimer = null;
-            if (_active)
-                Win32Interop.SetThreadExecutionState(Win32Interop.ES_CONTINUOUS);
             _active = false;
+            ReleasePowerRequestLocked();
+
+            if (_powerRequestHandle != 0 && _powerRequestHandle != InvalidHandleValue)
+            {
+                Win32Interop.CloseHandle(_powerRequestHandle);
+                _powerRequestHandle = 0;
+            }
         }
     }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct POWER_REQUEST_CONTEXT
+    {
+        public uint Version;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string SimpleReasonString;
+        private nint _pad1;
+        private nint _pad2;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern nint PowerCreateRequest(ref POWER_REQUEST_CONTEXT context);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool PowerSetRequest(nint powerRequest, int requestType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool PowerClearRequest(nint powerRequest, int requestType);
 }
 
 /// <summary>
 /// Zero-idle-CPU telemetry sampler queried ONLY while Control Center is open.
 /// Reads Win32 GetSystemTimes (CPU %), GlobalMemoryStatusEx (RAM GB), and NIC byte counters (KB/s).
 /// </summary>
-public sealed class SystemTelemetryService : ISystemTelemetryService
+public sealed class SystemTelemetryService : ISystemTelemetryService, IDisposable
 {
+    private const long SampleCacheMs = 750;
+    private const long NicCacheRefreshMs = 30_000;
+    private static readonly uint MemoryStatusSize = (uint)Marshal.SizeOf<MEMORYSTATUSEX>();
+
+    private readonly object _sampleLock = new();
     private ulong _prevIdle;
     private ulong _prevKernel;
     private ulong _prevUser;
@@ -120,17 +197,50 @@ public sealed class SystemTelemetryService : ISystemTelemetryService
     private DateTime _prevSampleUtc = DateTime.MinValue;
     private bool _primed;
 
+    private SystemTelemetrySnapshot? _cachedSnapshot;
+    private long _cachedSnapshotTickMs;
+    private NetworkInterface[]? _cachedActiveNics;
+    private long _nicCacheTickMs;
+    private bool _disposed;
+
+    public SystemTelemetryService()
+    {
+        try
+        {
+            NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+            NetworkChange.NetworkAvailabilityChanged += OnNetworkChanged;
+        }
+        catch { }
+    }
+
+    private void OnNetworkChanged(object? sender, EventArgs e)
+    {
+        Volatile.Write(ref _cachedActiveNics, null);
+    }
+
     public SystemTelemetrySnapshot Sample()
     {
-        int cpuPct = SampleCpuPercent();
-        var (usedGb, totalGb) = SampleMemoryGb();
-        var (downKbps, upKbps) = SampleNetworkKbps();
-        return new SystemTelemetrySnapshot(cpuPct, usedGb, totalGb, downKbps, upKbps);
+        lock (_sampleLock)
+        {
+            long nowMs = Environment.TickCount64;
+            if (_cachedSnapshot is not null && (nowMs - _cachedSnapshotTickMs) < SampleCacheMs)
+                return _cachedSnapshot;
+
+            int cpuPct = SampleCpuPercent();
+            var (usedGb, totalGb) = SampleMemoryGb();
+            var (downKbps, upKbps) = SampleNetworkKbps(nowMs);
+            var snapshot = new SystemTelemetrySnapshot(cpuPct, usedGb, totalGb, downKbps, upKbps);
+            _cachedSnapshot = snapshot;
+            _cachedSnapshotTickMs = nowMs;
+            return snapshot;
+        }
     }
 
     public IReadOnlyList<TopProcessInfo> GetTopProcesses(int count = 6)
     {
-        var results = new List<TopProcessInfo>();
+        int clampedCount = Math.Clamp(count, 1, 12);
+        var byName = new Dictionary<string, (int TopPid, double TopMb, double TotalMb)>(64, StringComparer.OrdinalIgnoreCase);
+
         try
         {
             int ownPid = Environment.ProcessId;
@@ -138,10 +248,22 @@ public sealed class SystemTelemetryService : ISystemTelemetryService
             {
                 try
                 {
-                    if (p.Id == 0 || p.Id == 4 || p.Id == ownPid) continue;
+                    int pid = p.Id;
+                    if (pid == 0 || pid == 4 || pid == ownPid) continue;
                     double mb = p.WorkingSet64 / (1024.0 * 1024.0);
                     if (mb < 12) continue;
-                    results.Add(new TopProcessInfo(p.Id, p.ProcessName, mb));
+
+                    string name = p.ProcessName;
+                    if (byName.TryGetValue(name, out var existing))
+                    {
+                        int topPid = mb > existing.TopMb ? pid : existing.TopPid;
+                        double topMb = mb > existing.TopMb ? mb : existing.TopMb;
+                        byName[name] = (topPid, topMb, existing.TotalMb + mb);
+                    }
+                    else
+                    {
+                        byName[name] = (pid, mb, mb);
+                    }
                 }
                 catch { }
                 finally { p.Dispose(); }
@@ -149,16 +271,17 @@ public sealed class SystemTelemetryService : ISystemTelemetryService
         }
         catch { }
 
-        return results
-            .GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
-            .Select(g =>
-            {
-                var top = g.OrderByDescending(x => x.MemoryMb).First();
-                return new TopProcessInfo(top.ProcessId, top.Name, g.Sum(x => x.MemoryMb));
-            })
-            .OrderByDescending(p => p.MemoryMb)
-            .Take(Math.Clamp(count, 1, 12))
-            .ToList();
+        if (byName.Count == 0)
+            return Array.Empty<TopProcessInfo>();
+
+        var results = new List<TopProcessInfo>(byName.Count);
+        foreach (var kv in byName)
+            results.Add(new TopProcessInfo(kv.Value.TopPid, kv.Key, kv.Value.TotalMb));
+
+        results.Sort((a, b) => b.MemoryMb.CompareTo(a.MemoryMb));
+        if (results.Count > clampedCount)
+            results.RemoveRange(clampedCount, results.Count - clampedCount);
+        return results;
     }
 
     public bool TryKillProcess(int processId)
@@ -203,7 +326,7 @@ public sealed class SystemTelemetryService : ISystemTelemetryService
 
     private static (double UsedGb, double TotalGb) SampleMemoryGb()
     {
-        var status = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+        var status = new MEMORYSTATUSEX { dwLength = MemoryStatusSize };
         if (!GlobalMemoryStatusEx(ref status))
             return (0, 0);
 
@@ -212,20 +335,52 @@ public sealed class SystemTelemetryService : ISystemTelemetryService
         return (Math.Max(0, total - avail), total);
     }
 
-    private (double DownKbps, double UpKbps) SampleNetworkKbps()
+    private NetworkInterface[] GetActiveNics(long nowMs)
+    {
+        var cached = Volatile.Read(ref _cachedActiveNics);
+        if (cached is not null && (nowMs - _nicCacheTickMs) < NicCacheRefreshMs)
+            return cached;
+
+        var active = new List<NetworkInterface>(4);
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus == OperationalStatus.Up &&
+                    nic.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                {
+                    active.Add(nic);
+                }
+            }
+        }
+        catch { }
+
+        var arr = active.ToArray();
+        _nicCacheTickMs = nowMs;
+        Volatile.Write(ref _cachedActiveNics, arr);
+        return arr;
+    }
+
+    private (double DownKbps, double UpKbps) SampleNetworkKbps(long nowMs)
     {
         long bytesIn = 0;
         long bytesOut = 0;
         try
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            var nics = GetActiveNics(nowMs);
+            for (int i = 0; i < nics.Length; i++)
             {
-                if (nic.OperationalStatus != OperationalStatus.Up ||
-                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-                    continue;
-                var stats = nic.GetIPStatistics();
-                bytesIn += stats.BytesReceived;
-                bytesOut += stats.BytesSent;
+                try
+                {
+                    var stats = nics[i].GetIPStatistics();
+                    bytesIn += stats.BytesReceived;
+                    bytesOut += stats.BytesSent;
+                }
+                catch
+                {
+                    // Adapter may have disconnected before NetworkAvailabilityChanged fired.
+                    Volatile.Write(ref _cachedActiveNics, null);
+                }
             }
         }
         catch { }
@@ -248,6 +403,19 @@ public sealed class SystemTelemetryService : ISystemTelemetryService
         _prevBytesOut = bytesOut;
         _prevSampleUtc = now;
         return (down, up);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try
+        {
+            NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkChanged;
+        }
+        catch { }
+        Volatile.Write(ref _cachedActiveNics, null);
     }
 
     [DllImport("kernel32.dll")]

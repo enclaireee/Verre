@@ -10,6 +10,14 @@
     <ApplicationIcon>Assets\cove.ico</ApplicationIcon>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- Low-footprint Workstation GC tuned for always-resident desktop shell -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
+    <!-- ReadyToRun + optional single-file publishing when targeting a concrete Windows RID (e.g. -r win-x64) -->
+    <PublishReadyToRun Condition="'$(RuntimeIdentifier)' != ''">true</PublishReadyToRun>
+    <PublishSingleFile Condition="'$(RuntimeIdentifier)' != '' and '$(CoveSingleFile)' == 'true'">true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Cove.Core\Cove.Core.csproj" />
@@ -19,10 +27,24 @@
     <ProjectReference Include="..\Cove.Watchdog\Cove.Watchdog.csproj" ReferenceOutputAssembly="false" OutputItemType="None" />
   </ItemGroup>
   <Target Name="CopyWatchdogToOutput" AfterTargets="Build">
+    <PropertyGroup>
+      <_WatchdogBinDir Condition="'$(RuntimeIdentifier)' != '' and Exists('..\Cove.Watchdog\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\Cove.Watchdog.exe')">..\Cove.Watchdog\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)</_WatchdogBinDir>
+      <_WatchdogBinDir Condition="'$(_WatchdogBinDir)' == ''">..\Cove.Watchdog\bin\$(Configuration)\$(TargetFramework)</_WatchdogBinDir>
+    </PropertyGroup>
     <ItemGroup>
-      <_WatchdogFiles Include="..\Cove.Watchdog\bin\$(Configuration)\$(TargetFramework)\Cove.Watchdog.*" />
+      <_WatchdogFiles Include="$(_WatchdogBinDir)\Cove.Watchdog.*" />
     </ItemGroup>
-    <Copy SourceFiles="@(_WatchdogFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_WatchdogFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="'@(_WatchdogFiles)' != ''" />
+  </Target>
+  <Target Name="CopyWatchdogToPublish" AfterTargets="Publish">
+    <PropertyGroup>
+      <_WatchdogPublishBinDir Condition="'$(RuntimeIdentifier)' != '' and Exists('..\Cove.Watchdog\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\Cove.Watchdog.exe')">..\Cove.Watchdog\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)</_WatchdogPublishBinDir>
+      <_WatchdogPublishBinDir Condition="'$(_WatchdogPublishBinDir)' == ''">..\Cove.Watchdog\bin\$(Configuration)\$(TargetFramework)</_WatchdogPublishBinDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <_WatchdogPublishFiles Include="$(_WatchdogPublishBinDir)\Cove.Watchdog.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_WatchdogPublishFiles)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" Condition="'@(_WatchdogPublishFiles)' != ''" />
   </Target>
   <ItemGroup>
     <Compile Include="..\Cove.Watchdog\WatchdogRecovery.cs" Link="WatchdogRecovery.cs" />

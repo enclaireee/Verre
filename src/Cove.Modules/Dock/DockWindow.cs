@@ -6,7 +6,6 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
@@ -38,10 +37,10 @@ public sealed class DockWindow : Window, IShellModule
     private const double DragThresholdPx = 7.0;    // Horizontal movement before drag-to-reorder begins
 
     private static readonly Brush HitTestInvisibleBrush = CreateFrozenBrush(Color.FromArgb(1, 0, 0, 0));
-    private static readonly Brush ShadowOuterDarkBrush = CreateFrozenBrush(Color.FromArgb(30, 0, 0, 0));
-    private static readonly Brush ShadowMidDarkBrush = CreateFrozenBrush(Color.FromArgb(46, 0, 0, 0));
-    private static readonly Brush ShadowOuterLightBrush = CreateFrozenBrush(Color.FromArgb(18, 0, 0, 0));
-    private static readonly Brush ShadowMidLightBrush = CreateFrozenBrush(Color.FromArgb(28, 0, 0, 0));
+    private static readonly Brush ShadowAmbientDark = CreateFrozenBrush(Color.FromArgb(28, 0, 0, 0));
+    private static readonly Brush ShadowContactDark = CreateFrozenBrush(Color.FromArgb(50, 0, 0, 0));
+    private static readonly Brush ShadowAmbientLight = CreateFrozenBrush(Color.FromArgb(16, 0, 0, 0));
+    private static readonly Brush ShadowContactLight = CreateFrozenBrush(Color.FromArgb(30, 0, 0, 0));
     private static readonly Brush IconContactShadowBrush = CreateFrozenBrush(Color.FromArgb(62, 0, 0, 0));
     private static readonly Brush TooltipOuterShadowBrush = CreateFrozenBrush(Color.FromArgb(48, 0, 0, 0));
 
@@ -54,10 +53,8 @@ public sealed class DockWindow : Window, IShellModule
 
     private readonly ISettingsStore _settingsStore;
     private readonly IRunningAppsService _runningApps;
-    private readonly IIconProvider _iconProvider;
+    private readonly IBitmapIconCache _iconCache;
     private readonly IShellLogger _logger;
-
-    private readonly ConcurrentDictionary<string, BitmapSource?> _iconCache = new(StringComparer.OrdinalIgnoreCase);
 
     // Unified VSync loop state (zero CPU when settled)
     private readonly Stopwatch _clock = Stopwatch.StartNew();
@@ -82,20 +79,21 @@ public sealed class DockWindow : Window, IShellModule
     private readonly Grid _dockAssembly;
     private readonly TranslateTransform _assemblySlide = new(0, 0);
 
-    // Capsule visual layers (sibling behind icons -> zero icon reflow on capsule breathing!)
+    // Capsule visual layers (sibling behind icons -> zero icon reflow & zero software DropShadowEffect!)
     private readonly Grid _capsuleChrome;
-    private readonly Border _shadowOuter;
-    private readonly Border _shadowMid;
-    private readonly Border _glassBase;
+    private readonly Border _shadowAmbient;
+    private readonly Border _shadowContact;
+    private readonly Border _capsuleFill;
     private readonly Border _glassGrain;
-    private readonly Border _glassSheen;
     private readonly Border _topCatchLine;
     private readonly Border _rimBorder;
 
-    // Liquid gliding hover halo layer
+    // Liquid gliding hover halo layer (pure GPU ScaleTransform + TranslateTransform)
     private readonly Canvas _haloCanvas;
     private readonly Border _hoverHalo;
+    private readonly ScaleTransform _haloScale = new(1, 1);
     private readonly TranslateTransform _haloTranslate = new(0, 0);
+    private double _hoverHaloBaseWidth = 48.0;
 
     // GPU-positioned items canvas (icons + separators)
     private readonly Canvas _itemsCanvas;
@@ -119,10 +117,14 @@ public sealed class DockWindow : Window, IShellModule
     private readonly List<DockTileVisual> _tiles = new();
     private readonly List<DockSeparatorVisual> _separators = new();
     private readonly List<DockSlotEntry> _orderedSlots = new();
-    private readonly List<DockSlotInput> _slotInputsBuffer = new();
+    private DockSlotInput[] _slotInputsBuffer = new DockSlotInput[32];
+    private DockSlotLayout[] _slotOutputsBuffer = new DockSlotLayout[32];
+    private readonly List<DockTileVisual> _dragPinnedScratch = new(16);
+    private readonly List<double> _dragCentersScratch = new(16);
 
     private readonly DispatcherTimer _dodgeTimer;
     private DockContextMenuWindow? _activeContextMenu;
+    private DisplayMonitorInfo? _cachedPrimaryMonitor;
 
     private Action? _openSpotlightAction;
     private bool _isFullscreenHidden;
@@ -149,6 +151,9 @@ public sealed class DockWindow : Window, IShellModule
     private double _restingCapsuleWidth = 180;
     private double _hostCenterX = 200;
     private double _hiddenSlideDistance = 90;
+    private double _lastCapsuleWidth = -1;
+    private double _lastOverlayWidth = -1;
+    private double _lastOverlayHeight = -1;
     private string _lastVisualStyleSig = string.Empty;
 
     // Press & drag-to-reorder state
@@ -167,12 +172,12 @@ public sealed class DockWindow : Window, IShellModule
     public DockWindow(
         ISettingsStore settingsStore,
         IRunningAppsService runningApps,
-        IIconProvider iconProvider,
+        IBitmapIconCache iconCache,
         IShellLogger logger)
     {
         _settingsStore = settingsStore;
         _runningApps = runningApps;
-        _iconProvider = iconProvider;
+        _iconCache = iconCache;
         _logger = logger;
 
         WindowStyle = WindowStyle.None;
@@ -185,38 +190,32 @@ public sealed class DockWindow : Window, IShellModule
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
         TextOptions.SetTextRenderingMode(this, TextRenderingMode.Auto);
 
-        // 1. Feathered GPU ambient shadow + single glass fill (eliminates stepped double rings & double-stacked opacity!)
-        _shadowOuter = new Border
+        // 1. Zero-shader concentric elevation shadows + single glass fill (zero per-frame DropShadowEffect rasterization)
+        _shadowAmbient = new Border
         {
             IsHitTestVisible = false,
-            Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                Direction = 270,
-                ShadowDepth = 4,
-                BlurRadius = 18,
-                Opacity = 0.28
-            }
+            Background = AdaptiveThemeManager.IsCurrentlyLight ? ShadowAmbientLight : ShadowAmbientDark
         };
-        _shadowOuter.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
 
-        _shadowMid = new Border
+        _shadowContact = new Border
         {
             IsHitTestVisible = false,
-            Visibility = Visibility.Collapsed
+            Background = AdaptiveThemeManager.IsCurrentlyLight ? ShadowContactLight : ShadowContactDark
         };
+
+        _capsuleFill = new Border
+        {
+            IsHitTestVisible = false
+        };
+        _capsuleFill.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
 
         // 2. Optical grain + subtle top catch + 1px directional rim
-        _glassBase = new Border { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
-
         _glassGrain = new Border
         {
             IsHitTestVisible = false,
             Opacity = 0.55,
             Background = GlassNoiseBrush.GetForTheme(AdaptiveThemeManager.IsCurrentlyLight)
         };
-
-        _glassSheen = new Border { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
 
         _topCatchLine = new Border
         {
@@ -242,20 +241,24 @@ public sealed class DockWindow : Window, IShellModule
             IsHitTestVisible = false,
             ClipToBounds = false
         };
-        _capsuleChrome.Children.Add(_shadowOuter);
-        _capsuleChrome.Children.Add(_shadowMid);
-        _capsuleChrome.Children.Add(_glassBase);
+        _capsuleChrome.Children.Add(_shadowAmbient);
+        _capsuleChrome.Children.Add(_shadowContact);
+        _capsuleChrome.Children.Add(_capsuleFill);
         _capsuleChrome.Children.Add(_glassGrain);
-        _capsuleChrome.Children.Add(_glassSheen);
         _capsuleChrome.Children.Add(_topCatchLine);
         _capsuleChrome.Children.Add(_rimBorder);
 
-        // 3. Liquid gliding hover halo behind hovered icon
+        // 3. Liquid gliding hover halo behind hovered icon (pure GPU ScaleTransform + TranslateTransform)
+        var haloTransform = new TransformGroup();
+        haloTransform.Children.Add(_haloScale);
+        haloTransform.Children.Add(_haloTranslate);
         _hoverHalo = new Border
         {
+            Width = _hoverHaloBaseWidth,
             Opacity = 0,
             IsHitTestVisible = false,
-            RenderTransform = _haloTranslate
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = haloTransform
         };
         _hoverHalo.SetResourceReference(Border.BackgroundProperty, "HoverPillFill");
 
@@ -324,8 +327,10 @@ public sealed class DockWindow : Window, IShellModule
 
         _tooltipShadow = new Border
         {
-            IsHitTestVisible = false,
-            Visibility = Visibility.Collapsed
+            CornerRadius = new CornerRadius(9),
+            Background = TooltipOuterShadowBrush,
+            Margin = new Thickness(-2, 2, -2, -4),
+            IsHitTestVisible = false
         };
 
         _tooltipBody = new Border
@@ -334,15 +339,7 @@ public sealed class DockWindow : Window, IShellModule
             BorderThickness = new Thickness(1),
             Padding = new Thickness(10, 5, 10, 5),
             SnapsToDevicePixels = true,
-            Child = tooltipContent,
-            Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                Direction = 270,
-                ShadowDepth = 2,
-                BlurRadius = 10,
-                Opacity = 0.28
-            }
+            Child = tooltipContent
         };
         _tooltipBody.SetResourceReference(Border.BackgroundProperty, "TooltipFill");
         _tooltipBody.SetResourceReference(Border.BorderBrushProperty, "SpecularRimBrush");
@@ -492,6 +489,7 @@ public sealed class DockWindow : Window, IShellModule
             _lastPointerActiveTickMs = Environment.TickCount64;
             UpdateCursorFromOverlay(e.GetPosition(_dockAssembly));
             UpdateDockSlide(show: true);
+            SyncDodgeTimerState();
             EngageHover();
         };
 
@@ -521,6 +519,8 @@ public sealed class DockWindow : Window, IShellModule
             _lastPointerActiveTickMs = Environment.TickCount64;
             ReleasePressedTile();
             RelaxHover();
+            SetDodgeTimerFast(true);
+            SyncDodgeTimerState();
         };
 
         _interactionOverlay.MouseLeftButtonDown += (_, e) =>
@@ -696,27 +696,37 @@ public sealed class DockWindow : Window, IShellModule
         {
             _dragCurrentXFromCenter = assemblyPt.X - _hostCenterX;
 
-            // Compute resting centers of all live pinned tiles
-            var pinnedTiles = _tiles.Where(t => !t.IsLauncher && !t.IsExiting && t.App.IsPinned).ToList();
-            if (pinnedTiles.Count > 1)
+            // Compute resting centers of all live pinned tiles using reusable scratch buffers (0 heap allocations)
+            _dragPinnedScratch.Clear();
+            _dragCentersScratch.Clear();
+            int currentIdx = -1;
+            for (int i = 0; i < _tiles.Count; i++)
             {
-                int currentIdx = pinnedTiles.IndexOf(_draggedTile);
-                if (currentIdx >= 0)
+                var t = _tiles[i];
+                if (t.IsLauncher || t.IsExiting || !t.App.IsPinned) continue;
+                if (ReferenceEquals(t, _draggedTile))
+                    currentIdx = _dragPinnedScratch.Count;
+                _dragPinnedScratch.Add(t);
+                _dragCentersScratch.Add(t.LastRestCenterX);
+            }
+
+            if (_dragPinnedScratch.Count > 1 && currentIdx >= 0)
+            {
+                int targetIdx = DockPhysicsEngine.ComputeReorderIndex(
+                    _dragCurrentXFromCenter,
+                    System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_dragCentersScratch),
+                    currentIdx);
+                if (targetIdx != currentIdx)
                 {
-                    var centers = pinnedTiles.Select(t => t.LastRestCenterX).ToList();
-                    int targetIdx = DockPhysicsEngine.ComputeReorderIndex(_dragCurrentXFromCenter, centers, currentIdx);
-                    if (targetIdx != currentIdx)
+                    var otherTile = _dragPinnedScratch[targetIdx];
+                    int listIdxA = _tiles.IndexOf(_draggedTile);
+                    int listIdxB = _tiles.IndexOf(otherTile);
+                    if (listIdxA >= 0 && listIdxB >= 0)
                     {
-                        var otherTile = pinnedTiles[targetIdx];
-                        int listIdxA = _tiles.IndexOf(_draggedTile);
-                        int listIdxB = _tiles.IndexOf(otherTile);
-                        if (listIdxA >= 0 && listIdxB >= 0)
-                        {
-                            _tiles.RemoveAt(listIdxA);
-                            _tiles.Insert(listIdxB, _draggedTile);
-                            _dragMovedOrder = true;
-                            RebuildOrderedSlotList();
-                        }
+                        _tiles.RemoveAt(listIdxA);
+                        _tiles.Insert(listIdxB, _draggedTile);
+                        _dragMovedOrder = true;
+                        RebuildOrderedSlotList();
                     }
                 }
             }
@@ -744,6 +754,8 @@ public sealed class DockWindow : Window, IShellModule
         }
 
         _dragMovedOrder = false;
+        _isPointerOverDock = _interactionOverlay.IsMouseOver;
+        SyncDodgeTimerState();
         EnsureRenderLoop();
     }
 
@@ -794,16 +806,18 @@ public sealed class DockWindow : Window, IShellModule
         int pinnedIdx = GetPinnedTileIndex(tile);
         int pinnedCount = _tiles.Count(t => !t.IsLauncher && !t.IsExiting && t.App.IsPinned);
 
-        var mon = WindowEffectsBridge.Current?.GetPrimaryMonitor();
+        var mon = _cachedPrimaryMonitor ??= WindowEffectsBridge.Current?.GetPrimaryMonitor();
         double scale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
         double screenBottom = mon is not null ? mon.BoundsPx.Bottom / scale : SystemParameters.PrimaryScreenHeight;
 
         double anchorCenterX = Left + _hostCenterX + tile.CenterXSpring.Value;
         double dockTopDip = screenBottom - _currentBottomMargin - _capsuleHeight;
 
-        _iconCache.TryGetValue(GetIconCacheKey(app), out var cachedBmp);
+        nint primaryHwnd = app.WindowHandles.Count > 0 ? app.WindowHandles[0] : 0;
+        _iconCache.TryGet(app.ExecutablePath, primaryHwnd, DockIconDecodePx, out var cachedBmp);
 
-        var menu = new DockContextMenuWindow(
+        DockContextMenuWindow? menu = null;
+        menu = new DockContextMenuWindow(
             app: app,
             iconBitmap: cachedBmp,
             canMoveLeft: pinnedIdx > 0,
@@ -816,12 +830,17 @@ public sealed class DockWindow : Window, IShellModule
             onCloseAll: () => _runningApps.CloseAllWindows(app),
             onDismissed: () =>
             {
-                _activeContextMenu = null;
-                _lastPointerActiveTickMs = Environment.TickCount64;
+                if (ReferenceEquals(_activeContextMenu, menu))
+                {
+                    _activeContextMenu = null;
+                    _lastPointerActiveTickMs = Environment.TickCount64;
+                    SyncDodgeTimerState();
+                }
             },
             respectReduceMotion: _respectReduceMotion);
 
         _activeContextMenu = menu;
+        SyncDodgeTimerState();
         menu.ShowAnchoredAbove(anchorCenterX, dockTopDip);
     }
 
@@ -831,6 +850,7 @@ public sealed class DockWindow : Window, IShellModule
         {
             _activeContextMenu = null;
             menu.AnimateDismiss();
+            SyncDodgeTimerState();
         }
     }
 
@@ -906,11 +926,13 @@ public sealed class DockWindow : Window, IShellModule
     private void SyncDodgeTimerState()
     {
         var dock = _settingsStore.Current.Dock;
+        bool interacting = _isPointerOverDock || _draggedTile is not null || _activeContextMenu is not null;
         bool shouldPoll = !_disposed &&
                           !_isFullscreenHidden &&
                           dock.Enabled &&
                           HasVisibleTiles() &&
-                          dock.VisibilityMode != DockVisibilityMode.AlwaysVisible;
+                          dock.VisibilityMode != DockVisibilityMode.AlwaysVisible &&
+                          !interacting;
 
         if (shouldPoll)
         {
@@ -935,21 +957,24 @@ public sealed class DockWindow : Window, IShellModule
         bool showBorder = dock.ShowBorder;
 
         _glassGrain.Background = GlassNoiseBrush.GetForTheme(light);
-        if (_shadowOuter.Effect is DropShadowEffect fx)
-            fx.Opacity = light ? 0.16 : 0.30;
+        _shadowAmbient.Background = light ? ShadowAmbientLight : ShadowAmbientDark;
+        _shadowContact.Background = light ? ShadowContactLight : ShadowContactDark;
 
         switch (dock.Style)
         {
             case DockVisualStyle.DockedGlass:
-                var dockedCr = new CornerRadius(Math.Min(cr, 18), Math.Min(cr, 18), 0, 0);
-                _shadowOuter.Visibility = Visibility.Visible;
-                _shadowOuter.CornerRadius = dockedCr;
-                _shadowOuter.Margin = new Thickness(0);
-                _shadowMid.Visibility = Visibility.Collapsed;
-                _glassBase.Visibility = Visibility.Collapsed;
+                double dockedTop = Math.Min(cr, 18);
+                var dockedCr = new CornerRadius(dockedTop, dockedTop, 0, 0);
+                _shadowAmbient.Visibility = Visibility.Visible;
+                _shadowAmbient.CornerRadius = new CornerRadius(dockedTop + 5, dockedTop + 5, 0, 0);
+                _shadowAmbient.Margin = new Thickness(-7, -5, -7, 0);
+                _shadowContact.Visibility = Visibility.Visible;
+                _shadowContact.CornerRadius = new CornerRadius(dockedTop + 2, dockedTop + 2, 0, 0);
+                _shadowContact.Margin = new Thickness(-3, -2, -3, 0);
+                _capsuleFill.Visibility = Visibility.Visible;
+                _capsuleFill.CornerRadius = dockedCr;
                 _glassGrain.Visibility = Visibility.Visible;
                 _glassGrain.CornerRadius = dockedCr;
-                _glassSheen.Visibility = Visibility.Collapsed;
                 _topCatchLine.Visibility = showBorder ? Visibility.Visible : Visibility.Collapsed;
                 _rimBorder.Visibility = showBorder ? Visibility.Visible : Visibility.Collapsed;
                 _rimBorder.CornerRadius = dockedCr;
@@ -957,25 +982,26 @@ public sealed class DockWindow : Window, IShellModule
                 break;
 
             case DockVisualStyle.MinimalIcons:
-                _shadowOuter.Visibility = Visibility.Collapsed;
-                _shadowMid.Visibility = Visibility.Collapsed;
-                _glassBase.Visibility = Visibility.Collapsed;
+                _shadowAmbient.Visibility = Visibility.Collapsed;
+                _shadowContact.Visibility = Visibility.Collapsed;
+                _capsuleFill.Visibility = Visibility.Collapsed;
                 _glassGrain.Visibility = Visibility.Collapsed;
-                _glassSheen.Visibility = Visibility.Collapsed;
                 _topCatchLine.Visibility = Visibility.Collapsed;
                 _rimBorder.Visibility = Visibility.Collapsed;
                 break;
 
             default: // FloatingCapsule
                 var pillCr = new CornerRadius(cr);
-                _shadowOuter.Visibility = Visibility.Visible;
-                _shadowOuter.CornerRadius = pillCr;
-                _shadowOuter.Margin = new Thickness(0);
-                _shadowMid.Visibility = Visibility.Collapsed;
-                _glassBase.Visibility = Visibility.Collapsed;
+                _shadowAmbient.Visibility = Visibility.Visible;
+                _shadowAmbient.CornerRadius = new CornerRadius(cr + 5);
+                _shadowAmbient.Margin = new Thickness(-7, -2, -7, -9);
+                _shadowContact.Visibility = Visibility.Visible;
+                _shadowContact.CornerRadius = new CornerRadius(cr + 2);
+                _shadowContact.Margin = new Thickness(-2.5, 0.5, -2.5, -4);
+                _capsuleFill.Visibility = Visibility.Visible;
+                _capsuleFill.CornerRadius = pillCr;
                 _glassGrain.Visibility = Visibility.Visible;
                 _glassGrain.CornerRadius = pillCr;
-                _glassSheen.Visibility = Visibility.Collapsed;
                 _topCatchLine.Visibility = showBorder ? Visibility.Visible : Visibility.Collapsed;
                 _topCatchLine.Margin = new Thickness(Math.Max(14, cr * 0.9), 0.5, Math.Max(14, cr * 0.9), 0);
                 _rimBorder.Visibility = showBorder ? Visibility.Visible : Visibility.Collapsed;
@@ -994,7 +1020,7 @@ public sealed class DockWindow : Window, IShellModule
         var dockSettings = _settingsStore.Current.Dock;
         var items = _runningApps.GetDockItems(dockSettings.PinnedApps);
 
-        var mon = WindowEffectsBridge.Current?.GetPrimaryMonitor();
+        var mon = _cachedPrimaryMonitor ??= WindowEffectsBridge.Current?.GetPrimaryMonitor();
         double scale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
         double screenWidthDip = mon is not null ? mon.BoundsPx.Width / scale : SystemParameters.PrimaryScreenWidth;
 
@@ -1049,6 +1075,8 @@ public sealed class DockWindow : Window, IShellModule
             foreach (var sep in _separators)
                 sep.ApplySizing(iconSize, _capsuleHeight, _bottomPadding);
 
+            _hoverHaloBaseWidth = iconSize + 10;
+            _hoverHalo.Width = _hoverHaloBaseWidth;
             _hoverHalo.Height = iconSize + 8;
             // Concentric inner halo curvature: OuterRadius - 6px
             _hoverHalo.CornerRadius = new CornerRadius(Math.Clamp(dockSettings.CornerRadiusPx - 6, 6, 14));
@@ -1096,9 +1124,14 @@ public sealed class DockWindow : Window, IShellModule
                 bool wasRunning = existing.App.IsRunning;
                 existing.IsExiting = false;
                 existing.App = app;
-                existing.Label = app.Name;
-                existing.Badge = key == "__launcher__" ? "Alt+Space" : FormatTileBadge(app);
-                existing.CachedTooltipWidth = EstimateTooltipWidth(existing.Label, existing.Badge);
+                string? nextBadge = key == "__launcher__" ? "Alt+Space" : FormatTileBadge(app);
+                if (!string.Equals(existing.Label, app.Name, StringComparison.Ordinal) ||
+                    !string.Equals(existing.Badge, nextBadge, StringComparison.Ordinal))
+                {
+                    existing.Label = app.Name;
+                    existing.Badge = nextBadge;
+                    existing.CachedTooltipWidth = EstimateTooltipWidth(existing.Label, existing.Badge);
+                }
                 existing.PresenceSpring.SetTarget(1.0, PresenceSpringConfig);
 
                 // Stop launch bounce once the newly launched app actually appears!
@@ -1211,10 +1244,10 @@ public sealed class DockWindow : Window, IShellModule
         if (!animateDiff)
         {
             _capsuleWidthSpring.SnapTo(restFrame.CapsuleWidth);
-            for (int i = 0; i < _orderedSlots.Count && i < restFrame.Slots.Length; i++)
+            for (int i = 0; i < _orderedSlots.Count && i < restFrame.SlotCount; i++)
             {
                 var slot = _orderedSlots[i];
-                var target = restFrame.Slots[i];
+                var target = _slotOutputsBuffer[i];
                 slot.CenterXSpring.SnapTo(target.CenterX);
                 if (slot.Tile is { } tile)
                 {
@@ -1228,10 +1261,10 @@ public sealed class DockWindow : Window, IShellModule
         else
         {
             // Initialize brand-new tiles at their computed resting X so they bloom cleanly in place!
-            for (int i = 0; i < _orderedSlots.Count && i < restFrame.Slots.Length; i++)
+            for (int i = 0; i < _orderedSlots.Count && i < restFrame.SlotCount; i++)
             {
                 var slot = _orderedSlots[i];
-                var target = restFrame.Slots[i];
+                var target = _slotOutputsBuffer[i];
                 if (!slot.HasInitialPosition)
                 {
                     slot.HasInitialPosition = true;
@@ -1309,24 +1342,31 @@ public sealed class DockWindow : Window, IShellModule
         }
     }
 
-    private DockLayoutFrame ComputeCurrentLayoutFrame(double cursorX, double hoverStrength)
+    private DockLayoutSummary ComputeCurrentLayoutFrame(double cursorX, double hoverStrength)
     {
-        _slotInputsBuffer.Clear();
+        int count = _orderedSlots.Count;
+        if (_slotInputsBuffer.Length < count)
+        {
+            int newCap = Math.Max(32, count * 2);
+            _slotInputsBuffer = new DockSlotInput[newCap];
+            _slotOutputsBuffer = new DockSlotLayout[newCap];
+        }
+
         int draggedSlotIdx = -1;
         double tilePitch = _currentIconSize + _currentItemSpacing;
 
-        for (int i = 0; i < _orderedSlots.Count; i++)
+        for (int i = 0; i < count; i++)
         {
             var entry = _orderedSlots[i];
             if (entry.Tile is { } tile)
             {
                 if (ReferenceEquals(tile, _draggedTile))
                     draggedSlotIdx = i;
-                _slotInputsBuffer.Add(new DockSlotInput(tilePitch, IsInteractive: !tile.IsExiting, Presence01: tile.PresenceSpring.Value));
+                _slotInputsBuffer[i] = new DockSlotInput(tilePitch, IsInteractive: !tile.IsExiting, Presence01: tile.PresenceSpring.Value);
             }
             else
             {
-                _slotInputsBuffer.Add(new DockSlotInput(SeparatorWidth, IsInteractive: false, Presence01: 1.0));
+                _slotInputsBuffer[i] = new DockSlotInput(SeparatorWidth, IsInteractive: false, Presence01: 1.0);
             }
         }
 
@@ -1334,7 +1374,8 @@ public sealed class DockWindow : Window, IShellModule
         double mag = dock.EnableHoverMagnification ? dock.MagnificationStrength : 1.0;
 
         return DockPhysicsEngine.ComputeLayout(
-            slots: _slotInputsBuffer,
+            slots: _slotInputsBuffer.AsSpan(0, count),
+            outputSlots: _slotOutputsBuffer.AsSpan(0, count),
             iconSize: _currentIconSize,
             itemSpacing: _currentItemSpacing,
             horizontalPadding: _horizontalPadding,
@@ -1422,7 +1463,7 @@ public sealed class DockWindow : Window, IShellModule
                 needsExitingCleanup = true;
         }
 
-        // 4. Compute analytical wave layout (zero oscillation, symmetric capsule breathing!)
+        // 4. Compute analytical wave layout (zero oscillation, zero heap allocations per frame!)
         double effectiveCursor = (_draggedTile is not null || !_isPointerOverDock && hoverStrength < 0.01)
             ? double.NaN
             : cursorX;
@@ -1460,7 +1501,7 @@ public sealed class DockWindow : Window, IShellModule
             DetachRenderLoop();
     }
 
-    private void UpdateHoverTargets(DockLayoutFrame frame, double hoverStrength)
+    private void UpdateHoverTargets(DockLayoutSummary frame, double hoverStrength)
     {
         var dock = _settingsStore.Current.Dock;
         int newHoverSlot = (_isPointerOverDock && _draggedTile is null && hoverStrength > 0.02)
@@ -1484,16 +1525,16 @@ public sealed class DockWindow : Window, IShellModule
             if (hoveredTile is not null)
             {
                 double targetHaloW = (_currentIconSize + 10) * (1.0 + (hoveredTile.ScaleSpring.Target - 1.0) * 0.45);
-                double haloLeft = _hostCenterX + hoveredTile.CenterXSpring.Value - (targetHaloW / 2.0);
+                double haloCenterX = _hostCenterX + hoveredTile.CenterXSpring.Value;
 
                 if (_hoverHalo.Opacity < 0.05)
                 {
-                    _haloXSpring.SnapTo(haloLeft);
+                    _haloXSpring.SnapTo(haloCenterX);
                     _haloWidthSpring.SnapTo(targetHaloW);
                 }
                 else
                 {
-                    _haloXSpring.SetTarget(haloLeft, SpringConfig.DockGlide);
+                    _haloXSpring.SetTarget(haloCenterX, SpringConfig.DockGlide);
                     _haloWidthSpring.SetTarget(targetHaloW, SpringConfig.DockGlide);
                 }
 
@@ -1513,10 +1554,10 @@ public sealed class DockWindow : Window, IShellModule
         }
         else if (hoveredTile is not null)
         {
-            // Continuously track the hovered tile's displaced center & magnified height smoothly!
+            // Continuously track the hovered tile's displaced center & magnified width smoothly!
             double targetHaloW = (_currentIconSize + 10) * (1.0 + (hoveredTile.ScaleSpring.Value - 1.0) * 0.35);
-            double haloLeft = _hostCenterX + hoveredTile.CenterXSpring.Value - (targetHaloW / 2.0);
-            _haloXSpring.SetTarget(haloLeft, SpringConfig.DockGlide);
+            double haloCenterX = _hostCenterX + hoveredTile.CenterXSpring.Value;
+            _haloXSpring.SetTarget(haloCenterX, SpringConfig.DockGlide);
             _haloWidthSpring.SetTarget(targetHaloW, SpringConfig.DockGlide);
 
             if (dock.ShowTooltips && _isTooltipShown && _activeContextMenu is null)
@@ -1529,25 +1570,30 @@ public sealed class DockWindow : Window, IShellModule
         }
     }
 
-    private bool ApplyFrameToVisuals(DockLayoutFrame frame, double dt, bool snapOnly)
+    private bool ApplyFrameToVisuals(DockLayoutSummary frame, double dt, bool snapOnly)
     {
         bool anyActive = false;
         double nowSec = _clock.Elapsed.TotalSeconds;
         double tilePitch = _currentIconSize + _currentItemSpacing;
         double maxLiveTopLift = 0.0;
 
-        // 1. Capsule width breathes symmetrically with the wave!
+        // 1. Capsule width breathes symmetrically with the wave (epsilon-guarded against no-op layout churn)
         _capsuleWidthSpring.SetTarget(frame.CapsuleWidth, SpringConfig.DockReflow);
         double capsuleW = Math.Max(48.0, StepOrSnap(_capsuleWidthSpring, dt, snapOnly));
         if (!_capsuleWidthSpring.IsSettled) anyActive = true;
 
-        _capsuleChrome.Width = capsuleW;
+        if (Math.Abs(_lastCapsuleWidth - capsuleW) > 0.05)
+        {
+            _lastCapsuleWidth = capsuleW;
+            _capsuleChrome.Width = capsuleW;
+        }
 
         // 2. Position every tile & separator purely via GPU RenderTransforms!
-        for (int i = 0; i < _orderedSlots.Count && i < frame.Slots.Length; i++)
+        int slotCount = Math.Min(_orderedSlots.Count, frame.SlotCount);
+        for (int i = 0; i < slotCount; i++)
         {
             var entry = _orderedSlots[i];
-            var target = frame.Slots[i];
+            var target = _slotOutputsBuffer[i];
 
             if (entry.Tile is { } tile)
             {
@@ -1615,7 +1661,8 @@ public sealed class DockWindow : Window, IShellModule
 
                 tile.SlotTranslate.X = _hostCenterX + curX - (tilePitch / 2.0);
                 tile.SlotTranslate.Y = presenceDropY;
-                tile.Root.Opacity = curPresence;
+                if (Math.Abs(tile.Root.Opacity - curPresence) > 0.002)
+                    tile.Root.Opacity = curPresence;
 
                 double finalScaleX = curScale * curPress * bounceSX * presenceScale;
                 double finalScaleY = curScale * curPress * bounceSY * presenceScale;
@@ -1629,7 +1676,14 @@ public sealed class DockWindow : Window, IShellModule
                 tile.ContactShadowScale.ScaleX = Math.Max(0.65, curScale * (1.0 - liftFactor * 0.2));
 
                 if (!tile.IsLauncher)
-                    tile.IndicatorPrimary.Width = Math.Max(3.0, curIndW);
+                {
+                    double clampedIndW = Math.Max(3.0, curIndW);
+                    if (Math.Abs(tile.LastAppliedIndWidth - clampedIndW) > 0.05)
+                    {
+                        tile.LastAppliedIndWidth = clampedIndW;
+                        tile.IndicatorPrimary.Width = clampedIndW;
+                    }
+                }
 
                 double extraUp = Math.Max(0.0, (_currentIconSize * (curScale - 1.0)) + (-curLift));
                 if (extraUp > maxLiveTopLift)
@@ -1646,17 +1700,27 @@ public sealed class DockWindow : Window, IShellModule
 
         // 3. Keep the unified interaction overlay seamlessly aligned to the live capsule + magnified top!
         double overlayHeight = _capsuleHeight + (_isPointerOverDock ? Math.Ceiling(maxLiveTopLift + 12.0) : 0.0);
-        _interactionOverlay.Width = capsuleW;
-        _interactionOverlay.Height = overlayHeight;
+        if (Math.Abs(_lastOverlayWidth - capsuleW) > 0.05)
+        {
+            _lastOverlayWidth = capsuleW;
+            _interactionOverlay.Width = capsuleW;
+        }
+        if (Math.Abs(_lastOverlayHeight - overlayHeight) > 0.5)
+        {
+            _lastOverlayHeight = overlayHeight;
+            _interactionOverlay.Height = overlayHeight;
+        }
         _overlayTranslate.X = _hostCenterX - (capsuleW / 2.0);
 
-        // 4. Step hover halo
-        double haloX = StepOrSnap(_haloXSpring, dt, snapOnly);
+        // 4. Step hover halo purely via GPU ScaleTransform + TranslateTransform (zero layout pass!)
+        double haloCenterX = StepOrSnap(_haloXSpring, dt, snapOnly);
         double haloW = Math.Max(24.0, StepOrSnap(_haloWidthSpring, dt, snapOnly));
         double haloOp = Math.Clamp(StepOrSnap(_haloOpacitySpring, dt, snapOnly), 0.0, 1.0);
-        _haloTranslate.X = haloX;
-        _hoverHalo.Width = haloW;
-        _hoverHalo.Opacity = haloOp;
+        double baseW = Math.Max(24.0, _hoverHaloBaseWidth);
+        _haloTranslate.X = haloCenterX - (baseW / 2.0);
+        _haloScale.ScaleX = haloW / baseW;
+        if (Math.Abs(_hoverHalo.Opacity - haloOp) > 0.002)
+            _hoverHalo.Opacity = haloOp;
         if (!_haloXSpring.IsSettled || !_haloWidthSpring.IsSettled || !_haloOpacitySpring.IsSettled)
             anyActive = true;
 
@@ -1669,7 +1733,8 @@ public sealed class DockWindow : Window, IShellModule
         double tipScale = 0.93 + (0.07 * tipOp);
         _tooltipScale.ScaleX = tipScale;
         _tooltipScale.ScaleY = tipScale;
-        _tooltipRoot.Opacity = tipOp;
+        if (Math.Abs(_tooltipRoot.Opacity - tipOp) > 0.002)
+            _tooltipRoot.Opacity = tipOp;
         if (!_tooltipXSpring.IsSettled || !_tooltipYSpring.IsSettled || !_tooltipOpacitySpring.IsSettled)
             anyActive = true;
 
@@ -1928,10 +1993,13 @@ public sealed class DockWindow : Window, IShellModule
         return tile;
     }
 
+    private const int DockIconDecodePx = 128;
+
     private void LoadTileIconAsync(DockTileVisual tile, DockAppInfo app, int iconSize)
     {
-        string cacheKey = GetIconCacheKey(app);
-        if (_iconCache.TryGetValue(cacheKey, out var cached) && cached is not null)
+        nint primaryHwnd = app.WindowHandles.Count > 0 ? app.WindowHandles[0] : 0;
+        string exePath = app.ExecutablePath;
+        if (_iconCache.TryGet(exePath, primaryHwnd, DockIconDecodePx, out var cached) && cached is not null)
         {
             tile.SetIconImage(cached, iconSize);
             return;
@@ -1940,28 +2008,12 @@ public sealed class DockWindow : Window, IShellModule
         if (tile.IconSlot.Children.Count == 0)
             tile.IconSlot.Children.Add(MakeFallbackGlyph(app.Name, iconSize));
 
-        nint primaryHwnd = app.WindowHandles.Count > 0 ? app.WindowHandles[0] : 0;
-        string exePath = app.ExecutablePath;
         long gen = Interlocked.Increment(ref _iconLoadGeneration);
 
-        _ = Task.Run(() =>
+        _ = _iconCache.GetOrLoadAsync(exePath, primaryHwnd, DockIconDecodePx).ContinueWith(t =>
         {
-            BitmapSource? bmp = null;
-            try
-            {
-                byte[]? png = _iconProvider.GetAppIconPng(exePath, primaryHwnd);
-                if (png is { Length: > 0 })
-                    bmp = BitmapHelper.FromBytes(png, decodePixelWidth: 192);
-            }
-            catch { }
-
-            if (bmp is null) return;
-
-            if (_iconCache.Count >= 160)
-                _iconCache.Clear();
-            _iconCache[cacheKey] = bmp;
-
-            if (_disposed) return;
+            var bmp = t.Status == TaskStatus.RanToCompletion ? t.Result : null;
+            if (bmp is null || _disposed) return;
 
             _ = Dispatcher.BeginInvoke(() =>
             {
@@ -1969,15 +2021,7 @@ public sealed class DockWindow : Window, IShellModule
                 _ = gen;
                 tile.SetIconImage(bmp, _currentIconSize);
             });
-        });
-    }
-
-    private static string GetIconCacheKey(DockAppInfo app)
-    {
-        nint primaryHwnd = app.WindowHandles.Count > 0 ? app.WindowHandles[0] : 0;
-        return !string.IsNullOrWhiteSpace(app.ExecutablePath)
-            ? app.ExecutablePath
-            : $"hwnd:{primaryHwnd}";
+        }, TaskScheduler.Default);
     }
 
     private static Border MakeFallbackGlyph(string name, int iconSize)
@@ -2008,6 +2052,12 @@ public sealed class DockWindow : Window, IShellModule
     {
         if (tile.IsLauncher) return;
 
+        bool multi = showIndicators && app.IsRunning && app.WindowHandles.Count > 1;
+        var nextState = (showIndicators, app.IsRunning, app.IsFocused, app.IsRunningOnOtherWorkspace, multi);
+        if (tile.LastIndicatorState == nextState)
+            return;
+        tile.LastIndicatorState = nextState;
+
         if (!showIndicators)
         {
             tile.IndicatorPrimary.Opacity = 0;
@@ -2031,7 +2081,6 @@ public sealed class DockWindow : Window, IShellModule
             tile.IndicatorPrimary.SetResourceReference(Border.BackgroundProperty, app.IsFocused ? "AccentBrush" : "TextSecondaryBrush");
         }
 
-        bool multi = app.IsRunning && app.WindowHandles.Count > 1;
         tile.IndicatorSecondary.Visibility = multi ? Visibility.Visible : Visibility.Collapsed;
         if (multi)
             tile.IndicatorSecondary.SetResourceReference(Border.BackgroundProperty, app.IsFocused ? "AccentBrush" : "TextMutedBrush");
@@ -2040,6 +2089,7 @@ public sealed class DockWindow : Window, IShellModule
         {
             tile.IndicatorWidthSpring.SnapTo(targetW);
             tile.IndicatorPrimary.Width = targetW;
+            tile.LastAppliedIndWidth = targetW;
         }
         else
         {
@@ -2153,15 +2203,15 @@ public sealed class DockWindow : Window, IShellModule
             return;
         }
 
-        // Never hide while interacting, dragging, or showing context menu
+        // Never hide while interacting, dragging, or showing context menu — pause timer until interaction ends
         if (_isPointerOverDock || _draggedTile is not null || _activeContextMenu is not null)
         {
             UpdateDockSlide(show: true);
-            SetDodgeTimerFast(true);
+            SyncDodgeTimerState();
             return;
         }
 
-        var mon = WindowEffectsBridge.Current?.GetPrimaryMonitor();
+        var mon = _cachedPrimaryMonitor ??= WindowEffectsBridge.Current?.GetPrimaryMonitor();
         double dpiScale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
         double monLeftPx = mon is not null ? mon.BoundsPx.Left : 0;
         double monWidthPx = mon is not null ? mon.BoundsPx.Width : SystemParameters.PrimaryScreenWidth * dpiScale;
@@ -2175,8 +2225,8 @@ public sealed class DockWindow : Window, IShellModule
         bool hasCursor = _runningApps.TryGetCursorPositionPx(out int curX, out int curY);
         double distFromBottomPx = hasCursor ? (monBottomPx - curY) : 9999;
 
-        // Adaptive polling: ultra-responsive 28ms near bottom edge, gentle 130ms far away
-        SetDodgeTimerFast(distFromBottomPx < 140 * dpiScale || _isDodgedHidden && distFromBottomPx < 90 * dpiScale);
+        // Adaptive polling: responsive 32ms near bottom edge, gentle 220ms far away
+        SetDodgeTimerFast(distFromBottomPx < 140 * dpiScale || (_isDodgedHidden && distFromBottomPx < 90 * dpiScale));
 
         long nowMs = Environment.TickCount64;
         if (_isDodgedHidden)
@@ -2230,7 +2280,7 @@ public sealed class DockWindow : Window, IShellModule
 
     private void SetDodgeTimerFast(bool fast)
     {
-        var desired = TimeSpan.FromMilliseconds(fast ? 28 : 130);
+        var desired = TimeSpan.FromMilliseconds(fast ? 32 : 220);
         if (_dodgeTimer.Interval != desired)
             _dodgeTimer.Interval = desired;
     }
@@ -2273,6 +2323,7 @@ public sealed class DockWindow : Window, IShellModule
     public void RepositionCentered()
     {
         var mon = WindowEffectsBridge.Current?.GetPrimaryMonitor();
+        _cachedPrimaryMonitor = mon;
         double scale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
         double screenLeft = mon is not null ? mon.BoundsPx.Left / scale : 0;
         double screenWidth = mon is not null ? mon.BoundsPx.Width / scale : SystemParameters.PrimaryScreenWidth;
@@ -2392,6 +2443,8 @@ public sealed class DockWindow : Window, IShellModule
         public bool HasResolvedIcon { get; private set; }
         public double LastRestCenterX { get; set; }
         public double CachedTooltipWidth { get; set; } = 72.0;
+        public double LastAppliedIndWidth { get; set; }
+        public (bool Show, bool IsRunning, bool IsFocused, bool IsOtherWs, bool Multi)? LastIndicatorState { get; set; }
 
         // Launch bounce state
         public bool IsBouncing { get; set; }
@@ -2430,6 +2483,7 @@ public sealed class DockWindow : Window, IShellModule
             Label = label;
             Badge = badge;
             IsLauncher = isLauncher;
+            LastAppliedIndWidth = initialIndWidth;
             IndicatorWidthSpring = new DampedSpring(initialIndWidth, SpringConfig.SelectionGlide);
         }
 

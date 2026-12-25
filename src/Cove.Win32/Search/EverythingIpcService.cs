@@ -17,12 +17,14 @@ public sealed class EverythingIpcService : IEverythingSearchService
     private const uint EVERYTHING_IPC_FOLDER = 0x00000001;
     private const uint SMTO_ABORTIFHUNG = 0x0002;
     private const uint ReplyTagMask = 0x56450000; // 'VE' + 16-bit sequence
+    private const uint WM_DESTROY = 0x0002;
 
     private static readonly nint HWND_MESSAGE = new(-3);
 
     private readonly IShellLogger _logger;
     private readonly SemaphoreSlim _queryGate = new(1, 1);
-    private readonly ManualResetEventSlim _windowReady = new(false);
+    private readonly TaskCompletionSource<nint> _windowReadyTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _lifecycleSync = new();
     private readonly object _pendingSync = new();
 
     private Thread? _msgThread;
@@ -31,14 +33,14 @@ public sealed class EverythingIpcService : IEverythingSearchService
     private WndProcDelegate? _wndProc;
     private PendingReply? _pending;
     private int _querySeq;
-    private bool _disposed;
+    private bool _threadStarted;
+    private volatile bool _disposed;
 
     public bool IsAvailable => FindEverythingWindow() != 0;
 
     public EverythingIpcService(IShellLogger logger)
     {
         _logger = logger;
-        StartMessageLoop();
     }
 
     private static nint FindEverythingWindow()
@@ -59,11 +61,16 @@ public sealed class EverythingIpcService : IEverythingSearchService
         if (everythingHwnd == 0)
             return Array.Empty<EverythingFileHit>();
 
+        EnsureMessageLoopStarted();
+
+        nint replyHwnd;
         try
         {
-            if (!_windowReady.Wait(300, ct) || _listenerHwnd == 0)
+            replyHwnd = await _windowReadyTcs.Task.WaitAsync(TimeSpan.FromMilliseconds(300), ct).ConfigureAwait(false);
+            if (replyHwnd == 0 || _disposed)
                 return Array.Empty<EverythingFileHit>();
         }
+        catch (TimeoutException) { return Array.Empty<EverythingFileHit>(); }
         catch (OperationCanceledException) { return Array.Empty<EverythingFileHit>(); }
         catch (ObjectDisposedException) { return Array.Empty<EverythingFileHit>(); }
 
@@ -72,7 +79,7 @@ public sealed class EverythingIpcService : IEverythingSearchService
         {
             // Never wait indefinitely if a prior query is draining
             acquired = await _queryGate.WaitAsync(160, ct).ConfigureAwait(false);
-            if (!acquired || ct.IsCancellationRequested)
+            if (!acquired || _disposed || ct.IsCancellationRequested)
                 return Array.Empty<EverythingFileHit>();
 
             uint seqTag = ReplyTagMask | (uint)(Interlocked.Increment(ref _querySeq) & 0xFFFF);
@@ -81,20 +88,14 @@ public sealed class EverythingIpcService : IEverythingSearchService
             lock (_pendingSync)
                 _pending = new PendingReply(seqTag, tcs);
 
-            using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
-
-            bool sent = SendQueryW(everythingHwnd, _listenerHwnd, seqTag, query.Trim(), (uint)Math.Clamp(maxResults, 1, 50));
+            bool sent = SendQueryW(everythingHwnd, replyHwnd, seqTag, query.Trim(), (uint)Math.Clamp(maxResults, 1, 50));
             if (!sent)
                 return Array.Empty<EverythingFileHit>();
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(260);
-
-            var delayTask = Task.Delay(Timeout.Infinite, timeoutCts.Token);
-            var completed = await Task.WhenAny(tcs.Task, delayTask).ConfigureAwait(false);
-            if (completed == tcs.Task && tcs.Task.IsCompletedSuccessfully)
-                return tcs.Task.Result;
-
+            return await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(260), ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
             return Array.Empty<EverythingFileHit>();
         }
         catch (OperationCanceledException)
@@ -116,7 +117,7 @@ public sealed class EverythingIpcService : IEverythingSearchService
             {
                 lock (_pendingSync)
                     _pending = null;
-                _queryGate.Release();
+                try { _queryGate.Release(); } catch (ObjectDisposedException) { }
             }
         }
     }
@@ -161,14 +162,21 @@ public sealed class EverythingIpcService : IEverythingSearchService
         }
     }
 
-    private void StartMessageLoop()
+    private void EnsureMessageLoopStarted()
     {
-        _msgThread = new Thread(MessageLoopMain)
+        if (_threadStarted || _disposed) return;
+
+        lock (_lifecycleSync)
         {
-            Name = "Cove.EverythingIpc",
-            IsBackground = true
-        };
-        _msgThread.Start();
+            if (_threadStarted || _disposed) return;
+            _threadStarted = true;
+            _msgThread = new Thread(MessageLoopMain)
+            {
+                Name = "Cove.EverythingIpc",
+                IsBackground = true
+            };
+            _msgThread.Start();
+        }
     }
 
     private void MessageLoopMain()
@@ -176,34 +184,61 @@ public sealed class EverythingIpcService : IEverythingSearchService
         _msgThreadId = Win32Interop.GetCurrentThreadId();
         _wndProc = ListenerWndProc;
 
+        nint hInstance = Win32Interop.GetModuleHandle(null);
         string className = $"CoveEverythingIpc_{Environment.ProcessId}_{Guid.NewGuid():N}";
         var wc = new WNDCLASSEX
         {
             cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
             lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
-            hInstance = Win32Interop.GetModuleHandle(null),
+            hInstance = hInstance,
             lpszClassName = className
         };
 
-        RegisterClassEx(ref wc);
-        _listenerHwnd = CreateWindowEx(0, className, "", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, wc.hInstance, 0);
-        _windowReady.Set();
-
-        if (_listenerHwnd == 0)
-            return;
-
-        while (Win32Interop.GetMessage(out var msg, 0, 0, 0) > 0)
+        ushort atom = RegisterClassEx(ref wc);
+        try
         {
-            Win32Interop.TranslateMessage(ref msg);
-            Win32Interop.DispatchMessage(ref msg);
-        }
+            _listenerHwnd = atom != 0
+                ? CreateWindowEx(0, className, "", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, hInstance, 0)
+                : 0;
+            _windowReadyTcs.TrySetResult(_listenerHwnd);
 
-        DestroyWindow(_listenerHwnd);
-        _listenerHwnd = 0;
+            if (_listenerHwnd == 0)
+                return;
+
+            while (Win32Interop.GetMessage(out var msg, 0, 0, 0) > 0)
+            {
+                Win32Interop.TranslateMessage(ref msg);
+                Win32Interop.DispatchMessage(ref msg);
+            }
+        }
+        finally
+        {
+            _windowReadyTcs.TrySetResult(0);
+            if (_listenerHwnd != 0)
+            {
+                DestroyWindow(_listenerHwnd);
+                _listenerHwnd = 0;
+            }
+            if (atom != 0)
+                UnregisterClass(className, hInstance);
+        }
     }
 
     private nint ListenerWndProc(nint hwnd, uint msg, nint wParam, nint lParam)
     {
+        if (msg == Win32Interop.WM_CLOSE)
+        {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+
+        if (msg == WM_DESTROY)
+        {
+            _listenerHwnd = 0;
+            PostQuitMessage(0);
+            return 0;
+        }
+
         if (msg == Win32Interop.WM_COPYDATA && lParam != 0)
         {
             try
@@ -274,13 +309,23 @@ public sealed class EverythingIpcService : IEverythingSearchService
     {
         if (_disposed) return;
         _disposed = true;
-        if (_msgThreadId != 0)
+
+        _windowReadyTcs.TrySetResult(0);
+        lock (_pendingSync)
         {
-            Win32Interop.PostThreadMessage(_msgThreadId, Win32Interop.WM_QUIT, 0, 0);
-            _msgThread?.Join(300);
+            _pending?.Tcs.TrySetCanceled();
+            _pending = null;
         }
+
+        nint hwnd = _listenerHwnd;
+        uint tid = _msgThreadId;
+        if (hwnd != 0)
+            Win32Interop.PostMessage(hwnd, Win32Interop.WM_CLOSE, 0, 0);
+        else if (tid != 0)
+            Win32Interop.PostThreadMessage(tid, Win32Interop.WM_QUIT, 0, 0);
+
+        _msgThread?.Join(300);
         _queryGate.Dispose();
-        _windowReady.Dispose();
     }
 
     private sealed record PendingReply(uint Tag, TaskCompletionSource<IReadOnlyList<EverythingFileHit>> Tcs);
@@ -308,12 +353,18 @@ public sealed class EverythingIpcService : IEverythingSearchService
     private static extern ushort RegisterClassEx(ref WNDCLASSEX lpwcx);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool UnregisterClass(string lpClassName, nint hInstance);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint CreateWindowEx(
         int dwExStyle, string lpClassName, string lpWindowName, int dwStyle,
         int x, int y, int nWidth, int nHeight, nint hWndParent, nint hMenu, nint hInstance, nint lpParam);
 
     [DllImport("user32.dll")]
     private static extern bool DestroyWindow(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern void PostQuitMessage(int nExitCode);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern nint DefWindowProc(nint hWnd, uint uMsg, nint wParam, nint lParam);

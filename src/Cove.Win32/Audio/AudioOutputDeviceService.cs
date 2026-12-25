@@ -54,9 +54,10 @@ public sealed class AudioOutputDeviceService : IAudioOutputDeviceService
     {
         if (string.IsNullOrWhiteSpace(deviceId)) return false;
 
+        IPolicyConfig? policy = null;
         try
         {
-            var policy = (IPolicyConfig)new CPolicyConfigClient();
+            policy = (IPolicyConfig)new CPolicyConfigClient();
             policy.SetDefaultEndpoint(deviceId, ERole.EConsole);
             policy.SetDefaultEndpoint(deviceId, ERole.EMultimedia);
             policy.SetDefaultEndpoint(deviceId, ERole.ECommunications);
@@ -66,6 +67,11 @@ public sealed class AudioOutputDeviceService : IAudioOutputDeviceService
         {
             _logger.Warn(nameof(AudioOutputDeviceService), $"Failed switching audio output: {ex.Message}");
             return false;
+        }
+        finally
+        {
+            if (policy is not null && Marshal.IsComObject(policy))
+                Marshal.ReleaseComObject(policy);
         }
     }
 

@@ -5,6 +5,8 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
+using Microsoft.Win32;
+using Cove.Core.Clock;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
 using Cove.DesignSystem.Controls;
@@ -20,6 +22,23 @@ namespace Cove.App;
 public sealed class SecondaryTopBarWindow : Window
 {
     private const double IslandShadowAllowance = 8;
+
+    private static readonly DropShadowEffect IslandShadowLight = CreateFrozenShadow(0.14);
+    private static readonly DropShadowEffect IslandShadowDark = CreateFrozenShadow(0.28);
+
+    private static DropShadowEffect CreateFrozenShadow(double opacity)
+    {
+        var fx = new DropShadowEffect
+        {
+            Color = Colors.Black,
+            Direction = 270,
+            ShadowDepth = 2,
+            BlurRadius = 10,
+            Opacity = opacity
+        };
+        fx.Freeze();
+        return fx;
+    }
 
     private readonly DisplayMonitorInfo _monitor;
     private readonly ISettingsStore _settingsStore;
@@ -45,8 +64,12 @@ public sealed class SecondaryTopBarWindow : Window
     private readonly TextBlock _wsLabel;
     private readonly TextBlock _clockLabel;
     private readonly DispatcherTimer _clockTimer;
+    private readonly EventHandler _timeChangedHandler;
 
     private string _lastBlurKey = string.Empty;
+    private string _lastAppliedSignature = string.Empty;
+    private string _lastClockText = string.Empty;
+    private int _applyScheduled;
     private bool _isClosed;
 
     public string MonitorKey { get; }
@@ -143,8 +166,6 @@ public sealed class SecondaryTopBarWindow : Window
         _rootGrid.Children.Add(_bottomSpecularLine);
         Content = _rootGrid;
 
-        ApplySettings(forceBlurUpdate: false);
-
         SourceInitialized += (_, _) =>
         {
             nint hwnd = new WindowInteropHelper(this).Handle;
@@ -154,16 +175,28 @@ public sealed class SecondaryTopBarWindow : Window
 
         _workspaces.WorkspaceChanged += OnWorkspaceChanged;
         AdaptiveThemeManager.ThemeApplied += OnThemeApplied;
+        _timeChangedHandler = (_, _) =>
+        {
+            if (!_isClosed)
+                Dispatcher.BeginInvoke(UpdateClock);
+        };
+        SystemEvents.TimeChanged += _timeChangedHandler;
+
         _clockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _clockTimer.Tick += (_, _) => UpdateClock();
         UpdateClock();
-        _clockTimer.Start();
     }
 
     private void OnThemeApplied(object? sender, EventArgs e)
     {
         if (_isClosed) return;
-        Dispatcher.BeginInvoke(() => ApplySettings(forceBlurUpdate: false));
+        if (Interlocked.Exchange(ref _applyScheduled, 1) != 0)
+            return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref _applyScheduled, 0);
+            ApplySettings(forceBlurUpdate: false);
+        });
     }
 
     public void ApplySettings(bool forceBlurUpdate = false)
@@ -174,6 +207,11 @@ public sealed class SecondaryTopBarWindow : Window
         bool isIslands = bar.Style == TopBarVisualStyle.FloatingIslands;
         bool isBare = bar.Style == TopBarVisualStyle.BareTransparent;
         bool isLight = AdaptiveThemeManager.IsCurrentlyLight;
+
+        string sig = $"{bar.Style}|{bar.HeightPx}|{bar.TopMarginPx}|{bar.HorizontalPaddingPx}|{bar.IslandCornerRadiusPx}|{bar.ClockFormat}|{isLight}";
+        if (!forceBlurUpdate && string.Equals(sig, _lastAppliedSignature, StringComparison.Ordinal))
+            return;
+        _lastAppliedSignature = sig;
 
         double topMargin = isIslands ? Math.Clamp(bar.TopMarginPx, 2, 12) : 0;
         double edgePad = Math.Clamp(bar.HorizontalPaddingPx, 2, 24);
@@ -257,14 +295,7 @@ public sealed class SecondaryTopBarWindow : Window
         {
             IsHitTestVisible = false,
             CacheMode = new BitmapCache(),
-            Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                Direction = 270,
-                ShadowDepth = 2,
-                BlurRadius = 10,
-                Opacity = 0.20
-            }
+            Effect = IslandShadowDark
         };
         shadowLayer.SetResourceReference(Border.BackgroundProperty, "GlassCapsuleFill");
 
@@ -327,8 +358,7 @@ public sealed class SecondaryTopBarWindow : Window
             var cr = new CornerRadius(cornerRadius);
             shadowLayer.CornerRadius = cr;
             shadowLayer.Visibility = Visibility.Visible;
-            if (shadowLayer.Effect is DropShadowEffect fx)
-                fx.Opacity = isLight ? 0.14 : 0.28;
+            shadowLayer.Effect = isLight ? IslandShadowLight : IslandShadowDark;
 
             glassLayer.Visibility = Visibility.Collapsed;
             grainLayer.CornerRadius = cr;
@@ -358,17 +388,32 @@ public sealed class SecondaryTopBarWindow : Window
 
     private void UpdateClock()
     {
+        if (_isClosed) return;
+        var now = DateTime.Now;
         string fmt = string.IsNullOrWhiteSpace(_settingsStore.Current.TopBar.ClockFormat)
             ? "ddd, HH:mm"
             : _settingsStore.Current.TopBar.ClockFormat;
-        try { _clockLabel.Text = DateTime.Now.ToString(fmt); }
-        catch { _clockLabel.Text = DateTime.Now.ToString("ddd, HH:mm"); }
+
+        string formatted;
+        try { formatted = now.ToString(fmt); }
+        catch { formatted = now.ToString("ddd, HH:mm"); }
+
+        if (!string.Equals(formatted, _lastClockText, StringComparison.Ordinal))
+        {
+            _lastClockText = formatted;
+            _clockLabel.Text = formatted;
+        }
+
+        _clockTimer.Stop();
+        _clockTimer.Interval = ClockScheduleHelper.ComputeNextTickDelay(now, fmt);
+        _clockTimer.Start();
     }
 
     protected override void OnClosed(EventArgs e)
     {
         _isClosed = true;
         _clockTimer.Stop();
+        SystemEvents.TimeChanged -= _timeChangedHandler;
         _workspaces.WorkspaceChanged -= OnWorkspaceChanged;
         AdaptiveThemeManager.ThemeApplied -= OnThemeApplied;
         base.OnClosed(e);

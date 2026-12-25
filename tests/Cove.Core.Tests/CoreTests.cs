@@ -1,4 +1,5 @@
 using Cove.Core.Clipboard;
+using Cove.Core.Clock;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
 using Cove.Core.Dock;
@@ -653,5 +654,267 @@ public sealed class DockPhysicsEngineTests
         Assert.Equal(0, DockPhysicsEngine.ComputeReorderIndex(-120.0, centers, 2));
         Assert.Equal(1, DockPhysicsEngine.ComputeReorderIndex(-40.0, centers, 2));
         Assert.Equal(4, DockPhysicsEngine.ComputeReorderIndex(85.0, centers, 1));
+    }
+}
+
+public sealed class Part1OptimizationTests
+{
+    [Fact]
+    public void FocusTimerEngine_RaisesStateChangedOnAllLifecycleTransitions()
+    {
+        var timer = new FocusTimerEngine();
+        timer.SetPreset(focusMinutes: 1, breakMinutes: 1);
+
+        int stateEvents = 0;
+        timer.StateChanged += (_, _) => stateEvents++;
+
+        timer.StartFocus();
+        Assert.True(timer.IsRunning);
+        Assert.Equal(1, stateEvents);
+
+        timer.TogglePause();
+        Assert.False(timer.IsRunning);
+        Assert.Equal(2, stateEvents);
+
+        timer.TogglePause();
+        Assert.True(timer.IsRunning);
+        Assert.Equal(3, stateEvents);
+
+        // Complete the focus phase via ticks; intermediate ticks must not fire StateChanged
+        timer.Tick(TimeSpan.FromSeconds(30));
+        Assert.Equal(3, stateEvents);
+        timer.Tick(TimeSpan.FromSeconds(30));
+        Assert.False(timer.IsRunning);
+        Assert.Equal(4, stateEvents);
+
+        timer.StartBreak();
+        Assert.True(timer.IsRunning);
+        Assert.Equal(5, stateEvents);
+
+        timer.Reset();
+        Assert.False(timer.IsRunning);
+        Assert.Equal(6, stateEvents);
+    }
+
+    [Fact]
+    public void JsonSettingsStore_NotifyPreviewDoesNotTouchDiskUntilPersistCurrent()
+    {
+        string tempFile = Path.Combine(Path.GetTempPath(), $"cove-preview-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var store = new JsonSettingsStore(tempFile);
+            string initialJson = File.ReadAllText(tempFile);
+            int events = 0;
+            store.SettingsChanged += (_, _) => events++;
+
+            var cur = store.Current;
+            cur.TopBar.HeightPx = 42;
+            store.NotifyPreview(cur);
+
+            Assert.Equal(1, events);
+            Assert.Equal(42, store.Current.TopBar.HeightPx);
+            Assert.Equal(initialJson, File.ReadAllText(tempFile));
+
+            store.PersistCurrent();
+            Assert.Equal(1, events); // PersistCurrent does not re-broadcast SettingsChanged
+
+            using var reloaded = new JsonSettingsStore(tempFile);
+            Assert.Equal(42, reloaded.Current.TopBar.HeightPx);
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public void ClockScheduleHelper_FormatDisplaysSeconds_HandlesStandardCustomAndEscapedLiterals()
+    {
+        // Null / empty / minute-only formats
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds(null));
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds(""));
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds("t"));
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds("d"));
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds("f"));
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds("g"));
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds("ddd MMM d  h:mm tt"));
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds("HH:mm"));
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds("HH:mm 'sec' \"fff\""));
+        Assert.False(ClockScheduleHelper.FormatDisplaysSeconds(@"HH:mm \s \f"));
+
+        // Standard & custom formats showing seconds or sub-seconds
+        Assert.True(ClockScheduleHelper.FormatDisplaysSeconds("T"));
+        Assert.True(ClockScheduleHelper.FormatDisplaysSeconds("G"));
+        Assert.True(ClockScheduleHelper.FormatDisplaysSeconds("F"));
+        Assert.True(ClockScheduleHelper.FormatDisplaysSeconds("O"));
+        Assert.True(ClockScheduleHelper.FormatDisplaysSeconds("s"));
+        Assert.True(ClockScheduleHelper.FormatDisplaysSeconds("HH:mm:ss"));
+        Assert.True(ClockScheduleHelper.FormatDisplaysSeconds("h:mm:s tt"));
+        Assert.True(ClockScheduleHelper.FormatDisplaysSeconds("HH:mm:ss.fff"));
+        Assert.True(ClockScheduleHelper.FormatDisplaysSeconds("HH:mm.FF"));
+    }
+
+    [Fact]
+    public void ClockScheduleHelper_ComputeNextTickDelay_AlignsToMinuteOrSecondBoundary()
+    {
+        var t = new DateTime(2026, 12, 25, 12, 34, 15, 200);
+
+        // Minute-aligned: 45s - 200ms + 40ms = 44,840ms
+        TimeSpan minDelay = ClockScheduleHelper.ComputeNextTickDelay(t, "ddd MMM d  h:mm tt");
+        Assert.Equal(TimeSpan.FromMilliseconds(44_840), minDelay);
+
+        // Near minute boundary clamps to >= 250ms
+        var nearMin = new DateTime(2026, 12, 25, 12, 34, 59, 950);
+        Assert.Equal(TimeSpan.FromMilliseconds(250), ClockScheduleHelper.ComputeNextTickDelay(nearMin, "HH:mm"));
+
+        // Second-aligned: 1000ms - 200ms + 25ms = 825ms
+        TimeSpan secDelay = ClockScheduleHelper.ComputeNextTickDelay(t, "HH:mm:ss");
+        Assert.Equal(TimeSpan.FromMilliseconds(825), secDelay);
+
+        // Near second boundary clamps to >= 150ms
+        var nearSec = new DateTime(2026, 12, 25, 12, 34, 15, 950);
+        Assert.Equal(TimeSpan.FromMilliseconds(150), ClockScheduleHelper.ComputeNextTickDelay(nearSec, "HH:mm:ss"));
+    }
+}
+
+public sealed class Part3OptimizationTests
+{
+    [Fact]
+    public void DockPhysicsEngine_SpanComputeLayout_MatchesListOverloadAcrossStates()
+    {
+        // 1. Empty slots
+        var emptyList = DockPhysicsEngine.ComputeLayout(Array.Empty<DockSlotInput>(), 38, 8, 12, double.NaN, 0.0, 1.45);
+        var emptySpan = DockPhysicsEngine.ComputeLayout(ReadOnlySpan<DockSlotInput>.Empty, Span<DockSlotLayout>.Empty, 38, 8, 12, double.NaN, 0.0, 1.45);
+        Assert.Equal(emptyList.CapsuleWidth, emptySpan.CapsuleWidth, precision: 6);
+        Assert.Equal(emptyList.HoveredSlotIndex, emptySpan.HoveredSlotIndex);
+        Assert.Equal(0, emptySpan.SlotCount);
+
+        // 2. Mixed interactive, separator, exiting, hovered & dragged slots
+        var inputs = new DockSlotInput[]
+        {
+            new(46, true, 1.0),
+            new(46, true, 1.0),
+            new(15, false, 1.0),
+            new(46, true, 0.6),
+            new(46, true, 1.0),
+            new(46, false, 0.2)
+        };
+        var outputs = new DockSlotLayout[inputs.Length];
+
+        var listFrame = DockPhysicsEngine.ComputeLayout(
+            inputs, iconSize: 40, itemSpacing: 8, horizontalPadding: 14,
+            cursorXFromCenter: 18.5, hoverStrength01: 0.85, magnificationStrength: 1.42, draggedSlotIndex: 1);
+        var spanSummary = DockPhysicsEngine.ComputeLayout(
+            inputs.AsSpan(), outputs.AsSpan(), iconSize: 40, itemSpacing: 8, horizontalPadding: 14,
+            cursorXFromCenter: 18.5, hoverStrength01: 0.85, magnificationStrength: 1.42, draggedSlotIndex: 1);
+
+        Assert.Equal(listFrame.RestingTotalWidth, spanSummary.RestingTotalWidth, precision: 6);
+        Assert.Equal(listFrame.ExpandedTotalWidth, spanSummary.ExpandedTotalWidth, precision: 6);
+        Assert.Equal(listFrame.CapsuleLeft, spanSummary.CapsuleLeft, precision: 6);
+        Assert.Equal(listFrame.CapsuleWidth, spanSummary.CapsuleWidth, precision: 6);
+        Assert.Equal(listFrame.HoveredSlotIndex, spanSummary.HoveredSlotIndex);
+        Assert.Equal(listFrame.Slots.Length, spanSummary.SlotCount);
+
+        for (int i = 0; i < inputs.Length; i++)
+        {
+            Assert.Equal(listFrame.Slots[i].RestCenterX, outputs[i].RestCenterX, precision: 6);
+            Assert.Equal(listFrame.Slots[i].CenterX, outputs[i].CenterX, precision: 6);
+            Assert.Equal(listFrame.Slots[i].Scale, outputs[i].Scale, precision: 6);
+            Assert.Equal(listFrame.Slots[i].LiftY, outputs[i].LiftY, precision: 6);
+            Assert.Equal(listFrame.Slots[i].EffectiveWidth, outputs[i].EffectiveWidth, precision: 6);
+        }
+
+        // 3. Large dock (>64 slots) exercises heap fallback beyond stackalloc[64]
+        var largeInputs = new DockSlotInput[72];
+        for (int i = 0; i < largeInputs.Length; i++)
+            largeInputs[i] = new DockSlotInput(44, IsInteractive: i % 10 != 5, Presence01: 1.0);
+        var largeOut = new DockSlotLayout[largeInputs.Length];
+
+        var largeList = DockPhysicsEngine.ComputeLayout(largeInputs, 36, 8, 12, 0.0, 1.0, 1.35);
+        var largeSpan = DockPhysicsEngine.ComputeLayout(largeInputs.AsSpan(), largeOut.AsSpan(), 36, 8, 12, 0.0, 1.0, 1.35);
+        Assert.Equal(largeList.CapsuleWidth, largeSpan.CapsuleWidth, precision: 6);
+        Assert.Equal(largeList.HoveredSlotIndex, largeSpan.HoveredSlotIndex);
+        Assert.Equal(72, largeSpan.SlotCount);
+        for (int i = 0; i < largeInputs.Length; i++)
+            Assert.Equal(largeList.Slots[i].CenterX, largeOut[i].CenterX, precision: 6);
+    }
+
+    [Fact]
+    public void DockPhysicsEngine_ComputeReorderIndex_SpanArrayAndListParity()
+    {
+        double[] centers = [-100.0, -50.0, 0.0, 50.0, 100.0];
+        IReadOnlyList<double> listView = centers;
+
+        double[] probes = [-180.0, -76.0, -24.0, 12.0, 60.0, 220.0];
+        foreach (double x in probes)
+        {
+            int fromList = DockPhysicsEngine.ComputeReorderIndex(x, listView, 2);
+            int fromArray = DockPhysicsEngine.ComputeReorderIndex(x, centers, 2);
+            int fromSpan = DockPhysicsEngine.ComputeReorderIndex(x, centers.AsSpan(), 2);
+            Assert.Equal(fromList, fromArray);
+            Assert.Equal(fromList, fromSpan);
+        }
+
+        Assert.Equal(0, DockPhysicsEngine.ComputeReorderIndex(50.0, ReadOnlySpan<double>.Empty, 3));
+        Assert.Equal(0, DockPhysicsEngine.ComputeReorderIndex(50.0, new[] { 0.0 }.AsSpan(), 0));
+    }
+
+    [Fact]
+    public void FuzzyMatcher_AcronymSubsequenceAndMultiToken_MaintainPrecisionAndBounds()
+    {
+        // Acronym hits & rejections
+        var vsc = FuzzyMatcher.Match("vsc", "Visual Studio Code");
+        Assert.True(vsc.IsMatch);
+        Assert.Equal(new[] { 0, 7, 14 }, vsc.MatchedIndices);
+
+        var wt = FuzzyMatcher.Match("wt", "Windows Terminal");
+        Assert.True(wt.IsMatch);
+        Assert.Equal(new[] { 0, 8 }, wt.MatchedIndices);
+
+        // 4-char acronym allows at most 1 skipped word
+        var fourSkip = FuzzyMatcher.Match("mswc", "Microsoft Store Windows Calendar");
+        Assert.True(fourSkip.IsMatch);
+
+        // Single-char query only matches prefix/substring
+        Assert.True(FuzzyMatcher.Match("c", "Chrome").IsMatch);
+        Assert.False(FuzzyMatcher.Match("z", "Chrome").IsMatch);
+
+        // Query longer than target never matches
+        Assert.False(FuzzyMatcher.Match("Visual Studio Code Insiders", "Code").IsMatch);
+
+        // Multi-token with extra whitespace, reversed order, and overlapping tokens
+        var multi = FuzzyMatcher.Match("  shell   windows  ", "Windows PowerShell");
+        Assert.True(multi.IsMatch);
+        Assert.True(multi.Score > 0);
+        VerifyStrictlyAscendingInBounds(multi.MatchedIndices, "Windows PowerShell".Length);
+
+        var overlap = FuzzyMatcher.Match("win wind", "Windows Terminal");
+        Assert.True(overlap.IsMatch);
+        VerifyStrictlyAscendingInBounds(overlap.MatchedIndices, "Windows Terminal".Length);
+
+        // Multi-token fails cleanly when any token misses
+        Assert.False(FuzzyMatcher.Match("windows nonexistent", "Windows Terminal").IsMatch);
+
+        // Tight subsequence with boundary + consecutive pair succeeds; scattered noise fails
+        var tight = FuzzyMatcher.Match("chr", "Google Chrome");
+        Assert.True(tight.IsMatch);
+        VerifyStrictlyAscendingInBounds(tight.MatchedIndices, "Google Chrome".Length);
+
+        var subseq = FuzzyMatcher.Match("gch", "Google Chrome");
+        Assert.True(subseq.IsMatch);
+        VerifyStrictlyAscendingInBounds(subseq.MatchedIndices, "Google Chrome".Length);
+
+        Assert.False(FuzzyMatcher.Match("gce", "Google Chrome Browser").IsMatch);
+    }
+
+    private static void VerifyStrictlyAscendingInBounds(int[] indices, int targetLength)
+    {
+        int prev = -1;
+        foreach (int idx in indices)
+        {
+            Assert.InRange(idx, 0, targetLength - 1);
+            Assert.True(idx > prev, $"Expected strictly ascending matched indices, saw {idx} after {prev}");
+            prev = idx;
+        }
     }
 }

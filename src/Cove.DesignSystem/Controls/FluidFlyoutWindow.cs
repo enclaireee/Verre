@@ -30,6 +30,7 @@ public abstract class FluidFlyoutWindow : Window
     private readonly Border _rimBorder;
     private readonly ContentPresenter _contentHost;
     private bool _isClosingAnimated;
+    private bool _isClosed;
     private bool _closeOnDeactivate = true;
     private Brush? _customSurfaceBrush;
 
@@ -231,7 +232,7 @@ public abstract class FluidFlyoutWindow : Window
 
     public void AnimateClose(SpringConfig? closeConfig = null)
     {
-        if (_isClosingAnimated || !IsVisible)
+        if (_isClosingAnimated || _isClosed || !IsVisible)
             return;
 
         _isClosingAnimated = true;
@@ -242,10 +243,11 @@ public abstract class FluidFlyoutWindow : Window
             config: closeConfig ?? SpringConfig.FlyoutClose,
             onCompleted: () =>
             {
-                if (_isClosingAnimated)
+                if (_isClosingAnimated && !_isClosed)
                 {
-                    Hide();
                     _isClosingAnimated = false;
+                    try { Close(); }
+                    catch { Hide(); }
                 }
             });
     }
@@ -262,6 +264,8 @@ public abstract class FluidFlyoutWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _isClosed = true;
+        _isClosingAnimated = false;
         AdaptiveThemeManager.ThemeApplied -= OnThemeApplied;
         _springHost.Dispose();
         base.OnClosed(e);

@@ -9,47 +9,118 @@ namespace Cove.Win32.Search;
 public sealed class BrowserBookmarksService : IBrowserBookmarksService
 {
     private readonly object _sync = new();
-    private DateTime _lastScanUtc = DateTime.MinValue;
+    private readonly (string Browser, string Path)[] _sources;
+    private readonly CachedSource[] _perFileCache;
+    private bool _hasScanned;
+    private DateTime _lastCheckUtc = DateTime.MinValue;
     private IReadOnlyList<BrowserBookmarkEntry> _cache = Array.Empty<BrowserBookmarkEntry>();
+
+    public BrowserBookmarksService()
+    {
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        _sources =
+        [
+            ("Chrome", Path.Combine(localAppData, @"Google\Chrome\User Data\Default\Bookmarks")),
+            ("Edge", Path.Combine(localAppData, @"Microsoft\Edge\User Data\Default\Bookmarks")),
+            ("Brave", Path.Combine(localAppData, @"BraveSoftware\Brave-Browser\User Data\Default\Bookmarks")),
+            ("Vivaldi", Path.Combine(localAppData, @"Vivaldi\User Data\Default\Bookmarks"))
+        ];
+        _perFileCache = new CachedSource[_sources.Length];
+        for (int i = 0; i < _perFileCache.Length; i++)
+            _perFileCache[i] = new CachedSource();
+    }
 
     public IReadOnlyList<BrowserBookmarkEntry> GetBookmarks()
     {
         lock (_sync)
         {
-            if ((DateTime.UtcNow - _lastScanUtc).TotalSeconds < 60 && _cache.Count > 0)
+            DateTime now = DateTime.UtcNow;
+            if (_hasScanned && (now - _lastCheckUtc).TotalSeconds < 15)
                 return _cache;
 
-            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var sources = new (string Browser, string Path)[]
-            {
-                ("Chrome", Path.Combine(localAppData, @"Google\Chrome\User Data\Default\Bookmarks")),
-                ("Edge", Path.Combine(localAppData, @"Microsoft\Edge\User Data\Default\Bookmarks")),
-                ("Brave", Path.Combine(localAppData, @"BraveSoftware\Brave-Browser\User Data\Default\Bookmarks")),
-                ("Vivaldi", Path.Combine(localAppData, @"Vivaldi\User Data\Default\Bookmarks"))
-            };
+            bool anyChanged = !_hasScanned;
 
-            var list = new List<BrowserBookmarkEntry>();
-            var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var (browser, path) in sources)
+            for (int i = 0; i < _sources.Length; i++)
             {
-                if (!File.Exists(path)) continue;
+                var (browser, path) = _sources[i];
+                var slot = _perFileCache[i];
+
+                bool exists = false;
+                DateTime mtime = DateTime.MinValue;
+                long length = -1;
                 try
                 {
-                    using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                    var fi = new FileInfo(path);
+                    exists = fi.Exists;
+                    if (exists)
+                    {
+                        mtime = fi.LastWriteTimeUtc;
+                        length = fi.Length;
+                    }
+                }
+                catch { }
+
+                if (slot.Initialized && slot.Exists == exists && slot.LastWriteUtc == mtime && slot.Length == length)
+                    continue;
+
+                anyChanged = true;
+                slot.Initialized = true;
+                slot.Exists = exists;
+                slot.LastWriteUtc = mtime;
+                slot.Length = length;
+                slot.Entries.Clear();
+
+                if (!exists) continue;
+
+                try
+                {
+                    using var fs = new FileStream(
+                        path,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete,
+                        bufferSize: 16384,
+                        FileOptions.SequentialScan);
+                    using var doc = JsonDocument.Parse(fs);
                     if (!doc.RootElement.TryGetProperty("roots", out var roots)) continue;
 
                     foreach (var rootProp in roots.EnumerateObject())
                     {
                         if (rootProp.Value.ValueKind == JsonValueKind.Object)
-                            WalkNode(rootProp.Value, browser, rootProp.Name, list, seenUrls);
+                            WalkNode(rootProp.Value, browser, rootProp.Name, slot.Entries);
                     }
                 }
                 catch { }
             }
 
-            _cache = list;
-            _lastScanUtc = DateTime.UtcNow;
+            if (anyChanged)
+            {
+                int totalEstimate = 0;
+                for (int i = 0; i < _perFileCache.Length; i++)
+                    totalEstimate += _perFileCache[i].Entries.Count;
+
+                if (totalEstimate == 0)
+                {
+                    _cache = Array.Empty<BrowserBookmarkEntry>();
+                }
+                else
+                {
+                    var merged = new List<BrowserBookmarkEntry>(totalEstimate);
+                    var seenUrls = new HashSet<string>(totalEstimate, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < _perFileCache.Length; i++)
+                    {
+                        foreach (var entry in _perFileCache[i].Entries)
+                        {
+                            if (seenUrls.Add(entry.Url))
+                                merged.Add(entry);
+                        }
+                    }
+                    _cache = merged;
+                }
+            }
+
+            _hasScanned = true;
+            _lastCheckUtc = now;
             return _cache;
         }
     }
@@ -58,8 +129,7 @@ public sealed class BrowserBookmarksService : IBrowserBookmarksService
         JsonElement node,
         string browser,
         string folder,
-        List<BrowserBookmarkEntry> list,
-        HashSet<string> seenUrls)
+        List<BrowserBookmarkEntry> list)
     {
         if (node.TryGetProperty("type", out var typeProp))
         {
@@ -68,7 +138,7 @@ public sealed class BrowserBookmarksService : IBrowserBookmarksService
             {
                 string title = node.TryGetProperty("name", out var n) ? n.GetString() ?? string.Empty : string.Empty;
                 string url = node.TryGetProperty("url", out var u) ? u.GetString() ?? string.Empty : string.Empty;
-                if (!string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(url) && seenUrls.Add(url))
+                if (!string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(url))
                 {
                     list.Add(new BrowserBookmarkEntry($"bm:{url.GetHashCode():X}", title, url, browser, folder));
                 }
@@ -81,9 +151,18 @@ public sealed class BrowserBookmarksService : IBrowserBookmarksService
                 if (node.TryGetProperty("children", out var children) && children.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var child in children.EnumerateArray())
-                        WalkNode(child, browser, subFolder, list, seenUrls);
+                        WalkNode(child, browser, subFolder, list);
                 }
             }
         }
+    }
+
+    private sealed class CachedSource
+    {
+        public bool Initialized;
+        public bool Exists;
+        public DateTime LastWriteUtc;
+        public long Length;
+        public readonly List<BrowserBookmarkEntry> Entries = new();
     }
 }

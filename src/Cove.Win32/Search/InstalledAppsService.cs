@@ -47,13 +47,16 @@ public sealed class InstalledAppsService : IInstalledAppsService
 
     private readonly IShellLogger _logger;
     private readonly List<FileSystemWatcher> _watchers = new();
+    private readonly object _timerLock = new();
+    private readonly SemaphoreSlim _indexLock = new(1, 1);
     private volatile IReadOnlyList<InstalledAppEntry> _apps = Array.Empty<InstalledAppEntry>();
     private Timer? _debounceTimer;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public InstalledAppsService(IShellLogger logger)
     {
         _logger = logger;
+        _debounceTimer = new Timer(_ => RefreshAsync(), null, Timeout.Infinite, Timeout.Infinite);
         SetupWatchers();
         RefreshAsync();
     }
@@ -62,6 +65,7 @@ public sealed class InstalledAppsService : IInstalledAppsService
 
     public void RefreshAsync()
     {
+        if (_disposed) return;
         _ = Task.Run(BuildIndexAsync);
     }
 
@@ -85,7 +89,7 @@ public sealed class InstalledAppsService : IInstalledAppsService
             if (runAsAdmin && !app.IsUwpApp)
                 psi.Verb = "runas";
 
-            Process.Start(psi);
+            using var _ = Process.Start(psi);
         }
         catch (Exception ex)
         {
@@ -95,65 +99,88 @@ public sealed class InstalledAppsService : IInstalledAppsService
 
     private async Task BuildIndexAsync()
     {
+        if (_disposed) return;
+        bool acquired = false;
         try
         {
+            acquired = await _indexLock.WaitAsync(0).ConfigureAwait(false);
+            if (!acquired || _disposed) return;
+
             var byName = new Dictionary<string, InstalledAppEntry>(StringComparer.OrdinalIgnoreCase);
             var byExePath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            // 1. Start Menu .lnk shortcuts (User + Common)
+            // 1. Start Menu .lnk shortcuts (User + Common) — reuse a single ShellLink COM object & buffer
             string[] startMenuRoots =
             [
                 Environment.GetFolderPath(Environment.SpecialFolder.StartMenu),
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu)
             ];
 
-            foreach (string root in startMenuRoots)
+            IShellLinkW? shellLink = null;
+            IPersistFile? persistFile = null;
+            var pathBuf = new StringBuilder(520);
+            try
             {
-                if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
-                IEnumerable<string> links;
                 try
                 {
-                    links = Directory.EnumerateFiles(root, "*.lnk", SearchOption.AllDirectories);
+                    shellLink = (IShellLinkW)new ShellLink();
+                    persistFile = (IPersistFile)shellLink;
                 }
-                catch { continue; }
+                catch { }
 
-                foreach (string lnk in links)
+                foreach (string root in startMenuRoots)
                 {
-                    string name = Path.GetFileNameWithoutExtension(lnk).Trim();
-                    if (string.IsNullOrWhiteSpace(name) || IsNoiseShortcut(name))
-                        continue;
-
-                    string? resolved = TryResolveShortcutTarget(lnk);
-                    if (!string.IsNullOrWhiteSpace(resolved) && IsNoiseTarget(resolved))
-                        continue;
-
-                    string iconPath = !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved) ? resolved : lnk;
-                    string? workDir = !string.IsNullOrWhiteSpace(resolved) ? Path.GetDirectoryName(resolved) : null;
-                    string? exeStem = !string.IsNullOrWhiteSpace(resolved) ? Path.GetFileNameWithoutExtension(resolved) : null;
-
-                    if (byName.ContainsKey(name))
-                        continue;
-
-                    // Deduplicate different shortcuts pointing to the exact same executable (keep shorter cleaner name)
-                    if (!string.IsNullOrWhiteSpace(resolved) && byExePath.TryGetValue(resolved, out string? existingName))
+                    if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
+                    IEnumerable<string> links;
+                    try
                     {
-                        MergeKeywords(byName, existingName, name);
-                        continue;
+                        links = Directory.EnumerateFiles(root, "*.lnk", SearchOption.AllDirectories);
                     }
+                    catch { continue; }
 
-                    string? keywords = BuildKeywords(name, exeStem);
-                    byName[name] = new InstalledAppEntry(
-                        Id: $"app:{name.ToLowerInvariant()}",
-                        Name: name,
-                        LaunchTarget: lnk,
-                        IconPath: iconPath,
-                        WorkingDirectory: workDir,
-                        IsUwpApp: false,
-                        Keywords: keywords);
+                    foreach (string lnk in links)
+                    {
+                        string name = Path.GetFileNameWithoutExtension(lnk).Trim();
+                        if (string.IsNullOrWhiteSpace(name) || IsNoiseShortcut(name))
+                            continue;
 
-                    if (!string.IsNullOrWhiteSpace(resolved))
-                        byExePath.TryAdd(resolved, name);
+                        string? resolved = TryResolveShortcutTarget(lnk, shellLink, persistFile, pathBuf);
+                        if (!string.IsNullOrWhiteSpace(resolved) && IsNoiseTarget(resolved))
+                            continue;
+
+                        string iconPath = !string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved) ? resolved : lnk;
+                        string? workDir = !string.IsNullOrWhiteSpace(resolved) ? Path.GetDirectoryName(resolved) : null;
+                        string? exeStem = !string.IsNullOrWhiteSpace(resolved) ? Path.GetFileNameWithoutExtension(resolved) : null;
+
+                        if (byName.ContainsKey(name))
+                            continue;
+
+                        // Deduplicate different shortcuts pointing to the exact same executable (keep shorter cleaner name)
+                        if (!string.IsNullOrWhiteSpace(resolved) && byExePath.TryGetValue(resolved, out string? existingName))
+                        {
+                            MergeKeywords(byName, existingName, name);
+                            continue;
+                        }
+
+                        string? keywords = BuildKeywords(name, exeStem);
+                        byName[name] = new InstalledAppEntry(
+                            Id: $"app:{name.ToLowerInvariant()}",
+                            Name: name,
+                            LaunchTarget: lnk,
+                            IconPath: iconPath,
+                            WorkingDirectory: workDir,
+                            IsUwpApp: false,
+                            Keywords: keywords);
+
+                        if (!string.IsNullOrWhiteSpace(resolved))
+                            byExePath.TryAdd(resolved, name);
+                    }
                 }
+            }
+            finally
+            {
+                if (shellLink is not null && Marshal.IsComObject(shellLink))
+                    Marshal.ReleaseComObject(shellLink);
             }
 
             // 2. Registry App Paths (merge as keywords if exe already indexed, otherwise add)
@@ -175,9 +202,21 @@ public sealed class InstalledAppsService : IInstalledAppsService
             _apps = byName.Values.OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
             _logger.Info(nameof(InstalledAppsService), $"Indexed {_apps.Count} installed apps.");
         }
+        catch (ObjectDisposedException)
+        {
+            // Service disposed during indexing
+        }
         catch (Exception ex)
         {
             _logger.Warn(nameof(InstalledAppsService), $"App indexing failed: {ex.Message}");
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { _indexLock.Release(); }
+                catch (ObjectDisposedException) { }
+            }
         }
     }
 
@@ -402,16 +441,21 @@ public sealed class InstalledAppsService : IInstalledAppsService
         return file.Contains("unins") || file.Contains("tapctl");
     }
 
-    private static string? TryResolveShortcutTarget(string lnkPath)
+    private static string? TryResolveShortcutTarget(
+        string lnkPath,
+        IShellLinkW? shellLink,
+        IPersistFile? persistFile,
+        StringBuilder pathBuf)
     {
+        if (shellLink is null || persistFile is null)
+            return null;
+
         try
         {
-            var shellLink = (IShellLinkW)new ShellLink();
-            var persistFile = (IPersistFile)shellLink;
             persistFile.Load(lnkPath, 0);
-            var sb = new StringBuilder(520);
-            shellLink.GetPath(sb, sb.Capacity, nint.Zero, 0);
-            string resolved = sb.ToString().Trim();
+            pathBuf.Clear();
+            shellLink.GetPath(pathBuf, pathBuf.Capacity, nint.Zero, 0);
+            string resolved = pathBuf.ToString().Trim();
             return string.IsNullOrWhiteSpace(resolved) ? null : resolved;
         }
         catch
@@ -449,17 +493,34 @@ public sealed class InstalledAppsService : IInstalledAppsService
 
     private void OnStartMenuChanged(object sender, FileSystemEventArgs e)
     {
-        _debounceTimer?.Dispose();
-        _debounceTimer = new Timer(_ => RefreshAsync(), null, 1500, Timeout.Infinite);
+        lock (_timerLock)
+        {
+            if (_disposed) return;
+            try { _debounceTimer?.Change(1500, Timeout.Infinite); }
+            catch (ObjectDisposedException) { }
+        }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _debounceTimer?.Dispose();
-        foreach (var w in _watchers) w.Dispose();
+        lock (_timerLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _debounceTimer?.Dispose();
+            _debounceTimer = null;
+        }
+
+        foreach (var w in _watchers)
+        {
+            w.EnableRaisingEvents = false;
+            w.Created -= OnStartMenuChanged;
+            w.Deleted -= OnStartMenuChanged;
+            w.Renamed -= OnStartMenuChanged;
+            w.Dispose();
+        }
         _watchers.Clear();
+        _indexLock.Dispose();
     }
 
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")]

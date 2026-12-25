@@ -108,21 +108,31 @@ public sealed class ControlCenterWidget : ITopBarWidget
         });
     }
 
+    private bool? _lastWifiOn;
+
     private void OnAudioChanged(object? sender, EventArgs e) =>
-        _triggerButton.Dispatcher.BeginInvoke(() => _flyout?.RefreshAudio());
+        _triggerButton.Dispatcher.BeginInvoke(() =>
+        {
+            if (!_disposed && _flyout is { IsVisible: true } f)
+                f.RefreshAudio();
+        });
 
     private void OnSystemStatusChanged(object? sender, SystemToggleSnapshot snap) =>
         _triggerButton.Dispatcher.BeginInvoke(() =>
         {
+            if (_disposed) return;
             UpdateSystemIcons(snap);
-            _flyout?.RefreshToggles(snap);
+            if (_flyout is { IsVisible: true } f)
+                f.RefreshToggles(snap);
         });
 
     private void OnCaffeineChanged(object? sender, EventArgs e) =>
         _triggerButton.Dispatcher.BeginInvoke(() =>
         {
+            if (_disposed) return;
             UpdateCaffeineIcon();
-            _flyout?.RefreshCaffeine();
+            if (_flyout is { IsVisible: true } f)
+                f.RefreshCaffeine();
         });
 
     private void UpdateCaffeineIcon()
@@ -134,7 +144,11 @@ public sealed class ControlCenterWidget : ITopBarWidget
     private void UpdateSystemIcons(SystemToggleSnapshot snap)
     {
         bool wifiOn = !snap.WifiAvailable || snap.WifiEnabled;
-        _wifiIconHost.Child = CoveIcons.Create(wifiOn ? CoveIcons.Wifi : CoveIcons.WifiOff, 13.5, wifiOn ? "TextPrimaryBrush" : "TextMutedBrush");
+        if (_lastWifiOn != wifiOn)
+        {
+            _lastWifiOn = wifiOn;
+            _wifiIconHost.Child = CoveIcons.Create(wifiOn ? CoveIcons.Wifi : CoveIcons.WifiOff, 13.5, wifiOn ? "TextPrimaryBrush" : "TextMutedBrush");
+        }
         _wifiIconHost.ToolTip = string.IsNullOrWhiteSpace(snap.WifiSsid)
             ? (wifiOn ? "Wi-Fi" : "Wi-Fi Off")
             : $"Wi-Fi · {snap.WifiSsid}";
@@ -149,11 +163,12 @@ public sealed class ControlCenterWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        _brightness.Refresh();
-        _flyout = new ControlCenterFlyout(_audio, _brightness, _systemStatus, _caffeine, _telemetry, _osd, _settingsStore);
+        var flyout = new ControlCenterFlyout(_audio, _brightness, _systemStatus, _caffeine, _telemetry, _osd, _settingsStore);
+        flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
+        _flyout = flyout;
 
         var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_triggerButton, FlyoutAnchorAlignment.Right);
-        _flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Right);
+        flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Right);
     }
 
     public void Dispose()
@@ -183,6 +198,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
         private readonly ToggleTileRef _wifiTile;
         private readonly ToggleTileRef _btTile;
         private readonly ToggleTileRef _caffeineTile;
+        private readonly Slider _briSlider;
+        private readonly TextBlock _briPctText;
         private readonly Slider _masterSlider;
         private readonly TextBlock _masterPct;
         private readonly TextBlock _cpuVal;
@@ -190,6 +207,11 @@ public sealed class ControlCenterWidget : ITopBarWidget
         private readonly TextBlock _netVal;
         private readonly DispatcherTimer _telemetryTimer;
         private bool _updatingSliders;
+        private volatile bool _isClosed;
+        private int _telemetryInFlight;
+        private int _pendingBrightness = -1;
+        private int _brightnessWorkerRunning;
+        private int _lastRequestedBrightness = -1;
 
         public ControlCenterFlyout(
             IAudioMixerService audio,
@@ -239,8 +261,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
             root.Children.Add(CoveUiChrome.MakeHairlineDivider(verticalMargin: 12));
 
             // 2. Display Brightness (24px recessed macOS capsule slider)
-            root.Children.Add(MakeSliderHeader(CoveIcons.Sun, "Display", _brightness.IsSupported ? $"{_brightness.CurrentPercent}%" : "Unavailable", out var briPctText));
-            var briSlider = new Slider
+            root.Children.Add(MakeSliderHeader(CoveIcons.Sun, "Display", _brightness.IsSupported ? $"{_brightness.CurrentPercent}%" : "Checking…", out _briPctText));
+            _briSlider = new Slider
             {
                 Minimum = 0, Maximum = 100,
                 Value = _brightness.CurrentPercent,
@@ -248,17 +270,19 @@ public sealed class ControlCenterWidget : ITopBarWidget
                 ToolTip = _brightness.StatusNote,
                 Margin = new Thickness(0, 6, 0, 12)
             };
-            briSlider.SetResourceReference(FrameworkElement.StyleProperty, "LiquidCapsuleSliderStyle");
-            briSlider.ValueChanged += (_, e) =>
+            _briSlider.SetResourceReference(FrameworkElement.StyleProperty, "LiquidCapsuleSliderStyle");
+            _briSlider.ValueChanged += (_, e) =>
             {
-                if (!_brightness.IsSupported) return;
+                if (_updatingSliders || !_brightness.IsSupported) return;
                 int val = (int)Math.Round(e.NewValue);
-                briPctText.Text = $"{val}%";
-                _brightness.SetBrightness(val);
+                if (val == _lastRequestedBrightness) return;
+                _lastRequestedBrightness = val;
+                _briPctText.Text = $"{val}%";
                 if (_settingsStore.Current.Osd.Enabled && _settingsStore.Current.Osd.ShowBrightness)
                     _osd.Publish(new OsdNotification(OsdKind.Brightness, "\uE706", $"{val}%", Progress01: val / 100.0, DurationMs: 900));
+                EnqueueBrightnessWrite(val);
             };
-            root.Children.Add(briSlider);
+            root.Children.Add(_briSlider);
 
             // 3. Master Sound (24px recessed macOS capsule slider)
             root.Children.Add(MakeSliderHeader(CoveIcons.SpeakerHigh, "Sound", $"{Math.Round(_audio.MasterVolume * 100)}%", out _masterPct));
@@ -316,6 +340,61 @@ public sealed class ControlCenterWidget : ITopBarWidget
             RefreshToggles(_systemStatus.Current);
             RefreshCaffeine();
             RefreshAudio();
+            _ = RefreshBrightnessAsync();
+        }
+
+        private async Task RefreshBrightnessAsync()
+        {
+            await _brightness.RefreshAsync().ConfigureAwait(false);
+            if (_isClosed) return;
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (_isClosed) return;
+                _updatingSliders = true;
+                try
+                {
+                    _briSlider.IsEnabled = _brightness.IsSupported;
+                    _briSlider.ToolTip = _brightness.StatusNote;
+                    _briSlider.Value = _brightness.CurrentPercent;
+                    _lastRequestedBrightness = _brightness.CurrentPercent;
+                    _briPctText.Text = _brightness.IsSupported ? $"{_brightness.CurrentPercent}%" : "Unavailable";
+                }
+                finally { _updatingSliders = false; }
+            });
+        }
+
+        private void EnqueueBrightnessWrite(int val)
+        {
+            Volatile.Write(ref _pendingBrightness, val);
+            if (Interlocked.CompareExchange(ref _brightnessWorkerRunning, 1, 0) != 0)
+                return;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        await Task.Delay(50).ConfigureAwait(false);
+                        int target = Interlocked.Exchange(ref _pendingBrightness, -1);
+                        if (target < 0)
+                            break;
+
+                        _brightness.SetBrightness(target);
+
+                        if (Volatile.Read(ref _pendingBrightness) < 0)
+                            break;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _brightnessWorkerRunning, 0);
+                    int remaining = Volatile.Read(ref _pendingBrightness);
+                    if (remaining >= 0)
+                        EnqueueBrightnessWrite(remaining);
+                }
+            });
         }
 
         private ContextMenu BuildCaffeineMenu()
@@ -366,11 +445,30 @@ public sealed class ControlCenterWidget : ITopBarWidget
 
         private void RefreshTelemetry()
         {
-            var snap = _telemetry.Sample();
-            _cpuVal.Text = $"{snap.CpuPercent}%";
-            _ramVal.Text = $"{snap.RamUsedGb:0.0} / {snap.RamTotalGb:0}G";
-            string down = snap.DownloadKbps >= 1024 ? $"{snap.DownloadKbps / 1024.0:0.0}M" : $"{snap.DownloadKbps:0}K";
-            _netVal.Text = $"↓ {down}/s";
+            if (_isClosed || Interlocked.CompareExchange(ref _telemetryInFlight, 1, 0) != 0)
+                return;
+
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    var snap = _telemetry.Sample();
+                    if (_isClosed) return;
+                    _ = Dispatcher.BeginInvoke(() =>
+                    {
+                        if (_isClosed) return;
+                        _cpuVal.Text = $"{snap.CpuPercent}%";
+                        _ramVal.Text = $"{snap.RamUsedGb:0.0} / {snap.RamTotalGb:0}G";
+                        string down = snap.DownloadKbps >= 1024 ? $"{snap.DownloadKbps / 1024.0:0.0}M" : $"{snap.DownloadKbps:0}K";
+                        _netVal.Text = $"↓ {down}/s";
+                    });
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _telemetryInFlight, 0);
+                }
+            });
         }
 
         private static ToggleTileRef MakeMacToggle(string iconPath, string title, string sub, Action onClick)
@@ -422,6 +520,10 @@ public sealed class ControlCenterWidget : ITopBarWidget
 
         private static void ApplyToggleVisual(ToggleTileRef tile, bool active, string iconPath)
         {
+            if (tile.LastActive == active && string.Equals(tile.LastIconPath, iconPath, StringComparison.Ordinal))
+                return;
+            tile.LastActive = active;
+            tile.LastIconPath = iconPath;
             tile.Badge.SetResourceReference(Border.BackgroundProperty, active ? "AccentBrush" : "SubtleControlFill");
             tile.Badge.Child = CoveIcons.Create(iconPath, 13.5, active ? "AccentForegroundBrush" : "TextSecondaryBrush");
         }
@@ -476,6 +578,20 @@ public sealed class ControlCenterWidget : ITopBarWidget
             return stack;
         }
 
-        private sealed record ToggleTileRef(Button Button, Border Badge, TextBlock Subtitle);
+        protected override void OnClosed(EventArgs e)
+        {
+            _isClosed = true;
+            _telemetryTimer.Stop();
+            base.OnClosed(e);
+        }
+
+        private sealed class ToggleTileRef(Button button, Border badge, TextBlock subtitle)
+        {
+            public Button Button { get; } = button;
+            public Border Badge { get; } = badge;
+            public TextBlock Subtitle { get; } = subtitle;
+            public bool? LastActive { get; set; }
+            public string? LastIconPath { get; set; }
+        }
     }
 }

@@ -96,7 +96,7 @@ public sealed class TaskbarGuard : ITaskbarGuard
             }
             else
             {
-                var fallbackProc = Process.Start(new ProcessStartInfo
+                using var fallbackProc = Process.Start(new ProcessStartInfo
                 {
                     FileName = fileName,
                     Arguments = arguments,

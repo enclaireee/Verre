@@ -83,9 +83,10 @@ public sealed class WorkspaceGuard : IDisposable
         {
             if (cloaked)
             {
-                _cloakedHandles.Add(hwnd);
-                _fallbackHiddenHandles.Remove(hwnd);
-                PersistUnsafe();
+                bool changed = _cloakedHandles.Add(hwnd);
+                changed |= _fallbackHiddenHandles.Remove(hwnd);
+                if (changed)
+                    PersistUnsafe();
                 return true;
             }
 
@@ -94,8 +95,8 @@ public sealed class WorkspaceGuard : IDisposable
                 Win32Interop.SWP_NOMOVE | Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOZORDER |
                 Win32Interop.SWP_NOACTIVATE | Win32Interop.SWP_HIDEWINDOW))
             {
-                _fallbackHiddenHandles.Add(hwnd);
-                PersistUnsafe();
+                if (_fallbackHiddenHandles.Add(hwnd))
+                    PersistUnsafe();
                 return true;
             }
         }
@@ -107,23 +108,102 @@ public sealed class WorkspaceGuard : IDisposable
     {
         if (hwnd == 0) return;
 
+        bool wasCloaked;
         bool wasFallback;
         lock (_sync)
         {
-            _cloakedHandles.Remove(hwnd);
+            wasCloaked = _cloakedHandles.Remove(hwnd);
             wasFallback = _fallbackHiddenHandles.Remove(hwnd);
-            PersistUnsafe();
+            if (wasCloaked || wasFallback)
+                PersistUnsafe();
         }
 
         if (!Win32Interop.IsWindow(hwnd))
             return;
 
-        Win32Interop.SetWindowCloak(hwnd, false);
+        if (wasCloaked || Win32Interop.IsWindowCloaked(hwnd))
+            Win32Interop.SetWindowCloak(hwnd, false);
+
         if (wasFallback || !Win32Interop.IsWindowVisible(hwnd))
         {
             Win32Interop.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
                 Win32Interop.SWP_NOMOVE | Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOZORDER |
                 Win32Interop.SWP_NOACTIVATE | Win32Interop.SWP_SHOWWINDOW);
+        }
+    }
+
+    /// <summary>
+    /// Executes a workspace switch (uncloak incoming -> focus candidate -> cloak outgoing)
+    /// while performing at most one atomic crash-guard persistence write for the entire batch.
+    /// </summary>
+    public void ApplyWorkspaceSwitch(
+        IReadOnlyList<nint> windowsToUncloak,
+        nint focusCandidate,
+        IReadOnlyList<nint> windowsToCloak)
+    {
+        bool dirty = false;
+
+        // 1. UNCLOAK target workspace windows FIRST to guarantee zero desktop flash
+        for (int i = 0; i < windowsToUncloak.Count; i++)
+        {
+            nint hwnd = windowsToUncloak[i];
+            if (hwnd == 0) continue;
+
+            bool wasCloaked;
+            bool wasFallback;
+            lock (_sync)
+            {
+                wasCloaked = _cloakedHandles.Remove(hwnd);
+                wasFallback = _fallbackHiddenHandles.Remove(hwnd);
+                if (wasCloaked || wasFallback)
+                    dirty = true;
+            }
+
+            if (!Win32Interop.IsWindow(hwnd)) continue;
+
+            if (wasCloaked || Win32Interop.IsWindowCloaked(hwnd))
+                Win32Interop.SetWindowCloak(hwnd, false);
+
+            if (wasFallback || !Win32Interop.IsWindowVisible(hwnd))
+            {
+                Win32Interop.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                    Win32Interop.SWP_NOMOVE | Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOZORDER |
+                    Win32Interop.SWP_NOACTIVATE | Win32Interop.SWP_SHOWWINDOW);
+            }
+        }
+
+        // 2. Focus target workspace's MRU window
+        if (focusCandidate != 0 && Win32Interop.IsWindow(focusCandidate))
+            Win32Interop.ForceSetForegroundWindow(focusCandidate);
+
+        // 3. CLOAK outgoing workspace windows AFTER target windows are mapped
+        for (int i = 0; i < windowsToCloak.Count; i++)
+        {
+            nint hwnd = windowsToCloak[i];
+            if (hwnd == 0 || !Win32Interop.IsWindow(hwnd)) continue;
+
+            bool cloaked = Win32Interop.SetWindowCloak(hwnd, true) && Win32Interop.IsWindowCloaked(hwnd);
+            lock (_sync)
+            {
+                if (cloaked)
+                {
+                    if (_cloakedHandles.Add(hwnd) | _fallbackHiddenHandles.Remove(hwnd))
+                        dirty = true;
+                }
+                else if (Win32Interop.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                    Win32Interop.SWP_NOMOVE | Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOZORDER |
+                    Win32Interop.SWP_NOACTIVATE | Win32Interop.SWP_HIDEWINDOW))
+                {
+                    if (_fallbackHiddenHandles.Add(hwnd))
+                        dirty = true;
+                }
+            }
+        }
+
+        if (dirty)
+        {
+            lock (_sync)
+                PersistUnsafe();
         }
     }
 

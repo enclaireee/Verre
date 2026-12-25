@@ -60,6 +60,14 @@ public sealed class DynamicIslandWindow : Window
     private static readonly SolidColorBrush IdleBarBrush = FreezeBrush(Color.FromArgb(62, 255, 255, 255));
     private static readonly SolidColorBrush IdleBarHoverBrush = FreezeBrush(Color.FromArgb(128, 255, 255, 255));
     private static readonly SolidColorBrush ArtRimBrush = FreezeBrush(Color.FromArgb(32, 255, 255, 255));
+    private static readonly SolidColorBrush CapsuleShadowFarFill = FreezeBrush(Color.FromArgb(26, 2, 3, 6));
+    private static readonly SolidColorBrush CapsuleShadowMidFill = FreezeBrush(Color.FromArgb(48, 2, 3, 6));
+    private static readonly SolidColorBrush CapsuleShadowNearFill = FreezeBrush(Color.FromArgb(84, 2, 3, 6));
+    private static readonly SolidColorBrush PrivacyHaloFill = FreezeBrush(Color.FromArgb(42, 255, 255, 255));
+    private static readonly FontFamily UiFontFamily = new("Segoe UI Variable Text, Segoe UI");
+    private static readonly Typeface UiTypefaceMedium = new(UiFontFamily, FontStyles.Normal, FontWeights.Medium, FontStretches.Normal);
+    private static readonly Typeface UiTypefaceSemiBold = new(UiFontFamily, FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+    private static readonly Typeface UiTypefaceRegular = new(UiFontFamily, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
 
     private readonly IMediaService _media;
     private readonly IAudioMixerService _audio;
@@ -69,7 +77,12 @@ public sealed class DynamicIslandWindow : Window
     private readonly IOsdBus _osd;
     private readonly FocusTimerEngine _focus;
     private readonly ISettingsStore _settingsStore;
+    private const int MaxShelfMetaCache = 32;
     private readonly List<string> _shelfFiles;
+    private readonly Dictionary<string, (BitmapSource? Thumb, string SizeLabel, bool IsDir)> _shelfMetaCache = new(StringComparer.OrdinalIgnoreCase);
+    private int _shelfGen;
+    private int _sessionSwitcherGen;
+    private int _zippingInFlight;
 
     // 120Hz single-surface morph springs
     private readonly SpringHost _springHost = new();
@@ -80,9 +93,12 @@ public sealed class DynamicIslandWindow : Window
     private readonly DampedSpring _tabPillXSpring = new(0, SpringConfig.SelectionGlide);
     private readonly DampedSpring _focusPillXSpring = new(28, SpringConfig.SelectionGlide);
 
-    // Capsule chrome, shadow sibling & concave MacBook top ears
+    // Capsule chrome, zero-shader concentric shadow stack & concave MacBook top ears
     private readonly Grid _capsuleAssembly;
-    private readonly Border _capsuleShadow;
+    private readonly Grid _capsuleShadow;
+    private readonly Border _capsuleShadowFar;
+    private readonly Border _capsuleShadowMid;
+    private readonly Border _capsuleShadowNear;
     private readonly WpfPath _leftEar;
     private readonly WpfPath _rightEar;
     private readonly Border _capsuleBorder;
@@ -176,6 +192,8 @@ public sealed class DynamicIslandWindow : Window
     private readonly DispatcherTimer _hoverCloseTimer;
     private readonly DispatcherTimer _tickTimer;
     private readonly DispatcherTimer _eqTimer;
+    private readonly ScaleTransform[] _eqScales = new ScaleTransform[5];
+    private readonly ScaleTransform[] _expandedEqScales = new ScaleTransform[4];
     private readonly double[] _eqPhase = [0.0, 1.15, 2.35, 3.55, 4.75];
     private readonly double[] _eqSpeed = [0.27, 0.34, 0.41, 0.31, 0.25];
     private readonly double[] _eqEnvelope = [0.58, 0.85, 1.0, 0.82, 0.56];
@@ -195,6 +213,21 @@ public sealed class DynamicIslandWindow : Window
     private string _lastArtColorKey = string.Empty;
     private Color? _albumAccentColor;
     private int _activeFocusPreset = 25;
+
+    // Cached decoded bitmaps & state signatures to avoid redundant WIC decodes and layout/visual rebuilds
+    private byte[]? _lastMiniThumbBytes;
+    private BitmapSource? _cachedMiniArt;
+    private byte[]? _lastCoverThumbBytes;
+    private BitmapSource? _cachedCoverArt;
+    private string? _lastHeaderSignature;
+    private string? _lastCompactOsdIconKey;
+    private bool? _lastPlayPausePlaying;
+    private int _lastElapsedSecond = -1;
+    private int _lastLyricIdx = int.MinValue;
+    private LyricsDocument? _lastLyricDocRef;
+    private int _lastFocusRingBucket = -1;
+    private int _ambientColorGeneration;
+    private (double W, double H, double R, double Expand, bool IsMac) _lastGeomTarget = (double.NaN, double.NaN, double.NaN, double.NaN, false);
 
     public DynamicIslandWindow(
         IMediaService media,
@@ -252,23 +285,38 @@ public sealed class DynamicIslandWindow : Window
             IsHitTestVisible = false
         };
 
-        // Dedicated sibling shadow layer keeps inner text razor sharp (no DropShadowEffect rasterization on text!)
-        _capsuleShadow = new Border
+        // Dedicated zero-shader concentric shadow rings eliminate 120Hz DropShadowEffect blur re-rasterization
+        _capsuleShadowFar = new Border
+        {
+            Background = CapsuleShadowFarFill,
+            CornerRadius = new CornerRadius(19),
+            Margin = new Thickness(-7.5, 3, -7.5, -10),
+            IsHitTestVisible = false
+        };
+        _capsuleShadowMid = new Border
+        {
+            Background = CapsuleShadowMidFill,
+            CornerRadius = new CornerRadius(16.5),
+            Margin = new Thickness(-4, 2, -4, -6),
+            IsHitTestVisible = false
+        };
+        _capsuleShadowNear = new Border
+        {
+            Background = CapsuleShadowNearFill,
+            CornerRadius = new CornerRadius(14.5),
+            Margin = new Thickness(-1.5, 1, -1.5, -3),
+            IsHitTestVisible = false
+        };
+        _capsuleShadow = new Grid
         {
             Width = 84,
             Height = 26,
-            Background = new SolidColorBrush(Color.FromArgb(220, 4, 5, 8)),
-            CornerRadius = new CornerRadius(13),
             IsHitTestVisible = false,
-            Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                Direction = 270,
-                ShadowDepth = 4,
-                BlurRadius = 14,
-                Opacity = 0.42
-            }
+            ClipToBounds = false
         };
+        _capsuleShadow.Children.Add(_capsuleShadowFar);
+        _capsuleShadow.Children.Add(_capsuleShadowMid);
+        _capsuleShadow.Children.Add(_capsuleShadowNear);
 
         // Subtle diagonal ambient wash driven by vibrant album artwork color
         _ambientWash = new Border
@@ -370,13 +418,17 @@ public sealed class DynamicIslandWindow : Window
         };
         for (int i = 0; i < _eqBars.Length; i++)
         {
+            var scale = new ScaleTransform(1.0, Math.Clamp(_eqCurrentH[i] / 12.0, 0.2, 1.0));
+            _eqScales[i] = scale;
             var bar = new Border
             {
                 Width = 2,
-                Height = _eqCurrentH[i],
+                Height = 12,
                 CornerRadius = new CornerRadius(1),
                 Margin = new Thickness(i == 0 ? 0 : 1.75, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = scale
             };
             bar.SetResourceReference(Border.BackgroundProperty, "NotchAccentBrush");
             _eqBars[i] = bar;
@@ -641,6 +693,12 @@ public sealed class DynamicIslandWindow : Window
         _eqTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
         _eqTimer.Tick += (_, _) => AnimateEqualizerBars();
 
+        IsVisibleChanged += (_, _) =>
+        {
+            UpdateEqTimerState();
+            UpdateTickTimerState();
+        };
+
         // Interactions on the obsidian capsule
         _capsuleBorder.MouseEnter += (_, _) =>
         {
@@ -782,12 +840,9 @@ public sealed class DynamicIslandWindow : Window
         _topCatchLine.Visibility = isMacNotch ? Visibility.Collapsed : Visibility.Visible;
         _compactStrip.Height = compactH;
 
-        if (_capsuleShadow.Effect is DropShadowEffect fx)
-        {
-            fx.ShadowDepth = isMacNotch ? 6 : 4;
-            fx.BlurRadius = isMacNotch ? 16 : 14;
-            fx.Opacity = isMacNotch ? 0.45 : 0.40;
-        }
+        _capsuleShadowNear.Margin = isMacNotch ? new Thickness(-2, 0, -2, -4) : new Thickness(-1.5, 1, -1.5, -3);
+        _capsuleShadowMid.Margin = isMacNotch ? new Thickness(-5, 0, -5, -8) : new Thickness(-4, 2, -4, -6);
+        _capsuleShadowFar.Margin = isMacNotch ? new Thickness(-9, 0, -9, -13) : new Thickness(-7.5, 3, -7.5, -10);
 
         RefreshVisualState(animate: false);
     }
@@ -817,11 +872,12 @@ public sealed class DynamicIslandWindow : Window
                 _tickTimer.Stop();
                 Hide();
             }
-            else if (!_isClosed)
+            else if (!_isClosed && _settingsStore.Current.IsWidgetEnabled("media-notch"))
             {
                 Show();
                 RepositionAndStyle();
                 UpdateEqTimerState();
+                UpdateTickTimerState();
             }
         });
     }
@@ -832,6 +888,7 @@ public sealed class DynamicIslandWindow : Window
         _lyricsDoc = lyrics;
         UpdateMediaUi();
         UpdateEqTimerState();
+        UpdateTickTimerState();
         RefreshVisualState(animate: true);
     }
 
@@ -861,7 +918,8 @@ public sealed class DynamicIslandWindow : Window
 
         int pct = (int)Math.Round(Math.Clamp(snap.Progress01, 0.0, 1.0) * 100);
         _focusRingPercent.Text = snap.Phase == FocusPhase.Idle ? $"{_activeFocusPreset}m" : $"{pct}%";
-        UpdateFocusRingGeometry(snap.Progress01);
+        if (_isExpanded && _activeView == IslandView.Focus)
+            UpdateFocusRingGeometry(snap.Progress01);
 
         _focusStartPauseLabel.Text = snap.IsRunning
             ? "Pause"
@@ -887,8 +945,11 @@ public sealed class DynamicIslandWindow : Window
 
     public void RefreshShelf()
     {
+        int shelfGen = ++_shelfGen;
         _shelfList.Children.Clear();
         bool hasItems = _shelfFiles.Count > 0;
+        if (!hasItems)
+            _shelfMetaCache.Clear();
         _shelfDropZone.Visibility = hasItems ? Visibility.Collapsed : Visibility.Visible;
         _shelfStatusText.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
         _shelfStatusText.Text = $"{_shelfFiles.Count} item{(_shelfFiles.Count == 1 ? "" : "s")} ready · Drag any chip into another app";
@@ -897,8 +958,8 @@ public sealed class DynamicIslandWindow : Window
         SetIslandPillEnabled(_shelfZipBtn, hasItems, isAccent: false);
         SetIslandPillEnabled(_shelfClearBtn, hasItems, isAccent: false);
 
-        foreach (string path in _shelfFiles.ToList())
-            _shelfList.Children.Add(BuildShelfChip(path));
+        for (int i = 0; i < _shelfFiles.Count; i++)
+            _shelfList.Children.Add(BuildShelfChip(_shelfFiles[i], shelfGen));
 
         RefreshVisualState(animate: true);
     }
@@ -938,7 +999,9 @@ public sealed class DynamicIslandWindow : Window
         RefreshSessionSwitcher();
         UpdateMediaUi();
         UpdatePrivacyUi();
-        _tickTimer.Start();
+        if (_activeView == IslandView.Focus)
+            UpdateFocusRingGeometry(_focus.Snapshot.Progress01);
+        UpdateTickTimerState();
 
         _expandedContainer.IsHitTestVisible = true;
         AnimateCapsuleGeometry(SpringConfig.NotchOpen);
@@ -949,7 +1012,7 @@ public sealed class DynamicIslandWindow : Window
         if (!_isExpanded) return;
         _isExpanded = false;
         _manualTabSelected = false;
-        _tickTimer.Stop();
+        UpdateTickTimerState();
         _expandedContainer.IsHitTestVisible = false;
         AnimateCapsuleGeometry(SpringConfig.NotchClose);
     }
@@ -1002,8 +1065,44 @@ public sealed class DynamicIslandWindow : Window
             AnimateOpacity(activeEl, 1.0, 150);
         }
 
+        if (view == IslandView.Focus && _isExpanded)
+            UpdateFocusRingGeometry(_focus.Snapshot.Progress01);
+
+        UpdateTickTimerState();
+
         if (_isExpanded)
             AnimateCapsuleGeometry(SpringConfig.OsdMorph);
+    }
+
+    private BitmapSource? GetCachedMiniArt(byte[]? bytes)
+    {
+        if (ReferenceEquals(bytes, _lastMiniThumbBytes))
+            return _cachedMiniArt;
+
+        _lastMiniThumbBytes = bytes;
+        _cachedMiniArt = BitmapHelper.FromBytes(bytes, decodePixelWidth: 48);
+        return _cachedMiniArt;
+    }
+
+    private BitmapSource? GetCachedCoverArt(byte[]? bytes)
+    {
+        if (ReferenceEquals(bytes, _lastCoverThumbBytes))
+            return _cachedCoverArt;
+
+        _lastCoverThumbBytes = bytes;
+        _cachedCoverArt = BitmapHelper.FromBytes(bytes, decodePixelWidth: 128);
+        return _cachedCoverArt;
+    }
+
+    private void SetCompactOsdIcon(string pathData, double size, string brushKey)
+    {
+        string key = $"{pathData}|{size:0.##}|{brushKey}";
+        if (!string.Equals(key, _lastCompactOsdIconKey, StringComparison.Ordinal))
+        {
+            _lastCompactOsdIconKey = key;
+            _osdIconHost.Child = CoveIcons.Create(pathData, size, brushKey);
+        }
+        _osdIconHost.Visibility = Visibility.Visible;
     }
 
     private void RefreshVisualState(bool animate)
@@ -1025,8 +1124,7 @@ public sealed class DynamicIslandWindow : Window
             _eqBarsPanel.Visibility = Visibility.Collapsed;
             _focusCompactBadge.Visibility = Visibility.Collapsed;
 
-            _osdIconHost.Child = CoveIcons.Create(ResolveOsdIconPath(osd), 13, "NotchTextPrimary");
-            _osdIconHost.Visibility = Visibility.Visible;
+            SetCompactOsdIcon(ResolveOsdIconPath(osd), 13, "NotchTextPrimary");
             _compactLabel.Text = osd.Title;
             _compactLabel.HorizontalAlignment = HorizontalAlignment.Left;
             _compactLabel.Margin = new Thickness(0, 0, 4, 0);
@@ -1077,16 +1175,16 @@ public sealed class DynamicIslandWindow : Window
                 _compactLabel.Visibility = Visibility.Visible;
                 _eqBarsPanel.Visibility = _mediaSnap.IsPlaying ? Visibility.Visible : Visibility.Collapsed;
 
-                var bmp = BitmapHelper.FromBytes(_mediaSnap.ThumbnailBytes, decodePixelWidth: 48);
+                var bmp = GetCachedMiniArt(_mediaSnap.ThumbnailBytes);
                 if (bmp is not null)
                 {
-                    _miniArt.Source = bmp;
+                    if (!ReferenceEquals(_miniArt.Source, bmp))
+                        _miniArt.Source = bmp;
                     _miniArtHost.Visibility = Visibility.Visible;
                 }
                 else
                 {
-                    _osdIconHost.Child = CoveIcons.Create(CoveIcons.Music, 12, "NotchAccentBrush");
-                    _osdIconHost.Visibility = Visibility.Visible;
+                    SetCompactOsdIcon(CoveIcons.Music, 12, "NotchAccentBrush");
                     _miniArtHost.Visibility = Visibility.Collapsed;
                 }
 
@@ -1111,8 +1209,7 @@ public sealed class DynamicIslandWindow : Window
                 _compactSplitGrid.Visibility = Visibility.Visible;
                 _miniArtHost.Visibility = Visibility.Collapsed;
                 _eqBarsPanel.Visibility = Visibility.Collapsed;
-                _osdIconHost.Child = CoveIcons.Create(CoveIcons.Timer, 12, "NotchAccentBrush");
-                _osdIconHost.Visibility = Visibility.Visible;
+                SetCompactOsdIcon(CoveIcons.Timer, 12, "NotchAccentBrush");
                 _compactLabel.Visibility = Visibility.Collapsed;
                 SetCapsuleOpacity(1.0);
             }
@@ -1122,8 +1219,7 @@ public sealed class DynamicIslandWindow : Window
                 _compactSplitGrid.Visibility = Visibility.Visible;
                 _miniArtHost.Visibility = Visibility.Collapsed;
                 _eqBarsPanel.Visibility = Visibility.Collapsed;
-                _osdIconHost.Child = CoveIcons.Create(CoveIcons.Folder, 12.5, "NotchAccentBrush");
-                _osdIconHost.Visibility = Visibility.Visible;
+                SetCompactOsdIcon(CoveIcons.Folder, 12.5, "NotchAccentBrush");
                 _compactLabel.Text = $"{_shelfFiles.Count} on shelf";
                 _compactLabel.HorizontalAlignment = HorizontalAlignment.Center;
                 _compactLabel.Margin = new Thickness(2, 0, 4, 0);
@@ -1149,7 +1245,8 @@ public sealed class DynamicIslandWindow : Window
             ? new Thickness(4, 0, 10, 0)
             : new Thickness(10, 0, 10, 0);
 
-        RefreshHeaderStatus();
+        if (_isExpanded)
+            RefreshHeaderStatus();
 
         if (animate)
             AnimateCapsuleGeometry(_isExpanded ? SpringConfig.OsdMorph : SpringConfig.NotchClose);
@@ -1227,12 +1324,17 @@ public sealed class DynamicIslandWindow : Window
     private double MeasureTextWidth(string text, double fontSize, FontWeight weight, double maxWidth)
     {
         if (string.IsNullOrEmpty(text)) return 0;
+        var typeface = weight == FontWeights.SemiBold
+            ? UiTypefaceSemiBold
+            : weight == FontWeights.Medium
+                ? UiTypefaceMedium
+                : UiTypefaceRegular;
         var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         var ft = new FormattedText(
             text,
             CultureInfo.CurrentUICulture,
             FlowDirection.LeftToRight,
-            new Typeface(new FontFamily("Segoe UI Variable Text, Segoe UI"), FontStyles.Normal, weight, FontStretches.Normal),
+            typeface,
             fontSize,
             Brushes.White,
             dpi);
@@ -1244,6 +1346,14 @@ public sealed class DynamicIslandWindow : Window
         var (tw, th, tr) = ComputeTargetGeometry();
         bool isMacNotch = _settingsStore.Current.Notch.Style == NotchVisualStyle.MacNotch;
         double targetExpand = _isExpanded ? 1.0 : 0.0;
+
+        if (_lastGeomTarget == (tw, th, tr, targetExpand, isMacNotch) &&
+            _widthSpring.IsSettled && _heightSpring.IsSettled &&
+            _radiusSpring.IsSettled && _expandSpring.IsSettled)
+        {
+            return;
+        }
+        _lastGeomTarget = (tw, th, tr, targetExpand, isMacNotch);
 
         _springHost.RespectReduceMotion = _settingsStore.Current.Theme.RespectReduceMotion;
         _springHost.Animate(_widthSpring, tw, w =>
@@ -1265,7 +1375,7 @@ public sealed class DynamicIslandWindow : Window
                 ? new CornerRadius(0, 0, cr, cr)
                 : new CornerRadius(cr);
             _capsuleBorder.CornerRadius = radius;
-            _capsuleShadow.CornerRadius = radius;
+            SetCapsuleShadowCornerRadius(cr, isMacNotch);
             _ambientWash.CornerRadius = radius;
         }, config);
 
@@ -1284,11 +1394,28 @@ public sealed class DynamicIslandWindow : Window
         }, config);
     }
 
+    private void SetCapsuleShadowCornerRadius(double cr, bool isMacNotch)
+    {
+        if (isMacNotch)
+        {
+            _capsuleShadowNear.CornerRadius = new CornerRadius(0, 0, cr + 1.5, cr + 1.5);
+            _capsuleShadowMid.CornerRadius = new CornerRadius(0, 0, cr + 3.5, cr + 3.5);
+            _capsuleShadowFar.CornerRadius = new CornerRadius(0, 0, cr + 6.0, cr + 6.0);
+        }
+        else
+        {
+            _capsuleShadowNear.CornerRadius = new CornerRadius(cr + 1.5);
+            _capsuleShadowMid.CornerRadius = new CornerRadius(cr + 3.5);
+            _capsuleShadowFar.CornerRadius = new CornerRadius(cr + 6.0);
+        }
+    }
+
     private void SnapCapsuleGeometry()
     {
         var (tw, th, tr) = ComputeTargetGeometry();
         bool isMacNotch = _settingsStore.Current.Notch.Style == NotchVisualStyle.MacNotch;
         double exp = _isExpanded ? 1.0 : 0.0;
+        _lastGeomTarget = (tw, th, tr, exp, isMacNotch);
 
         _widthSpring.SnapTo(tw);
         _heightSpring.SnapTo(th);
@@ -1302,7 +1429,7 @@ public sealed class DynamicIslandWindow : Window
 
         var snapRadius = isMacNotch ? new CornerRadius(0, 0, tr, tr) : new CornerRadius(tr);
         _capsuleBorder.CornerRadius = snapRadius;
-        _capsuleShadow.CornerRadius = snapRadius;
+        SetCapsuleShadowCornerRadius(tr, isMacNotch);
         _ambientWash.CornerRadius = snapRadius;
 
         _compactStrip.Opacity = _isExpanded ? 0.0 : 1.0;
@@ -1314,9 +1441,21 @@ public sealed class DynamicIslandWindow : Window
 
     private void RefreshHeaderStatus()
     {
+        bool showPrivacy = _settingsStore.Current.Notch.ShowPrivacyIndicators && (_privacySnap.IsMicInUse || _privacySnap.IsCameraInUse);
+        bool isLive = (_activeView == IslandView.Media && _mediaSnap.HasSession && _mediaSnap.IsPlaying) ||
+                      (_activeView == IslandView.Focus && _focus.IsRunning);
+
+        string sig = showPrivacy
+            ? $"P|{_privacySnap.IsCameraInUse}|{_privacySnap.CameraAppName}|{_privacySnap.IsMicInUse}|{_privacySnap.MicAppName}|{_privacySnap.IsMicMuted}"
+            : $"V|{(int)_activeView}|{_mediaSnap.HasSession}|{isLive}";
+
+        if (string.Equals(sig, _lastHeaderSignature, StringComparison.Ordinal))
+            return;
+        _lastHeaderSignature = sig;
+
         _headerStatusStack.Children.Clear();
 
-        if (_settingsStore.Current.Notch.ShowPrivacyIndicators && (_privacySnap.IsMicInUse || _privacySnap.IsCameraInUse))
+        if (showPrivacy)
         {
             var dot = new Ellipse
             {
@@ -1373,8 +1512,6 @@ public sealed class DynamicIslandWindow : Window
         }
 
         // Clean status indicator dot on active media/focus
-        bool isLive = (_activeView == IslandView.Media && _mediaSnap.HasSession && _mediaSnap.IsPlaying) ||
-                      (_activeView == IslandView.Focus && _focus.IsRunning);
         if (isLive)
         {
             var liveDot = new Ellipse
@@ -1465,12 +1602,12 @@ public sealed class DynamicIslandWindow : Window
 
         coverGlow = new Border
         {
-            Width = 52,
-            Height = 52,
-            CornerRadius = new CornerRadius(12),
+            Width = 74,
+            Height = 74,
+            Margin = new Thickness(-9),
+            CornerRadius = new CornerRadius(37),
             IsHitTestVisible = false,
-            Opacity = 0.0,
-            Effect = new BlurEffect { Radius = 14 }
+            Opacity = 0.0
         };
 
         coverImage = new Image { Width = 56, Height = 56, Stretch = Stretch.UniformToFill };
@@ -1560,13 +1697,17 @@ public sealed class DynamicIslandWindow : Window
         };
         for (int i = 0; i < _expandedEqBars.Length; i++)
         {
+            var scale = new ScaleTransform(1.0, 0.375);
+            _expandedEqScales[i] = scale;
             var bar = new Border
             {
                 Width = 2.5,
-                Height = 6,
+                Height = 16,
                 CornerRadius = new CornerRadius(1.25),
                 Margin = new Thickness(i == 0 ? 0 : 2, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = scale
             };
             bar.SetResourceReference(Border.BackgroundProperty, "NotchAccentBrush");
             _expandedEqBars[i] = bar;
@@ -1942,30 +2083,28 @@ public sealed class DynamicIslandWindow : Window
         }
     }
 
-    private Border BuildShelfChip(string path)
+    private Border BuildShelfChip(string path, int shelfGen)
     {
         bool isImg = IsImageFile(path);
+        bool hasCached = _shelfMetaCache.TryGetValue(path, out var cachedMeta);
+
         var row = new Grid();
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        Image? thumbImg = null;
+        Border? nonImgBadge = null;
         UIElement thumb;
-        if (isImg && File.Exists(path))
+        if (isImg)
         {
-            var img = new Image { Width = 24, Height = 24, Stretch = Stretch.UniformToFill };
-            try
+            thumbImg = new Image
             {
-                var bi = new BitmapImage();
-                bi.BeginInit();
-                bi.CacheOption = BitmapCacheOption.OnLoad;
-                bi.DecodePixelWidth = 48;
-                bi.UriSource = new Uri(path);
-                bi.EndInit();
-                bi.Freeze();
-                img.Source = bi;
-            }
-            catch { }
+                Width = 24,
+                Height = 24,
+                Stretch = Stretch.UniformToFill,
+                Source = hasCached ? cachedMeta.Thumb : null
+            };
             var thumbBorder = new Border
             {
                 Width = 24,
@@ -1974,26 +2113,27 @@ public sealed class DynamicIslandWindow : Window
                 BorderThickness = new Thickness(0.5),
                 BorderBrush = ArtRimBrush,
                 HorizontalAlignment = HorizontalAlignment.Left,
-                Child = img
+                Child = thumbImg
             };
+            thumbBorder.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
             CoveUiChrome.AttachRoundedClip(thumbBorder, 5);
             thumb = thumbBorder;
         }
         else
         {
-            var badge = new Border
+            nonImgBadge = new Border
             {
                 Width = 24,
                 Height = 24,
                 CornerRadius = new CornerRadius(5),
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Child = CoveIcons.Create(
-                    Directory.Exists(path) ? CoveIcons.Folder : CoveIcons.FileDoc,
+                    hasCached && cachedMeta.IsDir ? CoveIcons.Folder : CoveIcons.FileDoc,
                     13,
                     "NotchTextSecondary")
             };
-            badge.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
-            thumb = badge;
+            nonImgBadge.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
+            thumb = nonImgBadge;
         }
 
         var meta = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
@@ -2009,15 +2149,47 @@ public sealed class DynamicIslandWindow : Window
         name.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextPrimary");
         meta.Children.Add(name);
 
-        string sizeLabel = FormatFileSize(path);
-        if (!string.IsNullOrEmpty(sizeLabel))
+        var sub = new TextBlock
         {
-            var sub = new TextBlock { Text = sizeLabel, FontSize = 9.5 };
-            sub.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-            sub.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextMuted");
-            meta.Children.Add(sub);
-        }
+            Text = hasCached ? cachedMeta.SizeLabel : string.Empty,
+            FontSize = 9.5,
+            Visibility = hasCached && !string.IsNullOrEmpty(cachedMeta.SizeLabel) ? Visibility.Visible : Visibility.Collapsed
+        };
+        sub.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        sub.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextMuted");
+        meta.Children.Add(sub);
         Grid.SetColumn(meta, 1);
+
+        if (!hasCached)
+        {
+            _ = Task.Run(() => LoadShelfEntryMetadata(path, isImg)).ContinueWith(t =>
+            {
+                if (_isClosed || t.IsFaulted || t.IsCanceled)
+                    return;
+                var loaded = t.Result;
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (_isClosed) return;
+                    if (_shelfMetaCache.Count >= MaxShelfMetaCache && !_shelfMetaCache.ContainsKey(path))
+                        _shelfMetaCache.Clear();
+                    _shelfMetaCache[path] = loaded;
+
+                    if (shelfGen != _shelfGen)
+                        return;
+
+                    if (thumbImg is not null && loaded.Thumb is not null)
+                        thumbImg.Source = loaded.Thumb;
+                    else if (nonImgBadge is not null && loaded.IsDir)
+                        nonImgBadge.Child = CoveIcons.Create(CoveIcons.Folder, 13, "NotchTextSecondary");
+
+                    if (!string.IsNullOrEmpty(loaded.SizeLabel))
+                    {
+                        sub.Text = loaded.SizeLabel;
+                        sub.Visibility = Visibility.Visible;
+                    }
+                });
+            }, TaskScheduler.Default);
+        }
 
         var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         if (isImg)
@@ -2031,6 +2203,7 @@ public sealed class DynamicIslandWindow : Window
         btns.Children.Add(MakeMiniShelfIcon(CoveIcons.Close, "Remove", () =>
         {
             _shelfFiles.Remove(path);
+            _shelfMetaCache.Remove(path);
             RefreshShelf();
         }));
         Grid.SetColumn(btns, 2);
@@ -2074,6 +2247,36 @@ public sealed class DynamicIslandWindow : Window
             }
         };
         return chip;
+    }
+
+    private static (BitmapSource? Thumb, string SizeLabel, bool IsDir) LoadShelfEntryMetadata(string path, bool isImg)
+    {
+        bool isDir = false;
+        try { isDir = Directory.Exists(path); } catch { }
+
+        string sizeLabel = isDir ? "Folder" : FormatFileSize(path);
+        BitmapSource? thumb = null;
+        if (isImg && !isDir)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    var bi = new BitmapImage();
+                    bi.BeginInit();
+                    bi.CacheOption = BitmapCacheOption.OnLoad;
+                    bi.DecodePixelWidth = 48;
+                    bi.StreamSource = fs;
+                    bi.EndInit();
+                    bi.Freeze();
+                    thumb = bi;
+                }
+            }
+            catch { }
+        }
+
+        return (thumb, sizeLabel, isDir);
     }
 
     private Border MakeMiniShelfIcon(string iconPath, string tooltip, Action onClick)
@@ -2295,7 +2498,12 @@ public sealed class DynamicIslandWindow : Window
     private void UpdateFocusRingGeometry(double progress01)
     {
         double clamped = Math.Clamp(progress01, 0.0, 1.0);
-        if (clamped <= 0.002)
+        int bucket = clamped <= 0.002 ? 0 : (int)Math.Round(clamped * 200.0);
+        if (bucket == _lastFocusRingBucket)
+            return;
+        _lastFocusRingBucket = bucket;
+
+        if (bucket == 0)
         {
             _focusRingArc.Data = null;
             return;
@@ -2337,6 +2545,19 @@ public sealed class DynamicIslandWindow : Window
         }
     }
 
+    private void UpdatePlayPauseIcon(bool isPlaying)
+    {
+        if (_lastPlayPausePlaying == isPlaying)
+            return;
+        _lastPlayPausePlaying = isPlaying;
+        _playPauseIconHost.Child = CoveIcons.Create(
+            isPlaying ? CoveIcons.PauseFilled : CoveIcons.PlayFilled,
+            14,
+            "NotchTextPrimary",
+            filled: true,
+            opticalOffsetX: isPlaying ? 0 : 1.5);
+    }
+
     private void UpdateMediaUi()
     {
         if (!_mediaSnap.HasSession)
@@ -2347,11 +2568,15 @@ public sealed class DynamicIslandWindow : Window
             _coverFallback.Visibility = Visibility.Visible;
             _coverGlow.Opacity = 0.0;
             _expandedEqPanel.Visibility = Visibility.Collapsed;
-            _playPauseIconHost.Child = CoveIcons.Create(CoveIcons.PlayFilled, 14, "NotchTextPrimary", filled: true, opticalOffsetX: 1.5);
+            UpdatePlayPauseIcon(isPlaying: false);
             _seekSlider.IsEnabled = false;
             _seekSlider.Value = 0;
             _elapsedText.Text = "0:00";
             _durationText.Text = "0:00";
+            _lastElapsedSecond = -1;
+            _lastLyricIdx = int.MinValue;
+            _lastArtColorKey = string.Empty;
+            _ambientColorGeneration++;
             _lyricsContainer.Visibility = Visibility.Collapsed;
             _albumAccentColor = null;
             UpdateEqBarTint(null);
@@ -2362,15 +2587,11 @@ public sealed class DynamicIslandWindow : Window
         _titleText.Text = _mediaSnap.Title;
         _artistText.Text = string.IsNullOrWhiteSpace(_mediaSnap.Artist) ? _mediaSnap.Album : _mediaSnap.Artist;
         _expandedEqPanel.Visibility = _mediaSnap.IsPlaying ? Visibility.Visible : Visibility.Collapsed;
-        _playPauseIconHost.Child = CoveIcons.Create(
-            _mediaSnap.IsPlaying ? CoveIcons.PauseFilled : CoveIcons.PlayFilled,
-            14,
-            "NotchTextPrimary",
-            filled: true,
-            opticalOffsetX: _mediaSnap.IsPlaying ? 0 : 1.5);
+        UpdatePlayPauseIcon(_mediaSnap.IsPlaying);
 
-        var bmp = BitmapHelper.FromBytes(_mediaSnap.ThumbnailBytes, decodePixelWidth: 128);
-        _coverImage.Source = bmp;
+        var bmp = GetCachedCoverArt(_mediaSnap.ThumbnailBytes);
+        if (!ReferenceEquals(_coverImage.Source, bmp))
+            _coverImage.Source = bmp;
         _coverFallback.Visibility = bmp is null ? Visibility.Visible : Visibility.Collapsed;
 
         UpdateAlbumAmbientTint(bmp);
@@ -2390,23 +2611,26 @@ public sealed class DynamicIslandWindow : Window
         string key = $"{_mediaSnap.Artist}|{_mediaSnap.Title}";
         if (string.Equals(key, _lastArtColorKey, StringComparison.Ordinal)) return;
         _lastArtColorKey = key;
+        int gen = ++_ambientColorGeneration;
 
         if (bmp is null)
         {
             _albumAccentColor = null;
             _ambientWash.Background = null;
-            _ambientWash.Opacity = 0;
+            AnimateOpacity(_ambientWash, 0.0, 0);
             _coverGlow.Opacity = 0;
             UpdateEqBarTint(null);
             return;
         }
 
-        try
+        // Offload pixel scanning to background thread (bmp is frozen by BitmapHelper.FromBytes)
+        _ = Task.Run(() =>
         {
-            var color = SampleVibrantColor(bmp);
-            _albumAccentColor = color;
+            Color color;
+            try { color = SampleVibrantColor(bmp); }
+            catch { color = Color.FromRgb(91, 164, 255); }
 
-            // Diagonal LinearGradientBrush avoids WPF MilCore's RadialGradientBrush white-ring artifact
+            // Build & freeze brushes on background thread to avoid UI allocations
             var grad = new LinearGradientBrush
             {
                 StartPoint = new Point(0.0, 0.0),
@@ -2419,22 +2643,41 @@ public sealed class DynamicIslandWindow : Window
                 }
             };
             grad.Freeze();
-            _ambientWash.Background = grad;
 
-            var glowBrush = new SolidColorBrush(Color.FromArgb(140, color.R, color.G, color.B));
+            // Soft radial halo replaces BlurEffect (zero GPU/SW blur shader pass)
+            var glowBrush = new RadialGradientBrush
+            {
+                Center = new Point(0.5, 0.5),
+                GradientOrigin = new Point(0.5, 0.5),
+                RadiusX = 0.5,
+                RadiusY = 0.5,
+                GradientStops = new GradientStopCollection
+                {
+                    new(Color.FromArgb(140, color.R, color.G, color.B), 0.0),
+                    new(Color.FromArgb(64, color.R, color.G, color.B), 0.55),
+                    new(Color.FromArgb(0, color.R, color.G, color.B), 1.0)
+                }
+            };
             glowBrush.Freeze();
-            _coverGlow.Background = glowBrush;
-            _coverGlow.Opacity = 0.52;
 
-            UpdateEqBarTint(LiftForDarkSurface(color));
-            AnimateOpacity(_ambientWash, _activeView == IslandView.Media ? 1.0 : 0.0, 220);
-        }
-        catch
-        {
-            _ambientWash.Opacity = 0;
-            _coverGlow.Opacity = 0;
-            UpdateEqBarTint(null);
-        }
+            Color lifted = LiftForDarkSurface(color);
+
+            if (_isClosed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                return;
+
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_isClosed || gen != _ambientColorGeneration)
+                    return;
+
+                _albumAccentColor = color;
+                _ambientWash.Background = grad;
+                _coverGlow.Background = glowBrush;
+                _coverGlow.Opacity = 0.55;
+                UpdateEqBarTint(lifted);
+                AnimateOpacity(_ambientWash, _activeView == IslandView.Media ? 1.0 : 0.0, 220);
+            });
+        });
     }
 
     private void UpdateEqBarTint(Color? liftedColor)
@@ -2512,44 +2755,69 @@ public sealed class DynamicIslandWindow : Window
 
     private void RefreshSessionSwitcher()
     {
-        _sessionSwitcherRow.Children.Clear();
-        var sessions = _media.GetSessions();
-        if (sessions.Count <= 1)
+        if (_isClosed) return;
+        int gen = Interlocked.Increment(ref _sessionSwitcherGen);
+        _ = Task.Run(async () =>
         {
-            _sessionSwitcherRow.Visibility = Visibility.Collapsed;
-            return;
-        }
+            IReadOnlyList<MediaSessionSummary> sessions;
+            try
+            {
+                sessions = await _media.GetSessionsAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                return;
+            }
 
-        _sessionSwitcherRow.Visibility = Visibility.Visible;
-        foreach (var s in sessions.Take(3))
-        {
-            string sid = s.Id;
-            var chipLbl = new TextBlock
-            {
-                Text = s.AppName,
-                FontSize = 10,
-                FontWeight = s.IsActive ? FontWeights.SemiBold : FontWeights.Normal
-            };
-            chipLbl.SetResourceReference(TextBlock.ForegroundProperty, s.IsActive ? "NotchTextPrimary" : "NotchTextSecondary");
+            if (_isClosed || gen != Volatile.Read(ref _sessionSwitcherGen))
+                return;
 
-            var chip = new Border
+            _ = Dispatcher.BeginInvoke(() =>
             {
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(6, 2, 6, 2),
-                Margin = new Thickness(0, 0, 4, 0),
-                BorderThickness = new Thickness(0.5),
-                BorderBrush = SubtleTileBorderBrush,
-                Cursor = Cursors.Hand,
-                Child = chipLbl
-            };
-            chip.SetResourceReference(Border.BackgroundProperty, s.IsActive ? "NotchAccentSoftFill" : "NotchSubtleFill");
-            chip.MouseLeftButtonUp += (_, e) =>
-            {
-                e.Handled = true;
-                _ = _media.SelectSessionAsync(sid);
-            };
-            _sessionSwitcherRow.Children.Add(chip);
-        }
+                if (_isClosed || gen != Volatile.Read(ref _sessionSwitcherGen))
+                    return;
+
+                _sessionSwitcherRow.Children.Clear();
+                if (sessions.Count <= 1)
+                {
+                    _sessionSwitcherRow.Visibility = Visibility.Collapsed;
+                    return;
+                }
+
+                _sessionSwitcherRow.Visibility = Visibility.Visible;
+                int limit = Math.Min(3, sessions.Count);
+                for (int i = 0; i < limit; i++)
+                {
+                    var s = sessions[i];
+                    string sid = s.Id;
+                    var chipLbl = new TextBlock
+                    {
+                        Text = s.AppName,
+                        FontSize = 10,
+                        FontWeight = s.IsActive ? FontWeights.SemiBold : FontWeights.Normal
+                    };
+                    chipLbl.SetResourceReference(TextBlock.ForegroundProperty, s.IsActive ? "NotchTextPrimary" : "NotchTextSecondary");
+
+                    var chip = new Border
+                    {
+                        CornerRadius = new CornerRadius(6),
+                        Padding = new Thickness(6, 2, 6, 2),
+                        Margin = new Thickness(0, 0, 4, 0),
+                        BorderThickness = new Thickness(0.5),
+                        BorderBrush = SubtleTileBorderBrush,
+                        Cursor = Cursors.Hand,
+                        Child = chipLbl
+                    };
+                    chip.SetResourceReference(Border.BackgroundProperty, s.IsActive ? "NotchAccentSoftFill" : "NotchSubtleFill");
+                    chip.MouseLeftButtonUp += (_, e) =>
+                    {
+                        e.Handled = true;
+                        _ = _media.SelectSessionAsync(sid);
+                    };
+                    _sessionSwitcherRow.Children.Add(chip);
+                }
+            });
+        });
     }
 
     private void UpdatePrivacyUi()
@@ -2585,41 +2853,77 @@ public sealed class DynamicIslandWindow : Window
         var pos = _mediaSnap.EstimatedPosition;
         if (!_isDraggingSeek && _mediaSnap.Duration > TimeSpan.Zero)
             _seekSlider.Value = Math.Clamp(pos.TotalSeconds, 0, _mediaSnap.Duration.TotalSeconds);
-        _elapsedText.Text = FormatTime(pos);
+
+        int wholeSec = (int)pos.TotalSeconds;
+        if (wholeSec != _lastElapsedSecond)
+        {
+            _lastElapsedSecond = wholeSec;
+            _elapsedText.Text = FormatTime(pos);
+        }
 
         bool showLyrics = HasActiveLyricsToShow();
         bool wasVisible = _lyricsContainer.Visibility == Visibility.Visible;
-        _lyricsContainer.Visibility = showLyrics ? Visibility.Visible : Visibility.Collapsed;
+        if (wasVisible != showLyrics)
+            _lyricsContainer.Visibility = showLyrics ? Visibility.Visible : Visibility.Collapsed;
 
         if (showLyrics)
         {
             int idx = _lyricsDoc.FindActiveLineIndex(pos);
-            _lyricPrev.Text = idx > 0 ? _lyricsDoc.SyncedLines[idx - 1].Text : string.Empty;
-            _lyricCurrent.Text = idx >= 0 ? _lyricsDoc.SyncedLines[idx].Text : _lyricsDoc.SyncedLines[0].Text;
-            _lyricNext.Text = idx + 1 < _lyricsDoc.SyncedLines.Count ? _lyricsDoc.SyncedLines[idx + 1].Text : string.Empty;
+            if (idx != _lastLyricIdx || !ReferenceEquals(_lyricsDoc, _lastLyricDocRef))
+            {
+                _lastLyricIdx = idx;
+                _lastLyricDocRef = _lyricsDoc;
+                _lyricPrev.Text = idx > 0 ? _lyricsDoc.SyncedLines[idx - 1].Text : string.Empty;
+                _lyricCurrent.Text = idx >= 0 ? _lyricsDoc.SyncedLines[idx].Text : _lyricsDoc.SyncedLines[0].Text;
+                _lyricNext.Text = idx + 1 < _lyricsDoc.SyncedLines.Count ? _lyricsDoc.SyncedLines[idx + 1].Text : string.Empty;
+            }
         }
 
         if (wasVisible != showLyrics && _isExpanded && _activeView == IslandView.Media)
             AnimateCapsuleGeometry(SpringConfig.OsdMorph);
     }
 
+    private void UpdateTickTimerState()
+    {
+        bool shouldTick = IsVisible &&
+                          _isExpanded &&
+                          _activeView == IslandView.Media &&
+                          _mediaSnap.HasSession &&
+                          _mediaSnap.IsPlaying &&
+                          !_isFullscreenHidden &&
+                          !_isClosed;
+        if (shouldTick && !_tickTimer.IsEnabled) _tickTimer.Start();
+        else if (!shouldTick && _tickTimer.IsEnabled) _tickTimer.Stop();
+    }
+
     private void UpdateEqTimerState()
     {
-        bool shouldTick = !_isFullscreenHidden && _mediaSnap.HasSession && _mediaSnap.IsPlaying && !_isClosed;
+        bool reducedMotion = _settingsStore.Current.Theme.RespectReduceMotion && !SystemParameters.ClientAreaAnimation;
+        bool shouldTick = IsVisible &&
+                          !_isFullscreenHidden &&
+                          !reducedMotion &&
+                          _mediaSnap.HasSession &&
+                          _mediaSnap.IsPlaying &&
+                          !_isClosed;
         if (shouldTick && !_eqTimer.IsEnabled) _eqTimer.Start();
         else if (!shouldTick && _eqTimer.IsEnabled) _eqTimer.Stop();
     }
 
     private void AnimateEqualizerBars()
     {
-        if (!_mediaSnap.IsPlaying) return;
+        if (!_mediaSnap.IsPlaying || !IsVisible)
+        {
+            _eqTimer.Stop();
+            return;
+        }
+
         for (int i = 0; i < _eqBars.Length; i++)
         {
             _eqPhase[i] += _eqSpeed[i];
             double wave = 0.5 + 0.5 * Math.Sin(_eqPhase[i]) * Math.Cos(_eqPhase[i] * 0.43 + i);
             double target = 2.5 + (wave * 9.5 * _eqEnvelope[i]);
             _eqCurrentH[i] += (target - _eqCurrentH[i]) * 0.40;
-            _eqBars[i].Height = Math.Clamp(_eqCurrentH[i], 2.5, 12.0);
+            _eqScales[i].ScaleY = Math.Clamp(_eqCurrentH[i] / 12.0, 2.5 / 12.0, 1.0);
         }
 
         if (_isExpanded && _activeView == IslandView.Media)
@@ -2627,7 +2931,7 @@ public sealed class DynamicIslandWindow : Window
             for (int i = 0; i < _expandedEqBars.Length; i++)
             {
                 double h = 3.5 + ((_eqCurrentH[i] / 12.0) * 12.5);
-                _expandedEqBars[i].Height = Math.Clamp(h, 3.0, 16.0);
+                _expandedEqScales[i].ScaleY = Math.Clamp(h / 16.0, 3.0 / 16.0, 1.0);
             }
         }
     }
@@ -2656,16 +2960,45 @@ public sealed class DynamicIslandWindow : Window
             if (WpfClipboard.ContainsImage())
             {
                 var img = WpfClipboard.GetImage();
-                if (img is not null)
+                if (img is not null && img.PixelWidth > 0 && img.PixelHeight > 0)
                 {
-                    string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CoveShelf");
-                    Directory.CreateDirectory(dir);
-                    string path = System.IO.Path.Combine(dir, $"Clipboard-{DateTime.Now:HHmmss}.png");
-                    var enc = new PngBitmapEncoder();
-                    enc.Frames.Add(BitmapFrame.Create(img));
-                    using (var fs = File.Create(path)) enc.Save(fs);
-                    _shelfFiles.Add(path);
-                    RefreshShelf();
+                    int width = img.PixelWidth;
+                    int height = img.PixelHeight;
+                    PixelFormat format = img.Format == PixelFormats.Bgr32 ? PixelFormats.Bgr32 : PixelFormats.Bgra32;
+                    BitmapSource source = img.Format == format
+                        ? img
+                        : new FormatConvertedBitmap(img, format, null, 0);
+                    int stride = checked(width * 4);
+                    byte[] pixels = new byte[checked(stride * height)];
+                    source.CopyPixels(pixels, stride, 0);
+
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CoveShelf");
+                            Directory.CreateDirectory(dir);
+                            string path = System.IO.Path.Combine(dir, $"Clipboard-{DateTime.Now:HHmmss}-{Environment.TickCount64 & 0xFFFF:x4}.png");
+
+                            var bmp = BitmapSource.Create(width, height, 96, 96, format, null, pixels, stride);
+                            bmp.Freeze();
+
+                            var enc = new PngBitmapEncoder();
+                            enc.Frames.Add(BitmapFrame.Create(bmp));
+                            using (var fs = File.Create(path))
+                                enc.Save(fs);
+
+                            if (_isClosed) return;
+                            _ = Dispatcher.BeginInvoke(() =>
+                            {
+                                if (_isClosed) return;
+                                if (!_shelfFiles.Contains(path, StringComparer.OrdinalIgnoreCase))
+                                    _shelfFiles.Add(path);
+                                RefreshShelf();
+                            });
+                        }
+                        catch { }
+                    });
                     return;
                 }
             }
@@ -2677,26 +3010,43 @@ public sealed class DynamicIslandWindow : Window
 
     private void ZipShelfItems()
     {
-        if (_shelfFiles.Count == 0) return;
-        try
+        if (_shelfFiles.Count == 0 || Interlocked.CompareExchange(ref _zippingInFlight, 1, 0) != 0)
+            return;
+
+        string[] snapshot = _shelfFiles.ToArray();
+        _ = Task.Run(() =>
         {
-            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CoveShelf");
-            Directory.CreateDirectory(dir);
-            string zipPath = System.IO.Path.Combine(dir, $"Cove-Bundle-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
-            using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+            try
             {
-                foreach (string item in _shelfFiles)
+                string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CoveShelf");
+                Directory.CreateDirectory(dir);
+                string zipPath = System.IO.Path.Combine(dir, $"Cove-Bundle-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+                using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
                 {
-                    if (File.Exists(item))
-                        zip.CreateEntryFromFile(item, System.IO.Path.GetFileName(item), CompressionLevel.Fastest);
+                    foreach (string item in snapshot)
+                    {
+                        if (File.Exists(item))
+                            zip.CreateEntryFromFile(item, System.IO.Path.GetFileName(item), CompressionLevel.Fastest);
+                    }
                 }
+
+                if (_isClosed) return;
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (_isClosed) return;
+                    _shelfFiles.Clear();
+                    _shelfMetaCache.Clear();
+                    _shelfFiles.Add(zipPath);
+                    RefreshShelf();
+                    _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE8B7", "Bundled to ZIP", DurationMs: 1100));
+                });
             }
-            _shelfFiles.Clear();
-            _shelfFiles.Add(zipPath);
-            RefreshShelf();
-            _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE8B7", "Bundled to ZIP", DurationMs: 1100));
-        }
-        catch { }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref _zippingInFlight, 0);
+            }
+        });
     }
 
     private async Task RunOcrOnShelfImageAsync(string path)
@@ -2753,9 +3103,12 @@ public sealed class DynamicIslandWindow : Window
             return;
         }
 
-        var anim = new DoubleAnimation(target, TimeSpan.FromMilliseconds(durationMs))
+        double from = element.Opacity;
+        element.Opacity = target;
+        var anim = new DoubleAnimation(from, target, TimeSpan.FromMilliseconds(durationMs))
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            FillBehavior = FillBehavior.Stop
         };
         element.BeginAnimation(UIElement.OpacityProperty, anim);
     }
@@ -2778,7 +3131,7 @@ public sealed class DynamicIslandWindow : Window
             CornerRadius = new CornerRadius(5),
             Margin = new Thickness(5, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
-            Background = new SolidColorBrush(Color.FromArgb(42, 255, 255, 255)),
+            Background = PrivacyHaloFill,
             ToolTip = tooltip,
             Visibility = Visibility.Collapsed,
             Child = core
@@ -2996,6 +3349,7 @@ public sealed class DynamicIslandWindow : Window
         _hoverCloseTimer.Stop();
         _tickTimer.Stop();
         _eqTimer.Stop();
+        _shelfMetaCache.Clear();
         _springHost.Dispose();
         base.OnClosed(e);
     }

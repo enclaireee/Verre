@@ -5,33 +5,83 @@ using Cove.Win32.Native;
 namespace Cove.Win32.Shell;
 
 /// <summary>
-/// Detects when a fullscreen game or video covers the primary monitor so Cove can
-/// gracefully hide and pause all visual updates (~0% CPU overhead).
+/// Event-driven detector for fullscreen games or videos covering the primary monitor so Cove can
+/// gracefully hide and pause visual updates (~0% CPU overhead). Triggers immediately on
+/// EVENT_SYSTEM_FOREGROUND and foreground EVENT_OBJECT_LOCATIONCHANGE with a low-frequency 2.5s fallback.
 /// </summary>
 public sealed class FullscreenDetector : IFullscreenDetector
 {
-    private static readonly HashSet<string> IgnoredShellClasses = new(StringComparer.OrdinalIgnoreCase)
-    {
+    private static readonly int MonitorInfoSize = Marshal.SizeOf<Win32Interop.MONITORINFO>();
+    private static readonly string[] IgnoredShellClasses =
+    [
         "Progman",
         "WorkerW",
         "Shell_TrayWnd",
         "Shell_SecondaryTrayWnd",
         "Windows.UI.Core.CoreWindow"
-    };
+    ];
 
     private readonly int _ownProcessId = Environment.ProcessId;
+    private readonly Win32Interop.WinEventDelegate _winEventDelegate;
+    private nint _foregroundHook;
+    private nint _locationHook;
+    private Timer? _debounceTimer;
     private Timer? _pollTimer;
     private int _isChecking;
+    private nint _lastFgHwnd;
+    private bool _lastFgIgnored;
     private volatile bool _isFullscreen;
     private volatile bool _disposed;
 
     public bool IsFullscreenActive => _isFullscreen;
     public event EventHandler<bool>? FullscreenStateChanged;
 
+    public FullscreenDetector()
+    {
+        _winEventDelegate = OnWinEvent;
+    }
+
     public void Start()
     {
-        if (_disposed) return;
-        _pollTimer ??= new Timer(_ => Check(), null, TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(600));
+        if (_disposed || _pollTimer is not null) return;
+
+        _debounceTimer = new Timer(_ => Check(), null, Timeout.Infinite, Timeout.Infinite);
+
+        uint flags = Win32Interop.WINEVENT_OUTOFCONTEXT | Win32Interop.WINEVENT_SKIPOWNPROCESS;
+        _foregroundHook = Win32Interop.SetWinEventHook(
+            Win32Interop.EVENT_SYSTEM_FOREGROUND,
+            Win32Interop.EVENT_SYSTEM_FOREGROUND,
+            0, _winEventDelegate, 0, 0, flags);
+
+        _locationHook = Win32Interop.SetWinEventHook(
+            Win32Interop.EVENT_OBJECT_LOCATIONCHANGE,
+            Win32Interop.EVENT_OBJECT_LOCATIONCHANGE,
+            0, _winEventDelegate, 0, 0, flags);
+
+        _pollTimer = new Timer(_ => Check(), null, TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(2500));
+    }
+
+    private void OnWinEvent(
+        nint hWinEventHook,
+        uint eventType,
+        nint hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        if (_disposed || idObject != 0 || idChild != 0 || hwnd == 0)
+            return;
+
+        if (eventType == Win32Interop.EVENT_OBJECT_LOCATIONCHANGE)
+        {
+            nint fg = Win32Interop.GetForegroundWindow();
+            if (hwnd != fg)
+                return;
+        }
+
+        try { _debounceTimer?.Change(120, Timeout.Infinite); }
+        catch (ObjectDisposedException) { }
     }
 
     private void Check()
@@ -65,13 +115,21 @@ public sealed class FullscreenDetector : IFullscreenDetector
         if (fg == 0 || !Win32Interop.IsWindowVisible(fg) || Win32Interop.IsIconic(fg))
             return false;
 
-        Win32Interop.GetWindowThreadProcessId(fg, out uint pid);
-        if (pid == (uint)_ownProcessId)
-            return false;
-
-        string cls = Win32Interop.GetWindowClassName(fg);
-        if (IgnoredShellClasses.Contains(cls))
-            return false;
+        if (fg == _lastFgHwnd)
+        {
+            if (_lastFgIgnored)
+                return false;
+        }
+        else
+        {
+            Win32Interop.GetWindowThreadProcessId(fg, out uint pid);
+            bool ignored = pid == (uint)_ownProcessId ||
+                           Win32Interop.WindowClassMatchesAny(fg, IgnoredShellClasses);
+            _lastFgHwnd = fg;
+            _lastFgIgnored = ignored;
+            if (ignored)
+                return false;
+        }
 
         // A normal maximized desktop app with standard frame (caption + resize border) is NOT fullscreen,
         // even when AppBar space reservation is disabled and the taskbar work area is expanded to monitor bottom.
@@ -90,7 +148,7 @@ public sealed class FullscreenDetector : IFullscreenDetector
             return false;
 
         nint monitor = Win32Interop.MonitorFromWindow(fg, Win32Interop.MONITOR_DEFAULTTONEAREST);
-        var info = new Win32Interop.MONITORINFO { cbSize = Marshal.SizeOf<Win32Interop.MONITORINFO>() };
+        var info = new Win32Interop.MONITORINFO { cbSize = MonitorInfoSize };
         if (!Win32Interop.GetMonitorInfo(monitor, ref info))
             return false;
 
@@ -107,7 +165,19 @@ public sealed class FullscreenDetector : IFullscreenDetector
 
     public void Dispose()
     {
+        if (_disposed) return;
         _disposed = true;
+        _debounceTimer?.Dispose();
         _pollTimer?.Dispose();
+        if (_foregroundHook != 0)
+        {
+            Win32Interop.UnhookWinEvent(_foregroundHook);
+            _foregroundHook = 0;
+        }
+        if (_locationHook != 0)
+        {
+            Win32Interop.UnhookWinEvent(_locationHook);
+            _locationHook = 0;
+        }
     }
 }

@@ -41,8 +41,16 @@ public interface ISystemTelemetryService
     bool TryKillProcess(int processId);
 }
 
+public sealed record CapturedFrame(
+    byte[] BgraPixels,
+    int Width,
+    int Height,
+    int Stride);
+
 public interface IScreenCaptureService
 {
+    CapturedFrame? CaptureMonitorFrame(DisplayMonitorInfo monitor);
+    byte[]? CropFrameToPng(CapturedFrame frame, ScreenRect cropPx);
     byte[]? CaptureMonitorPng(DisplayMonitorInfo monitor);
     byte[]? CropPng(byte[] monitorPng, ScreenRect cropPx);
     Task<string> RecognizeTextAsync(byte[] pngBytes);

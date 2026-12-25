@@ -76,12 +76,14 @@ public sealed class BatteryWidget : ITopBarWidget
     private void OnStatusChanged(object? sender, SystemToggleSnapshot snap) =>
         _triggerButton.Dispatcher.BeginInvoke(() =>
         {
+            if (_disposed) return;
             UpdateUi(snap);
-            _flyout?.Refresh(snap);
+            if (_flyout is { IsVisible: true } f)
+                f.Refresh(snap);
         });
 
     private void OnSettingsChanged(object? sender, ShellSettings settings) =>
-        _triggerButton.Dispatcher.BeginInvoke(() => UpdateUi(_systemStatus.Current));
+        _triggerButton.Dispatcher.BeginInvoke(() => { if (!_disposed) UpdateUi(_systemStatus.Current); });
 
     private void UpdateUi(SystemToggleSnapshot snap)
     {
@@ -127,10 +129,12 @@ public sealed class BatteryWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        _flyout = new BatteryFlyout(_systemStatus, _caffeine);
+        var flyout = new BatteryFlyout(_systemStatus, _caffeine);
+        flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
+        _flyout = flyout;
 
         var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_triggerButton, FlyoutAnchorAlignment.Center);
-        _flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Center);
+        flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Center);
     }
 
     public void Dispose()

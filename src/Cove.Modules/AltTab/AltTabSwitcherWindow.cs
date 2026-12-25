@@ -46,11 +46,10 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
     private readonly IWorkspaceService _workspaces;
     private readonly IWindowEffectsService _effects;
-    private readonly IIconProvider _icons;
+    private readonly IBitmapIconCache _iconCache;
     private readonly ISettingsStore _settingsStore;
     private readonly IGlobalInputService _input;
 
-    private readonly ConcurrentDictionary<string, BitmapSource?> _iconCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<nint> _closingHandles = new();
 
     private readonly SpringHost _springHost = new();
@@ -70,8 +69,10 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     private readonly ScrollViewer _scroller;
     private readonly Canvas _cardsCanvas;
     private readonly Border _selectionHalo;
+    private readonly TranslateTransform _haloTranslate = new(0, 0);
     private readonly Border _scrollTrack;
     private readonly Border _scrollThumb;
+    private readonly TranslateTransform _scrollThumbTranslate = new(0, 0);
     private readonly StackPanel _emptyState;
 
     private readonly List<CardSlot> _cards = new();
@@ -79,6 +80,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
     private IReadOnlyList<WorkspaceWindowInfo> _windows = Array.Empty<WorkspaceWindowInfo>();
     private int _selectedIndex;
+    private int _renderGen;
     private bool _showAllWorkspaces;
     private string? _sameAppFilterExe;
     private bool _isOpen;
@@ -87,17 +89,19 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     private Point _lastMousePos = new(-1, -1);
     private bool _mouseMovedSinceOpen;
     private bool _hasOverflowScroll;
+    private double _lastThumbWidth = -1;
+    private double _lastThumbOffset = -1;
 
     public AltTabSwitcherWindow(
         IWorkspaceService workspaces,
         IWindowEffectsService effects,
-        IIconProvider icons,
+        IBitmapIconCache iconCache,
         ISettingsStore settingsStore,
         IGlobalInputService input)
     {
         _workspaces = workspaces;
         _effects = effects;
-        _icons = icons;
+        _iconCache = iconCache;
         _settingsStore = settingsStore;
         _input = input;
 
@@ -271,10 +275,12 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             BorderThickness = new Thickness(1.5),
             IsHitTestVisible = false,
             SnapsToDevicePixels = true,
-            Opacity = 0
+            Opacity = 0,
+            RenderTransform = _haloTranslate
         };
         _selectionHalo.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
         _selectionHalo.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+        Canvas.SetLeft(_selectionHalo, 0);
         Canvas.SetTop(_selectionHalo, CanvasPadY - HaloExpansion);
         Panel.SetZIndex(_selectionHalo, 0);
         _cardsCanvas.Children.Add(_selectionHalo);
@@ -299,7 +305,8 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             Height = 4,
             CornerRadius = new CornerRadius(2),
             HorizontalAlignment = HorizontalAlignment.Left,
-            SnapsToDevicePixels = true
+            SnapsToDevicePixels = true,
+            RenderTransform = _scrollThumbTranslate
         };
         _scrollThumb.SetResourceReference(Border.BackgroundProperty, "ScrollThumbBrush");
 
@@ -408,13 +415,20 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         };
 
         _input.SwitcherInput += OnSwitcherInput;
-        _settingsStore.SettingsChanged += (_, s) =>
-            Dispatcher.BeginInvoke(() => _springHost.RespectReduceMotion = s.Theme.RespectReduceMotion);
+        _settingsChangedHandler = (_, s) =>
+        {
+            if (!_disposed) Dispatcher.BeginInvoke(() => _springHost.RespectReduceMotion = s.Theme.RespectReduceMotion);
+        };
+        _settingsStore.SettingsChanged += _settingsChangedHandler;
     }
 
     public void Prewarm()
     {
-        if (_prewarmed) return;
+        if (_prewarmed || _isOpen || IsVisible || IsLoaded)
+        {
+            _prewarmed = true;
+            return;
+        }
         _prewarmed = true;
         _springHost.RespectReduceMotion = _settingsStore.Current.Theme.RespectReduceMotion;
 
@@ -605,6 +619,9 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
     private void RenderCardsAndResize()
     {
+        int renderGen = ++_renderGen;
+        _lastThumbWidth = -1;
+        _lastThumbOffset = -1;
         UnregisterAllDwmThumbnails();
         _cards.Clear();
 
@@ -612,22 +629,28 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             _cardsCanvas.Children.RemoveAt(1);
 
         int activeWs = _workspaces.ActiveWorkspace;
+        string scopeBrushKey;
         if (!string.IsNullOrWhiteSpace(_sameAppFilterExe))
         {
             string appLabel = _windows.FirstOrDefault()?.AppName ?? "App";
             _scopePillText.Text = appLabel;
-            _scopeIconHost.Child = CoveIcons.Create(CoveIcons.Layers, 12, "AccentBrush", strokeThickness: 1.7);
+            scopeBrushKey = "AccentBrush";
         }
         else if (_showAllWorkspaces)
         {
             _scopePillText.Text = "All Workspaces";
-            _scopeIconHost.Child = CoveIcons.Create(CoveIcons.Layers, 12, "AccentBrush", strokeThickness: 1.7);
+            scopeBrushKey = "AccentBrush";
         }
         else
         {
             _scopePillText.Text = $"Workspace {activeWs}";
-            _scopeIconHost.Child = CoveIcons.Create(CoveIcons.Layers, 12, "TextSecondaryBrush", strokeThickness: 1.7);
+            scopeBrushKey = "TextSecondaryBrush";
         }
+
+        if (_scopeIconHost.Child is UIElement existingScopeIcon)
+            CoveIcons.SetBrushKey(existingScopeIcon, scopeBrushKey);
+        else
+            _scopeIconHost.Child = CoveIcons.Create(CoveIcons.Layers, 12, scopeBrushKey, strokeThickness: 1.7);
 
         _countText.Text = _windows.Count > 0 ? $"{_windows.Count}" : string.Empty;
 
@@ -652,7 +675,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         double x = CanvasPadX;
         for (int i = 0; i < _windows.Count; i++)
         {
-            var slot = BuildCard(_windows[i], i);
+            var slot = BuildCard(_windows[i], i, renderGen);
             Canvas.SetLeft(slot.Root, x);
             Canvas.SetTop(slot.Root, CanvasPadY);
             Panel.SetZIndex(slot.Root, 1);
@@ -696,7 +719,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         PositionOnCursorMonitor(desiredW, desiredH, verticalBias: 0.44);
     }
 
-    private CardSlot BuildCard(WorkspaceWindowInfo win, int index)
+    private CardSlot BuildCard(WorkspaceWindowInfo win, int index, int renderGen)
     {
         bool isSelected = index == _selectedIndex;
 
@@ -732,12 +755,14 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
         var previewOverlay = new Grid();
 
-        // Always construct a clean fallback visual (cached thumbnail or crisp centered app icon)
-        // so minimized, cloaked, or DWM-protected windows NEVER appear as blank empty boxes.
-        var fallbackVisual = BuildPreviewFallback(win);
+        // Construct fallback lazily ONLY when live DWM thumbnail cannot be used (or fails in RegisterDwmThumbnails)
         bool canUseLiveDwm = _settingsStore.Current.AltTab.ShowLiveThumbnails && !win.IsCloaked && !win.IsMinimized;
-        fallbackVisual.Visibility = canUseLiveDwm ? Visibility.Collapsed : Visibility.Visible;
-        previewOverlay.Children.Add(fallbackVisual);
+        UIElement? fallbackVisual = null;
+        if (!canUseLiveDwm)
+        {
+            fallbackVisual = BuildPreviewFallback(win, renderGen);
+            previewOverlay.Children.Add(fallbackVisual);
+        }
 
         previewBorder.Child = previewOverlay;
         stack.Children.Add(previewBorder);
@@ -748,20 +773,16 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
 
-        var iconBmp = GetCachedIcon(win.ExecutablePath, win.Handle, decodePx: 40);
-        if (iconBmp is not null)
+        var iconImg = new Image
         {
-            var iconImg = new Image
-            {
-                Source = iconBmp,
-                Width = 20,
-                Height = 20,
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Left
-            };
-            RenderOptions.SetBitmapScalingMode(iconImg, BitmapScalingMode.HighQuality);
-            footerGrid.Children.Add(iconImg);
-        }
+            Width = 20,
+            Height = 20,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Left
+        };
+        RenderOptions.SetBitmapScalingMode(iconImg, BitmapScalingMode.HighQuality);
+        footerGrid.Children.Add(iconImg);
+        LoadIconAsync(win.ExecutablePath, win.Handle, renderGen, bmp => iconImg.Source = bmp);
 
         string primaryLabel = !string.IsNullOrWhiteSpace(win.AppName)
             ? win.AppName
@@ -856,12 +877,12 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         closeBtn.MouseEnter += (_, _) =>
         {
             closeBtn.SetResourceReference(Border.BackgroundProperty, "StateDangerSoftFill");
-            closeBtn.Child = CoveIcons.Create(CoveIcons.Close, 10, "StateDangerBrush", strokeThickness: 1.75);
+            CoveIcons.SetBrushKey(closeIcon, "StateDangerBrush");
         };
         closeBtn.MouseLeave += (_, _) =>
         {
             closeBtn.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
-            closeBtn.Child = closeIcon;
+            CoveIcons.SetBrushKey(closeIcon, "TextSecondaryBrush");
         };
         closeBtn.MouseLeftButtonUp += (_, e) =>
         {
@@ -905,10 +926,10 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             CommitAndClose();
         };
 
-        return new CardSlot(root, previewBorder, fallbackVisual, win, canUseLiveDwm);
+        return new CardSlot(root, previewBorder, previewOverlay, fallbackVisual, win, canUseLiveDwm);
     }
 
-    private UIElement BuildPreviewFallback(WorkspaceWindowInfo win)
+    private UIElement BuildPreviewFallback(WorkspaceWindowInfo win, int renderGen)
     {
         byte[]? cachedPng = _workspaces.GetCachedThumbnailPng(win.Handle);
         var cachedBmp = BitmapHelper.FromBytes(cachedPng, decodePixelWidth: 360);
@@ -931,19 +952,20 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        var bigIconBmp = GetCachedIcon(win.ExecutablePath, win.Handle, decodePx: 96);
-        if (bigIconBmp is not null)
+        var bigIcon = new Image
         {
-            var bigIcon = new Image
-            {
-                Source = bigIconBmp,
-                Width = 40,
-                Height = 40,
-                HorizontalAlignment = HorizontalAlignment.Center
-            };
-            RenderOptions.SetBitmapScalingMode(bigIcon, BitmapScalingMode.HighQuality);
-            fallbackStack.Children.Add(bigIcon);
-        }
+            Width = 40,
+            Height = 40,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        RenderOptions.SetBitmapScalingMode(bigIcon, BitmapScalingMode.HighQuality);
+        fallbackStack.Children.Add(bigIcon);
+        LoadIconAsync(win.ExecutablePath, win.Handle, renderGen, bmp =>
+        {
+            bigIcon.Source = bmp;
+            bigIcon.Visibility = Visibility.Visible;
+        });
 
         if (win.IsMinimized || win.IsCloaked)
         {
@@ -1009,23 +1031,26 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         return title;
     }
 
-    private BitmapSource? GetCachedIcon(string? exePath, nint hwnd, int decodePx)
+    private void LoadIconAsync(string? exePath, nint hwnd, int renderGen, Action<BitmapSource> apply)
     {
-        string key = !string.IsNullOrWhiteSpace(exePath) ? $"{exePath}|{decodePx}" : $"hwnd:{hwnd}|{decodePx}";
-        if (_iconCache.TryGetValue(key, out var cached))
-            return cached;
-
-        BitmapSource? bmp = null;
-        try
+        if (_iconCache.TryGet(exePath, hwnd, decodePx: 64, out var cached))
         {
-            byte[]? png = _icons.GetAppIconPng(exePath, hwnd);
-            if (png is { Length: > 0 })
-                bmp = BitmapHelper.FromBytes(png, decodePixelWidth: decodePx);
+            if (cached is not null)
+                apply(cached);
+            return;
         }
-        catch { }
 
-        _iconCache[key] = bmp;
-        return bmp;
+        _ = _iconCache.GetOrLoadAsync(exePath, hwnd, decodePx: 64).ContinueWith(t =>
+        {
+            if (_disposed || t.Status != TaskStatus.RanToCompletion || t.Result is not { } bmp)
+                return;
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (_disposed || !_isOpen || renderGen != _renderGen)
+                    return;
+                apply(bmp);
+            });
+        }, TaskScheduler.Default);
     }
 
     private void StepSelection(int delta)
@@ -1042,15 +1067,25 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
         // Update header inspector with the selected window's icon, full title, and subtle state pill
         var selWin = _windows[_selectedIndex];
-        var selIcon = GetCachedIcon(selWin.ExecutablePath, selWin.Handle, decodePx: 32);
-        if (selIcon is not null)
+        int selIdx = _selectedIndex;
+        int gen = _renderGen;
+        if (_iconCache.TryGet(selWin.ExecutablePath, selWin.Handle, decodePx: 64, out var selIcon) && selIcon is not null)
         {
             _selectedIconImage.Source = selIcon;
             _selectedIconImage.Visibility = Visibility.Visible;
         }
         else
         {
+            _selectedIconImage.Source = null;
             _selectedIconImage.Visibility = Visibility.Collapsed;
+            LoadIconAsync(selWin.ExecutablePath, selWin.Handle, gen, bmp =>
+            {
+                if (_selectedIndex == selIdx)
+                {
+                    _selectedIconImage.Source = bmp;
+                    _selectedIconImage.Visibility = Visibility.Visible;
+                }
+            });
         }
 
         _selectedTitleText.Text = string.IsNullOrWhiteSpace(selWin.WindowTitle)
@@ -1088,20 +1123,19 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             _scrollXSpring.SnapTo(desiredScroll);
             _scroller.ScrollToHorizontalOffset(desiredScroll);
             _haloXSpring.SnapTo(haloTargetX);
-            Canvas.SetLeft(_selectionHalo, haloTargetX);
+            _haloTranslate.X = haloTargetX;
             UpdateScrollIndicator();
             UpdateAllDwmThumbnailRects();
             return;
         }
 
+        // ScrollChanged fires when ScrollToHorizontalOffset updates offset, avoiding double per-frame updates
         _springHost.Animate(_scrollXSpring, desiredScroll, sx =>
         {
             _scroller.ScrollToHorizontalOffset(sx);
-            UpdateScrollIndicator();
-            UpdateAllDwmThumbnailRects();
         }, SpringConfig.SelectionGlide);
 
-        _springHost.Animate(_haloXSpring, haloTargetX, x => Canvas.SetLeft(_selectionHalo, x), SpringConfig.SelectionGlide);
+        _springHost.Animate(_haloXSpring, haloTargetX, x => _haloTranslate.X = x, SpringConfig.SelectionGlide);
     }
 
     private void UpdateScrollIndicator()
@@ -1121,14 +1155,38 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         double progress = Math.Clamp(_scroller.HorizontalOffset / maxScroll, 0.0, 1.0);
         double leftOffset = Math.Round((trackW - thumbW) * progress);
 
-        _scrollThumb.Width = thumbW;
-        _scrollThumb.Margin = new Thickness(leftOffset, 0, 0, 0);
+        if (Math.Abs(_lastThumbWidth - thumbW) > 0.5)
+        {
+            _lastThumbWidth = thumbW;
+            _scrollThumb.Width = thumbW;
+        }
+        if (Math.Abs(_lastThumbOffset - leftOffset) > 0.5)
+        {
+            _lastThumbOffset = leftOffset;
+            _scrollThumbTranslate.X = leftOffset;
+        }
+    }
+
+    private void EnsureFallbackVisible(CardSlot slot)
+    {
+        if (slot.FallbackVisual is null)
+        {
+            var fallback = BuildPreviewFallback(slot.Window, _renderGen);
+            slot.FallbackVisual = fallback;
+            slot.PreviewOverlay.Children.Add(fallback);
+        }
+        slot.FallbackVisual.Visibility = Visibility.Visible;
     }
 
     private void RegisterDwmThumbnails()
     {
         UnregisterAllDwmThumbnails();
-        if (!_settingsStore.Current.AltTab.ShowLiveThumbnails) return;
+        if (!_settingsStore.Current.AltTab.ShowLiveThumbnails)
+        {
+            foreach (var slot in _cards)
+                EnsureFallbackVisible(slot);
+            return;
+        }
 
         nint destHwnd = new WindowInteropHelper(this).Handle;
         if (destHwnd == 0) return;
@@ -1137,21 +1195,22 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         {
             if (!slot.UseLiveDwm)
             {
-                slot.FallbackVisual.Visibility = Visibility.Visible;
+                EnsureFallbackVisible(slot);
                 continue;
             }
 
             nint thumbId = _effects.RegisterDwmThumbnail(destHwnd, slot.Window.Handle);
             if (thumbId != 0 && _effects.TryQueryDwmThumbnailSourceSize(thumbId, out int srcW, out int srcH) && srcW > 0 && srcH > 0)
             {
-                slot.FallbackVisual.Visibility = Visibility.Collapsed;
+                if (slot.FallbackVisual is not null)
+                    slot.FallbackVisual.Visibility = Visibility.Collapsed;
                 _activeThumbs.Add(new DwmThumbBinding(thumbId, slot.PreviewHost, srcW, srcH));
             }
             else
             {
                 if (thumbId != 0)
                     _effects.UnregisterDwmThumbnail(thumbId);
-                slot.FallbackVisual.Visibility = Visibility.Visible;
+                EnsureFallbackVisible(slot);
             }
         }
 
@@ -1178,12 +1237,15 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         double clipTopDip = scrollerTopLeft.Y;
         double clipBottomDip = scrollerBotRight.Y;
 
-        foreach (var binding in _activeThumbs)
+        var hiddenRect = new ScreenRect(0, 0, 1, 1);
+
+        for (int i = 0; i < _activeThumbs.Count; i++)
         {
+            var binding = _activeThumbs[i];
             var host = binding.Host;
             if (!host.IsLoaded || host.ActualWidth <= 0 || host.ActualHeight <= 0 || syncedOpacity == 0)
             {
-                _effects.UpdateDwmThumbnail(binding.ThumbHandle, new ScreenRect(0, 0, 1, 1), opacity: 0);
+                SendDwmUpdateIfChanged(binding, hiddenRect, 0, null);
                 continue;
             }
 
@@ -1227,7 +1289,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
             if (visRight - visLeft < 4 || visBottom - visTop < 4)
             {
-                _effects.UpdateDwmThumbnail(binding.ThumbHandle, new ScreenRect(0, 0, 1, 1), opacity: 0);
+                SendDwmUpdateIfChanged(binding, hiddenRect, 0, null);
                 continue;
             }
 
@@ -1253,8 +1315,25 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
                 (int)Math.Round(visRight * dpiX),
                 (int)Math.Round(visBottom * dpiY));
 
-            _effects.UpdateDwmThumbnail(binding.ThumbHandle, destPx, opacity: syncedOpacity, sourceRectPx: srcCrop);
+            SendDwmUpdateIfChanged(binding, destPx, syncedOpacity, srcCrop);
         }
+    }
+
+    private void SendDwmUpdateIfChanged(DwmThumbBinding binding, ScreenRect destPx, byte opacity, ScreenRect? srcCrop)
+    {
+        if (binding.HasSent &&
+            binding.LastDestRect == destPx &&
+            binding.LastOpacity == opacity &&
+            binding.LastSourceCrop == srcCrop)
+        {
+            return;
+        }
+
+        binding.HasSent = true;
+        binding.LastDestRect = destPx;
+        binding.LastOpacity = opacity;
+        binding.LastSourceCrop = srcCrop;
+        _effects.UpdateDwmThumbnail(binding.ThumbHandle, destPx, opacity: opacity, sourceRectPx: srcCrop);
     }
 
     private void UnregisterAllDwmThumbnails()
@@ -1294,12 +1373,20 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         {
             if (!_isOpen)
             {
+                _renderGen++;
                 UnregisterAllDwmThumbnails();
                 Hide();
+                // Release visual trees, fallback bitmaps, and header icon while hidden
+                _cards.Clear();
+                while (_cardsCanvas.Children.Count > 1)
+                    _cardsCanvas.Children.RemoveAt(1);
+                _selectedIconImage.Source = null;
+                _windows = Array.Empty<WorkspaceWindowInfo>();
             }
         });
     }
 
+    private readonly EventHandler<ShellSettings> _settingsChangedHandler;
     private bool _disposed;
 
     public void Dispose()
@@ -1308,6 +1395,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         _disposed = true;
 
         _input.SwitcherInput -= OnSwitcherInput;
+        _settingsStore.SettingsChanged -= _settingsChangedHandler;
         UnregisterAllDwmThumbnails();
         _springHost.Dispose();
         if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
@@ -1323,12 +1411,31 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         }
     }
 
-    private sealed record CardSlot(
-        Border Root,
-        Border PreviewHost,
-        UIElement FallbackVisual,
-        WorkspaceWindowInfo Window,
-        bool UseLiveDwm);
+    private sealed class CardSlot(
+        Border root,
+        Border previewHost,
+        Grid previewOverlay,
+        UIElement? fallbackVisual,
+        WorkspaceWindowInfo window,
+        bool useLiveDwm)
+    {
+        public Border Root { get; } = root;
+        public Border PreviewHost { get; } = previewHost;
+        public Grid PreviewOverlay { get; } = previewOverlay;
+        public UIElement? FallbackVisual { get; set; } = fallbackVisual;
+        public WorkspaceWindowInfo Window { get; } = window;
+        public bool UseLiveDwm { get; } = useLiveDwm;
+    }
 
-    private sealed record DwmThumbBinding(nint ThumbHandle, Border Host, int SourceWidth, int SourceHeight);
+    private sealed class DwmThumbBinding(nint thumbHandle, Border host, int sourceWidth, int sourceHeight)
+    {
+        public nint ThumbHandle { get; } = thumbHandle;
+        public Border Host { get; } = host;
+        public int SourceWidth { get; } = sourceWidth;
+        public int SourceHeight { get; } = sourceHeight;
+        public bool HasSent { get; set; }
+        public ScreenRect LastDestRect { get; set; }
+        public byte LastOpacity { get; set; }
+        public ScreenRect? LastSourceCrop { get; set; }
+    }
 }

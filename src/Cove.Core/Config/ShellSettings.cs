@@ -204,6 +204,8 @@ public interface ISettingsStore : IDisposable
     ShellSettings Current { get; }
     event EventHandler<ShellSettings>? SettingsChanged;
     void Save(ShellSettings settings);
+    void NotifyPreview(ShellSettings settings) => Save(settings);
+    void PersistCurrent() => Save(Current);
     void Reload();
 }
 
@@ -362,6 +364,25 @@ public sealed class JsonSettingsStore : ISettingsStore
             SaveInternal(settings);
         }
         SettingsChanged?.Invoke(this, settings);
+    }
+
+    public void NotifyPreview(ShellSettings settings)
+    {
+        lock (_sync)
+        {
+            if (_disposed) return;
+            Current = settings;
+        }
+        SettingsChanged?.Invoke(this, settings);
+    }
+
+    public void PersistCurrent()
+    {
+        lock (_sync)
+        {
+            if (_disposed) return;
+            SaveInternal(Current);
+        }
     }
 
     private void SaveInternal(ShellSettings settings)

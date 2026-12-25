@@ -19,8 +19,12 @@ public sealed class SystemStatusService : ISystemStatusService
 
     private readonly IShellLogger _logger;
     private readonly Timer _pollTimer;
+    private readonly object _refreshGate = new();
+    private Task? _inFlightRefresh;
     private Radio? _wifiRadio;
     private Radio? _btRadio;
+    private bool _radiosProbed;
+    private volatile bool _disposed;
 
     public SystemToggleSnapshot Current { get; private set; } = new(
         WifiAvailable: false, WifiEnabled: false,
@@ -36,16 +40,45 @@ public sealed class SystemStatusService : ISystemStatusService
         _pollTimer = new Timer(_ => _ = RefreshAsync(), null, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(10));
     }
 
-    public async Task RefreshAsync()
+    public Task RefreshAsync() => RefreshCoreAsync(forceNew: false);
+
+    private Task RefreshCoreAsync(bool forceNew)
     {
+        if (_disposed) return Task.CompletedTask;
+
+        Task? existing;
+        lock (_refreshGate)
+        {
+            if (_disposed) return Task.CompletedTask;
+            if (!forceNew && _inFlightRefresh is { IsCompleted: false } inFlight)
+                return inFlight;
+
+            existing = _inFlightRefresh;
+            var task = RunRefreshAfterAsync(forceNew ? existing : null);
+            _inFlightRefresh = task;
+            return task;
+        }
+    }
+
+    private async Task RunRefreshAfterAsync(Task? prior)
+    {
+        if (prior is not null)
+        {
+            try { await prior.ConfigureAwait(false); } catch { }
+        }
+        if (_disposed) return;
+
         try
         {
-            if (_wifiRadio is null && _btRadio is null)
+            if (!_radiosProbed)
             {
+                _radiosProbed = true;
                 var access = await Radio.RequestAccessAsync();
+                if (_disposed) return;
                 if (access == RadioAccessStatus.Allowed)
                 {
                     var radios = await Radio.GetRadiosAsync();
+                    if (_disposed) return;
                     _wifiRadio = radios.FirstOrDefault(r => r.Kind == RadioKind.WiFi);
                     _btRadio = radios.FirstOrDefault(r => r.Kind == RadioKind.Bluetooth);
                 }
@@ -55,6 +88,8 @@ public sealed class SystemStatusService : ISystemStatusService
         {
             _logger.Warn(nameof(SystemStatusService), $"Radio query skipped: {ex.Message}");
         }
+
+        if (_disposed) return;
 
         bool batteryPresent = false;
         int batteryPct = 100;
@@ -70,6 +105,8 @@ public sealed class SystemStatusService : ISystemStatusService
 
         string wifiSsid = ReadConnectedWifiName();
         WindowsPowerMode powerMode = ReadPowerMode();
+
+        if (_disposed) return;
 
         var next = new SystemToggleSnapshot(
             WifiAvailable: _wifiRadio is not null,
@@ -103,7 +140,7 @@ public sealed class SystemStatusService : ISystemStatusService
         {
             var nextState = _wifiRadio.State == RadioState.On ? RadioState.Off : RadioState.On;
             await _wifiRadio.SetStateAsync(nextState);
-            await RefreshAsync();
+            await RefreshCoreAsync(forceNew: true);
         }
         catch
         {
@@ -122,7 +159,7 @@ public sealed class SystemStatusService : ISystemStatusService
         {
             var nextState = _btRadio.State == RadioState.On ? RadioState.Off : RadioState.On;
             await _btRadio.SetStateAsync(nextState);
-            await RefreshAsync();
+            await RefreshCoreAsync(forceNew: true);
         }
         catch
         {
@@ -202,18 +239,20 @@ public sealed class SystemStatusService : ISystemStatusService
     {
         try
         {
-            Process.Start(new ProcessStartInfo("shutdown", "/i") { UseShellExecute = true });
+            using var _ = Process.Start(new ProcessStartInfo("shutdown", "/i") { UseShellExecute = true });
         }
         catch { }
     }
 
     private static void LaunchUri(string uri)
     {
-        try { Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }); } catch { }
+        try { using var _ = Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }); } catch { }
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         _pollTimer.Dispose();
     }
 }

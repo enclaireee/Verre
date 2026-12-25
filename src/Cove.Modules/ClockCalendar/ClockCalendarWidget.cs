@@ -5,6 +5,8 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Microsoft.Win32;
+using Cove.Core.Clock;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
 using Cove.Core.Focus;
@@ -27,7 +29,9 @@ public sealed class ClockCalendarWidget : ITopBarWidget
     private readonly Button _triggerButton;
     private readonly TextBlock _clockText;
     private readonly DispatcherTimer _clockTimer;
+    private readonly EventHandler _timeChangedHandler;
     private ClockCalendarFlyout? _flyout;
+    private string _lastClockText = string.Empty;
     private bool _disposed;
 
     public string Id => "clock-calendar";
@@ -61,7 +65,13 @@ public sealed class ClockCalendarWidget : ITopBarWidget
         _triggerButton.Click += (_, _) => ToggleFlyout();
 
         _clockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        _clockTimer.Tick += (_, _) => UpdateClock();
+        _clockTimer.Tick += (_, _) => UpdateClockAndSchedule();
+
+        _timeChangedHandler = (_, _) =>
+        {
+            if (!_disposed)
+                _triggerButton.Dispatcher.BeginInvoke(UpdateClockAndSchedule);
+        };
     }
 
     public object CreateView() => _triggerButton;
@@ -69,24 +79,36 @@ public sealed class ClockCalendarWidget : ITopBarWidget
     public Task StartAsync(CancellationToken cancellationToken)
     {
         _settingsStore.SettingsChanged += OnSettingsChanged;
-        _triggerButton.Dispatcher.Invoke(() =>
-        {
-            UpdateClock();
-            _clockTimer.Start();
-        });
+        SystemEvents.TimeChanged += _timeChangedHandler;
+        _triggerButton.Dispatcher.Invoke(UpdateClockAndSchedule);
         return Task.CompletedTask;
     }
 
     private void OnSettingsChanged(object? sender, ShellSettings settings) =>
-        _triggerButton.Dispatcher.BeginInvoke(UpdateClock);
+        _triggerButton.Dispatcher.BeginInvoke(UpdateClockAndSchedule);
 
-    private void UpdateClock()
+    private void UpdateClockAndSchedule()
     {
+        if (_disposed) return;
+
+        var now = DateTime.Now;
         string fmt = string.IsNullOrWhiteSpace(_settingsStore.Current.TopBar.ClockFormat)
             ? "ddd MMM d  HH:mm"
             : _settingsStore.Current.TopBar.ClockFormat;
-        try { _clockText.Text = DateTime.Now.ToString(fmt); }
-        catch { _clockText.Text = DateTime.Now.ToString("ddd MMM d  HH:mm"); }
+
+        string formatted;
+        try { formatted = now.ToString(fmt); }
+        catch { formatted = now.ToString("ddd MMM d  HH:mm"); }
+
+        if (!string.Equals(formatted, _lastClockText, StringComparison.Ordinal))
+        {
+            _lastClockText = formatted;
+            _clockText.Text = formatted;
+        }
+
+        _clockTimer.Stop();
+        _clockTimer.Interval = ClockScheduleHelper.ComputeNextTickDelay(now, fmt);
+        _clockTimer.Start();
     }
 
     private void ToggleFlyout()
@@ -98,10 +120,12 @@ public sealed class ClockCalendarWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        _flyout = new ClockCalendarFlyout(_focusTimer, _osd);
+        var flyout = new ClockCalendarFlyout(_focusTimer, _osd);
+        flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
+        _flyout = flyout;
 
         var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_triggerButton, FlyoutAnchorAlignment.Right);
-        _flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Right);
+        flyout.ShowAnchoredBelow(anchorX, bottomY, FlyoutAnchorAlignment.Right);
     }
 
     public void Dispose()
@@ -110,6 +134,7 @@ public sealed class ClockCalendarWidget : ITopBarWidget
         _disposed = true;
         _clockTimer.Stop();
         _settingsStore.SettingsChanged -= OnSettingsChanged;
+        SystemEvents.TimeChanged -= _timeChangedHandler;
         if (_flyout is { } f && !f.Dispatcher.HasShutdownStarted && !f.Dispatcher.HasShutdownFinished)
         {
             try { f.Dispatcher.Invoke(() => { if (f.IsLoaded) f.Close(); }); } catch { }
@@ -119,13 +144,19 @@ public sealed class ClockCalendarWidget : ITopBarWidget
 
     private sealed class ClockCalendarFlyout : FluidFlyoutWindow
     {
-        private static readonly (string City, string TzId)[] WorldZones =
+        private static readonly (string City, TimeZoneInfo? Zone)[] WorldZones =
         [
-            ("UTC", "UTC"),
-            ("London", "GMT Standard Time"),
-            ("New York", "Eastern Standard Time"),
-            ("Tokyo", "Tokyo Standard Time")
+            ("UTC", ResolveZone("UTC")),
+            ("London", ResolveZone("GMT Standard Time")),
+            ("New York", ResolveZone("Eastern Standard Time")),
+            ("Tokyo", ResolveZone("Tokyo Standard Time"))
         ];
+
+        private static TimeZoneInfo? ResolveZone(string id)
+        {
+            try { return TimeZoneInfo.FindSystemTimeZoneById(id); }
+            catch { return null; }
+        }
 
         private readonly FocusTimerEngine _focus;
         private readonly IOsdBus _osd;
@@ -137,6 +168,8 @@ public sealed class ClockCalendarWidget : ITopBarWidget
         private readonly TextBlock[] _worldClockValues = new TextBlock[WorldZones.Length];
         private readonly DispatcherTimer _secTimer;
         private DateTime _displayMonth;
+        private int _lastMinuteKey = -1;
+        private int _lastDayKey = -1;
 
         public ClockCalendarFlyout(FocusTimerEngine focus, IOsdBus osd)
         {
@@ -295,19 +328,25 @@ public sealed class ClockCalendarWidget : ITopBarWidget
         {
             var now = DateTime.Now;
             _liveTime.Text = now.ToString("HH:mm:ss");
-            _liveDate.Text = now.ToString("dddd, MMMM d, yyyy");
 
-            var utcNow = DateTime.UtcNow;
-            for (int i = 0; i < WorldZones.Length; i++)
+            int dayKey = (now.Year * 400) + now.DayOfYear;
+            if (dayKey != _lastDayKey)
             {
-                try
+                _lastDayKey = dayKey;
+                _liveDate.Text = now.ToString("dddd, MMMM d, yyyy");
+            }
+
+            int minuteKey = (dayKey * 1440) + (now.Hour * 60) + now.Minute;
+            if (minuteKey != _lastMinuteKey)
+            {
+                _lastMinuteKey = minuteKey;
+                var utcNow = DateTime.UtcNow;
+                for (int i = 0; i < WorldZones.Length; i++)
                 {
-                    var tz = TimeZoneInfo.FindSystemTimeZoneById(WorldZones[i].TzId);
-                    _worldClockValues[i].Text = TimeZoneInfo.ConvertTimeFromUtc(utcNow, tz).ToString("HH:mm");
-                }
-                catch
-                {
-                    _worldClockValues[i].Text = "--:--";
+                    var tz = WorldZones[i].Zone;
+                    _worldClockValues[i].Text = tz is not null
+                        ? TimeZoneInfo.ConvertTimeFromUtc(utcNow, tz).ToString("HH:mm")
+                        : "--:--";
                 }
             }
         }
@@ -379,6 +418,12 @@ public sealed class ClockCalendarWidget : ITopBarWidget
                     cursor = cursor.AddDays(1);
                 }
             }
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _secTimer.Stop();
+            base.OnClosed(e);
         }
 
         private static Button MakeNavBtn(string iconPath, string tooltip, Action onClick)

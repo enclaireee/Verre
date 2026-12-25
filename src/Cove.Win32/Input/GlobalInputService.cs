@@ -20,9 +20,10 @@ public sealed class GlobalInputService : IGlobalInputService
     private readonly IForegroundWindowService _foreground;
     private readonly IShellLogger _logger;
 
-    private readonly object _bindingsLock = new();
-    private Dictionary<HotkeyChord, string> _bindings = new();
-    private HashSet<string> _ignoredProcesses = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _lifecycleLock = new();
+    private readonly ManualResetEventSlim _hookReady = new(false);
+    private volatile BindingsSnapshot _snapshot = BindingsSnapshot.Empty;
+    private volatile Func<bool>? _escapeInterceptor;
 
     private volatile bool _bypassInFullscreen = true;
     private volatile bool _workspacesEnabled = true;
@@ -35,7 +36,7 @@ public sealed class GlobalInputService : IGlobalInputService
     private uint _hookThreadId;
     private nint _hookHandle;
     private Win32Interop.LowLevelKeyboardProc? _hookProc;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public event EventHandler<string>? HotkeyTriggered;
     public event EventHandler<SwitcherKeyEventArgs>? SwitcherInput;
@@ -47,7 +48,11 @@ public sealed class GlobalInputService : IGlobalInputService
         set => _isSwitcherActive = value;
     }
 
-    public Func<bool>? EscapeInterceptor { get; set; }
+    public Func<bool>? EscapeInterceptor
+    {
+        get => _escapeInterceptor;
+        set => _escapeInterceptor = value;
+    }
 
     public GlobalInputService(
         ISettingsStore settingsStore,
@@ -76,33 +81,38 @@ public sealed class GlobalInputService : IGlobalInputService
 
     public void Start()
     {
-        if (_hookThread is not null) return;
-
-        _hookThread = new Thread(HookThreadMain)
+        lock (_lifecycleLock)
         {
-            Name = "Cove.GlobalInputHook",
-            IsBackground = true,
-            Priority = ThreadPriority.AboveNormal
-        };
-        _hookThread.Start();
+            if (_hookThread is not null || _disposed) return;
+
+            _hookThread = new Thread(HookThreadMain)
+            {
+                Name = "Cove.GlobalInputHook",
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal
+            };
+            _hookThread.Start();
+        }
     }
 
     public void ReloadBindings(ShellSettings settings)
     {
-        var map = new Dictionary<HotkeyChord, string>();
+        var map = new Dictionary<HotkeyChord, string>(settings.Hotkeys.Bindings.Count);
+        bool hasBareShiftBinding = false;
         foreach (var kv in settings.Hotkeys.Bindings)
         {
             if (HotkeyChord.TryParse(kv.Value, out var chord))
+            {
                 map[chord] = kv.Key;
+                if (chord.Modifiers == KeyModifiers.Shift)
+                    hasBareShiftBinding = true;
+            }
         }
 
         var ignored = new HashSet<string>(settings.Hotkeys.IgnoredProcesses, StringComparer.OrdinalIgnoreCase);
 
-        lock (_bindingsLock)
-        {
-            _bindings = map;
-            _ignoredProcesses = ignored;
-        }
+        // Atomic immutable snapshot swap -> zero locks on WH_KEYBOARD_LL hot path
+        _snapshot = new BindingsSnapshot(map, ignored, hasBareShiftBinding);
 
         _bypassInFullscreen = settings.Hotkeys.BypassInFullscreen;
         _workspacesEnabled = settings.Workspaces.Enabled;
@@ -112,55 +122,66 @@ public sealed class GlobalInputService : IGlobalInputService
 
     private void HookThreadMain()
     {
-        _hookThreadId = Win32Interop.GetCurrentThreadId();
-        _hookProc = HookCallback;
-        nint hMod = Win32Interop.GetModuleHandle(null);
-        _hookHandle = Win32Interop.SetWindowsHookEx(Win32Interop.WH_KEYBOARD_LL, _hookProc, hMod, 0);
-
-        if (_hookHandle == 0)
+        try
         {
-            _logger.Error(nameof(GlobalInputService), $"Failed to install WH_KEYBOARD_LL hook (err={Marshal.GetLastWin32Error()}).");
-            return;
+            Volatile.Write(ref _hookThreadId, Win32Interop.GetCurrentThreadId());
+            _hookProc = HookCallback;
+            nint hMod = Win32Interop.GetModuleHandle(null);
+            nint handle = Win32Interop.SetWindowsHookEx(Win32Interop.WH_KEYBOARD_LL, _hookProc, hMod, 0);
+            Interlocked.Exchange(ref _hookHandle, handle);
+            _hookReady.Set();
+
+            if (handle == 0)
+            {
+                _logger.Error(nameof(GlobalInputService), $"Failed to install WH_KEYBOARD_LL hook (err={Marshal.GetLastWin32Error()}).");
+                return;
+            }
+
+            _logger.Info(nameof(GlobalInputService), "Unified low-level keyboard hook active.");
+
+            while (!_disposed && Win32Interop.GetMessage(out var msg, 0, 0, 0) > 0)
+            {
+                Win32Interop.TranslateMessage(ref msg);
+                Win32Interop.DispatchMessage(ref msg);
+            }
         }
-
-        _logger.Info(nameof(GlobalInputService), "Unified low-level keyboard hook active.");
-
-        while (Win32Interop.GetMessage(out var msg, 0, 0, 0) > 0)
+        finally
         {
-            Win32Interop.TranslateMessage(ref msg);
-            Win32Interop.DispatchMessage(ref msg);
-        }
-
-        if (_hookHandle != 0)
-        {
-            Win32Interop.UnhookWindowsHookEx(_hookHandle);
-            _hookHandle = 0;
+            _hookReady.Set();
+            nint h = Interlocked.Exchange(ref _hookHandle, 0);
+            if (h != 0)
+                Win32Interop.UnhookWindowsHookEx(h);
         }
     }
 
     private nint HookCallback(int nCode, nint wParam, nint lParam)
     {
+        nint hook = Volatile.Read(ref _hookHandle);
         if (nCode < 0)
-            return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
 
         try
         {
-            return ProcessHookEvent(nCode, wParam, lParam);
+            return ProcessHookEvent(hook, nCode, wParam, lParam);
         }
         catch (Exception ex)
         {
             _logger.Error(nameof(GlobalInputService), "WH_KEYBOARD_LL callback failed", ex);
-            return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
         }
     }
 
-    private nint ProcessHookEvent(int nCode, nint wParam, nint lParam)
+    private unsafe nint ProcessHookEvent(nint hook, int nCode, nint wParam, nint lParam)
     {
-        var info = Marshal.PtrToStructure<Win32Interop.KBDLLHOOKSTRUCT>(lParam);
+        if (lParam == 0)
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
+
+        // Zero-allocation unsafe pointer read instead of Marshal.PtrToStructure per OS keystroke
+        Win32Interop.KBDLLHOOKSTRUCT info = *(Win32Interop.KBDLLHOOKSTRUCT*)lParam;
 
         // Ignore synthetic keystrokes injected by Cove itself (VK_NONAME, Ctrl+V paste, etc.)
         if ((info.flags & LLKHF_INJECTED) != 0)
-            return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
 
         int msg = wParam.ToInt32();
         bool isKeyDown = msg is Win32Interop.WM_KEYDOWN or Win32Interop.WM_SYSKEYDOWN;
@@ -182,7 +203,7 @@ public sealed class GlobalInputService : IGlobalInputService
                     _logger.Error(nameof(GlobalInputService), "CapsLock handler threw", ex);
                 }
             });
-            return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
         }
 
         // 2. Active Alt+Tab modal switcher session handling
@@ -193,30 +214,29 @@ public sealed class GlobalInputService : IGlobalInputService
                 _isSwitcherActive = false;
                 DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.Commit));
                 ScheduleAltMenuSuppression();
-                return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+                return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
             }
 
             // Self-heal if Alt key-up was missed (e.g. UAC prompt, elevated window, or lock screen)
             if (isKeyDown)
             {
-                bool altStillDown = (info.flags & LLKHF_ALTDOWN) != 0 ||
-                                    IsKeyDown(Win32Interop.VK_LMENU) ||
-                                    IsKeyDown(Win32Interop.VK_RMENU);
+                bool altStillDown = (info.flags & LLKHF_ALTDOWN) != 0 || IsKeyDown(Win32Interop.VK_MENU);
                 if (!altStillDown)
                 {
                     _isSwitcherActive = false;
                     DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.Commit));
-                    return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+                    return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
                 }
 
-                bool shift = IsKeyDown(Win32Interop.VK_LSHIFT) || IsKeyDown(Win32Interop.VK_RSHIFT);
                 if (vk == Win32Interop.VK_TAB)
                 {
+                    bool shift = IsKeyDown(Win32Interop.VK_SHIFT);
                     DispatchSwitcher(new SwitcherKeyEventArgs(shift ? SwitcherAction.Previous : SwitcherAction.Next));
                     return 1;
                 }
                 if (vk == Win32Interop.VK_OEM_3)
                 {
+                    bool shift = IsKeyDown(Win32Interop.VK_SHIFT);
                     DispatchSwitcher(new SwitcherKeyEventArgs(shift ? SwitcherAction.SameAppPrevious : SwitcherAction.SameAppNext));
                     return 1;
                 }
@@ -259,29 +279,42 @@ public sealed class GlobalInputService : IGlobalInputService
                 }
             }
 
-            return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
         }
 
         if (!isKeyDown)
-            return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
 
         // Ignore pure modifier presses
         if (IsModifierVk(vk))
-            return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
 
-        // Allow an open Cove modal overlay (e.g. Spotlight) to dismiss cleanly on bare Escape
-        if (vk == Win32Interop.VK_ESCAPE)
+        // Lock-free fast path for Escape dismissal of open Cove overlays (e.g. Spotlight)
+        if (vk == Win32Interop.VK_ESCAPE && _escapeInterceptor is { } interceptor)
         {
-            bool ctrlDown = IsKeyDown(Win32Interop.VK_LCONTROL) || IsKeyDown(Win32Interop.VK_RCONTROL);
-            bool winDown = IsKeyDown(Win32Interop.VK_LWIN) || IsKeyDown(Win32Interop.VK_RWIN);
-            if (!ctrlDown && !winDown && EscapeInterceptor is { } interceptor && interceptor())
+            if (!IsKeyDown(Win32Interop.VK_CONTROL) &&
+                !IsKeyDown(Win32Interop.VK_LWIN) &&
+                !IsKeyDown(Win32Interop.VK_RWIN) &&
+                interceptor())
+            {
                 return 1;
+            }
         }
 
-        bool alt = (info.flags & LLKHF_ALTDOWN) != 0 || IsKeyDown(Win32Interop.VK_LMENU) || IsKeyDown(Win32Interop.VK_RMENU);
-        bool ctrl = IsKeyDown(Win32Interop.VK_LCONTROL) || IsKeyDown(Win32Interop.VK_RCONTROL);
-        bool shiftDown = IsKeyDown(Win32Interop.VK_LSHIFT) || IsKeyDown(Win32Interop.VK_RSHIFT);
+        // Minimize GetAsyncKeyState syscalls on normal typing:
+        // LLKHF_ALTDOWN is 0 syscalls, VK_CONTROL is 1 syscall, VK_LWIN/RWIN is 1-2 syscalls.
+        var snapshot = _snapshot;
+        bool alt = (info.flags & LLKHF_ALTDOWN) != 0;
+        bool ctrl = IsKeyDown(Win32Interop.VK_CONTROL);
         bool win = IsKeyDown(Win32Interop.VK_LWIN) || IsKeyDown(Win32Interop.VK_RWIN);
+
+        if (!alt && !ctrl && !win && !snapshot.HasBareShiftBinding)
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
+
+        if (!alt && ctrl)
+            alt = IsKeyDown(Win32Interop.VK_MENU);
+
+        bool shiftDown = IsKeyDown(Win32Interop.VK_SHIFT);
 
         // 3. Emergency safety hotkeys ALWAYS bypass fullscreen / ignore rules
         if (ctrl && alt && shiftDown && !win)
@@ -300,9 +333,9 @@ public sealed class GlobalInputService : IGlobalInputService
             }
         }
 
-        // 4. Fullscreen game & per-app bypass check (lock-free hot path)
-        if (ShouldBypass())
-            return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+        // 4. Fullscreen game & per-app bypass check (100% lock-free via volatile snapshot)
+        if (ShouldBypass(snapshot))
+            return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
 
         // 5. Alt+Tab / Alt+` Fluid Switcher trigger
         if (_altTabEnabled && alt && !ctrl && !win)
@@ -379,27 +412,17 @@ public sealed class GlobalInputService : IGlobalInputService
         if (shiftDown) mods |= KeyModifiers.Shift;
         if (win) mods |= KeyModifiers.Win;
 
-        if (mods != KeyModifiers.None)
+        if (mods != KeyModifiers.None && snapshot.Bindings.TryGetValue(new HotkeyChord(mods, vk), out string? actionId))
         {
-            var chord = new HotkeyChord(mods, vk);
-            string? actionId = null;
-            lock (_bindingsLock)
-            {
-                _bindings.TryGetValue(chord, out actionId);
-            }
-
-            if (actionId is not null)
-            {
-                DispatchHotkey(actionId);
-                if (alt) ScheduleAltMenuSuppression();
-                return 1;
-            }
+            DispatchHotkey(actionId);
+            if (alt) ScheduleAltMenuSuppression();
+            return 1;
         }
 
-        return Win32Interop.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+        return Win32Interop.CallNextHookEx(hook, nCode, wParam, lParam);
     }
 
-    private bool ShouldBypass()
+    private bool ShouldBypass(BindingsSnapshot snapshot)
     {
         if (_bypassInFullscreen && _fullscreen.IsFullscreenActive)
             return true;
@@ -408,10 +431,7 @@ public sealed class GlobalInputService : IGlobalInputService
         if (string.IsNullOrWhiteSpace(proc))
             return false;
 
-        lock (_bindingsLock)
-        {
-            return _ignoredProcesses.Contains(proc);
-        }
+        return snapshot.IgnoredProcesses.Contains(proc);
     }
 
     private static bool IsKeyDown(int vk) => (Win32Interop.GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -453,10 +473,44 @@ public sealed class GlobalInputService : IGlobalInputService
         _settingsStore.SettingsChanged -= OnSettingsChanged;
         _foreground.ForegroundChanged -= OnForegroundChanged;
 
-        if (_hookThreadId != 0)
+        Thread? thread;
+        lock (_lifecycleLock)
+            thread = _hookThread;
+
+        if (thread is not null)
         {
-            Win32Interop.PostThreadMessage(_hookThreadId, Win32Interop.WM_QUIT, 0, 0);
-            _hookThread?.Join(500);
+            if (Volatile.Read(ref _hookThreadId) == 0)
+            {
+                try { _hookReady.Wait(200); } catch { }
+            }
+
+            uint tid = Volatile.Read(ref _hookThreadId);
+            if (tid != 0)
+                Win32Interop.PostThreadMessage(tid, Win32Interop.WM_QUIT, 0, 0);
+
+            thread.Join(500);
         }
+
+        // Guaranteed fallback unhook if thread was still exiting or blocked
+        nint remainingHook = Interlocked.Exchange(ref _hookHandle, 0);
+        if (remainingHook != 0)
+            Win32Interop.UnhookWindowsHookEx(remainingHook);
+
+        _hookReady.Dispose();
+    }
+
+    private sealed class BindingsSnapshot(
+        Dictionary<HotkeyChord, string> bindings,
+        HashSet<string> ignoredProcesses,
+        bool hasBareShiftBinding)
+    {
+        public static readonly BindingsSnapshot Empty = new(
+            new Dictionary<HotkeyChord, string>(),
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            hasBareShiftBinding: false);
+
+        public Dictionary<HotkeyChord, string> Bindings { get; } = bindings;
+        public HashSet<string> IgnoredProcesses { get; } = ignoredProcesses;
+        public bool HasBareShiftBinding { get; } = hasBareShiftBinding;
     }
 }

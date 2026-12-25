@@ -38,8 +38,10 @@ public partial class App : Application
     private CaptureSuiteCoordinator? _captureSuite;
     private SettingsWindow? _settingsWindow;
 
-    // Cached wallpaper sample so unrelated slider drags never re-decode wallpaper bitmaps from disk
+    // Cached wallpaper sample & last-applied signatures so unrelated slider drags never broadcast theme or monitor storms
     private ThemeSample? _cachedWallpaperSample;
+    private (ThemeModePreference Mode, AccentPreset Accent, double GlassOpacity, double SpecularRimIntensity)? _lastAppliedTheme;
+    private (bool MultiMonitor, TopBarVisualStyle Style, int HeightPx, int TopMarginPx, int HorizontalPaddingPx, int IslandCornerRadiusPx, string ClockFormat)? _lastSecondaryBarSig;
 
     // Named handlers so static SystemEvents & service events are cleanly unsubscribed in OnExit
     private UserPreferenceChangedEventHandler? _userPrefChangedHandler;
@@ -131,22 +133,22 @@ public partial class App : Application
         var fullscreenDetector = _services.GetRequiredService<IFullscreenDetector>();
         var logger = _services.GetRequiredService<IShellLogger>();
 
-        // 1. Sample wallpaper and hydrate adaptive Cove Indirect Glass tokens
-        ApplyAdaptiveTheme(wallpaperSampler, settingsStore.Current, resampleWallpaper: true);
+        // 1. Hydrate instant default theme tokens immediately so Top Bar renders with zero wallpaper disk I/O
+        ApplyAdaptiveThemeWithSample(DefaultStartupSample, settingsStore.Current);
 
         _settingsChangedHandler = (_, updated) =>
             Dispatcher.BeginInvoke(() =>
             {
                 ApplyAdaptiveTheme(wallpaperSampler, updated, resampleWallpaper: false);
                 SyncTaskbarReplacement(taskbarGuard, updated);
-                ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService);
+                ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService, force: false);
             });
         settingsStore.SettingsChanged += _settingsChangedHandler;
 
         _userPrefChangedHandler = (_, args) =>
         {
             if (args.Category is UserPreferenceCategory.Desktop or UserPreferenceCategory.Color or UserPreferenceCategory.General)
-                Dispatcher.BeginInvoke(() => ApplyAdaptiveTheme(wallpaperSampler, settingsStore.Current, resampleWallpaper: true));
+                RefreshWallpaperThemeAsync(wallpaperSampler, settingsStore);
         };
         SystemEvents.UserPreferenceChanged += _userPrefChangedHandler;
 
@@ -154,7 +156,7 @@ public partial class App : Application
         {
             _topBar?.ReapplyLayout();
             _dock?.Dispatcher.BeginInvoke(() => _dock.RepositionCentered());
-            Dispatcher.BeginInvoke(() => ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService));
+            Dispatcher.BeginInvoke(() => ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService, force: true));
         };
         SystemEvents.DisplaySettingsChanged += _displaySettingsChangedHandler;
 
@@ -162,9 +164,12 @@ public partial class App : Application
         {
             if (args.Reason == SessionSwitchReason.SessionUnlock)
             {
-                _topBar?.ReapplyLayout();
-                _dock?.Dispatcher.BeginInvoke(() => _dock.RepositionCentered());
-                taskbarGuard.ReapplyWorkAreaIfHidden();
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _topBar?.ReapplyLayout();
+                    _dock?.RepositionCentered();
+                    taskbarGuard.ReapplyWorkAreaIfHidden();
+                });
             }
         };
         SystemEvents.SessionSwitch += _sessionSwitchHandler;
@@ -174,11 +179,15 @@ public partial class App : Application
         clipboardService.Start();
         SetupNativeTrayIcon(settingsStore, taskbarGuard, workspaceService, clipboardService);
 
-        // 3. Launch primary + secondary Top Bars, Floating Dock, and pre-warmed overlays
+        // 3. Launch primary + secondary Top Bars and Floating Dock immediately
         _topBar = _services.GetRequiredService<TopBarWindow>();
         _topBar.Show();
+
+        // Kick off wallpaper sampling asynchronously after Top Bar is visible
+        RefreshWallpaperThemeAsync(wallpaperSampler, settingsStore);
+
         await _topBar.MountAndStartWidgetsAsync(_cts!.Token);
-        ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService);
+        ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService, force: true);
 
         _dock = _services.GetRequiredService<DockWindow>();
         _dock.SetLauncherAction(() =>
@@ -191,17 +200,9 @@ public partial class App : Application
         await _dock.StartAsync(_cts.Token);
 
         _altTab = _services.GetRequiredService<AltTabSwitcherWindow>();
-        _altTab.Prewarm();
-
         _spotlight = _services.GetRequiredService<SpotlightWindow>();
-        _spotlight.Prewarm();
-
         _clipboardWindow = _services.GetRequiredService<ClipboardHistoryWindow>();
-        _clipboardWindow.Prewarm();
-
         _scratchpad = _services.GetRequiredService<ScratchpadWindow>();
-        _scratchpad.Prewarm();
-
         _captureSuite = _services.GetRequiredService<CaptureSuiteCoordinator>();
 
         // 4. Safely replace Windows taskbar if enabled in settings
@@ -257,6 +258,16 @@ public partial class App : Application
         };
         globalInput.Start();
 
+        // Defer non-critical overlay HWND prewarming until the UI thread goes idle after hotkeys are active
+        _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, () =>
+        {
+            if (_cts?.IsCancellationRequested == true) return;
+            _altTab?.Prewarm();
+            _spotlight?.Prewarm();
+            _clipboardWindow?.Prewarm();
+            _scratchpad?.Prewarm();
+        });
+
         if (e.Args.Any(a => string.Equals(a, "--settings", StringComparison.OrdinalIgnoreCase)))
             OpenSettingsWindow();
 
@@ -266,9 +277,24 @@ public partial class App : Application
     private void ReconcileSecondaryTopBars(
         IWindowEffectsService effects,
         ISettingsStore settingsStore,
-        IWorkspaceService workspaces)
+        IWorkspaceService workspaces,
+        bool force = true)
     {
-        if (!settingsStore.Current.Startup.MultiMonitorTopBar)
+        var cur = settingsStore.Current;
+        var sig = (
+            cur.Startup.MultiMonitorTopBar,
+            cur.TopBar.Style,
+            cur.TopBar.HeightPx,
+            cur.TopBar.TopMarginPx,
+            cur.TopBar.HorizontalPaddingPx,
+            cur.TopBar.IslandCornerRadiusPx,
+            cur.TopBar.ClockFormat ?? string.Empty);
+
+        if (!force && _lastSecondaryBarSig == sig)
+            return;
+        _lastSecondaryBarSig = sig;
+
+        if (!cur.Startup.MultiMonitorTopBar)
         {
             foreach (var bar in _secondaryBars)
                 bar.Close();
@@ -276,9 +302,14 @@ public partial class App : Application
             return;
         }
 
-        var desired = effects.GetAllMonitors()
-            .Where(m => !m.IsPrimary)
-            .ToDictionary(SecondaryTopBarWindow.BuildMonitorKey, m => m, StringComparer.Ordinal);
+        // Defensive dictionary build: transient duplicate device keys during hot-plug/KVM never throw ArgumentException
+        var desired = new Dictionary<string, DisplayMonitorInfo>(StringComparer.Ordinal);
+        foreach (var mon in effects.GetAllMonitors())
+        {
+            if (mon.IsPrimary) continue;
+            string key = SecondaryTopBarWindow.BuildMonitorKey(mon);
+            desired.TryAdd(key, mon);
+        }
 
         // Close bars for monitors that were disconnected or changed geometry/DPI
         for (int i = _secondaryBars.Count - 1; i >= 0; i--)
@@ -396,11 +427,59 @@ public partial class App : Application
         input.HotkeyTriggered += _hotkeyTriggeredHandler;
     }
 
+    private static readonly ThemeSample DefaultStartupSample = new(
+        TopAverage: new RgbColor(18, 20, 26),
+        BottomAverage: new RgbColor(18, 20, 26),
+        AccentColor: new RgbColor(91, 164, 255),
+        IsTopLight: false,
+        IsBottomLight: false);
+
+    private void RefreshWallpaperThemeAsync(IWallpaperSampler sampler, ISettingsStore settingsStore)
+    {
+        var ct = _cts?.Token ?? CancellationToken.None;
+        _ = Task.Run(() =>
+        {
+            if (ct.IsCancellationRequested) return;
+            ThemeSample sample;
+            try { sample = sampler.SamplePrimaryMonitor(); }
+            catch { return; }
+
+            if (ct.IsCancellationRequested || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                return;
+
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (ct.IsCancellationRequested) return;
+                bool sampleChanged = _cachedWallpaperSample != sample;
+                _cachedWallpaperSample = sample;
+                var cur = settingsStore.Current;
+                var themeKey = (cur.Theme.Mode, cur.Theme.Accent, cur.Theme.GlassOpacity, cur.Theme.SpecularRimIntensity);
+                if (!sampleChanged && _lastAppliedTheme == themeKey)
+                    return;
+
+                _lastAppliedTheme = themeKey;
+                AdaptiveThemeManager.Apply(Resources, sample, cur.Theme);
+            });
+        }, ct);
+    }
+
+    private void ApplyAdaptiveThemeWithSample(ThemeSample sample, ShellSettings settings)
+    {
+        _cachedWallpaperSample = sample;
+        _lastAppliedTheme = (settings.Theme.Mode, settings.Theme.Accent, settings.Theme.GlassOpacity, settings.Theme.SpecularRimIntensity);
+        AdaptiveThemeManager.Apply(Resources, sample, settings.Theme);
+    }
+
     private void ApplyAdaptiveTheme(IWallpaperSampler sampler, ShellSettings settings, bool resampleWallpaper)
     {
+        var themeKey = (settings.Theme.Mode, settings.Theme.Accent, settings.Theme.GlassOpacity, settings.Theme.SpecularRimIntensity);
+        if (!resampleWallpaper && _cachedWallpaperSample is not null && _lastAppliedTheme == themeKey)
+            return;
+
         if (resampleWallpaper || _cachedWallpaperSample is null)
             _cachedWallpaperSample = sampler.SamplePrimaryMonitor();
 
+        _lastAppliedTheme = themeKey;
         AdaptiveThemeManager.Apply(Resources, _cachedWallpaperSample, settings.Theme);
     }
 
@@ -436,7 +515,7 @@ public partial class App : Application
                 new TrayMenuEntry("Open Settings…", OpenSettingsWindow),
                 new TrayMenuEntry("Edit settings.json", () =>
                 {
-                    try { Process.Start(new ProcessStartInfo(settingsStore.SettingsFilePath) { UseShellExecute = true }); } catch { }
+                    try { using var _ = Process.Start(new ProcessStartInfo(settingsStore.SettingsFilePath) { UseShellExecute = true }); } catch { }
                 }),
                 new TrayMenuEntry("Reload settings.json", () => settingsStore.Reload()),
                 new TrayMenuEntry(string.Empty, null, IsSeparator: true),

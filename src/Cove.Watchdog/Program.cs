@@ -8,6 +8,5 @@ namespace Cove.Watchdog;
 /// </summary>
 public static class Program
 {
-    [STAThread]
     public static int Main(string[] args) => WatchdogRecovery.RunWatchdog(args);
 }

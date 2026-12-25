@@ -30,6 +30,8 @@ public abstract class AcrylicGlassWindow : Window
     private readonly ContentPresenter _contentHost;
     private readonly ScaleTransform _contentScale = new(1.0, 1.0);
     private readonly TranslateTransform _contentSlide = new(0, 0);
+    private bool _acrylicDirty;
+    private bool _blurActive;
 
     protected bool ApplyNoActivateStyle { get; init; }
     protected bool ClickThrough { get; init; }
@@ -98,6 +100,7 @@ public abstract class AcrylicGlassWindow : Window
 
         Content = _rimBorder;
         SourceInitialized += OnGlassSourceInitialized;
+        IsVisibleChanged += OnGlassIsVisibleChanged;
         AdaptiveThemeManager.ThemeApplied += OnAdaptiveThemeApplied;
     }
 
@@ -126,6 +129,14 @@ public abstract class AcrylicGlassWindow : Window
             WindowEffectsBridge.Current?.ApplyToolWindowStyle(hwnd, noActivate: ApplyNoActivateStyle, clickThrough: ClickThrough);
         WindowEffectsBridge.Current?.SetRoundedCorners(hwnd, round: true);
         _rimBorder.CornerRadius = GlassCornerRadius;
+
+        // Skip allocating DWM Acrylic surfaces during off-screen Prewarm() calls
+        if (Left < -4000 || Top < -4000)
+        {
+            _acrylicDirty = true;
+            return;
+        }
+
         RefreshAcrylicBackdrop();
     }
 
@@ -134,9 +145,31 @@ public abstract class AcrylicGlassWindow : Window
         if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
         Dispatcher.BeginInvoke(() =>
         {
-            if (IsLoaded)
+            if (!IsLoaded) return;
+            if (IsVisible)
                 RefreshAcrylicBackdrop();
+            else
+                _acrylicDirty = true;
         });
+    }
+
+    private void OnGlassIsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (!IsLoaded) return;
+
+        if (IsVisible)
+        {
+            if (Left >= -4000 && Top >= -4000 && (!_blurActive || _acrylicDirty))
+                RefreshAcrylicBackdrop();
+        }
+        else if (_blurActive)
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != 0)
+                WindowEffectsBridge.Current?.DisableBlur(hwnd);
+            _blurActive = false;
+            _acrylicDirty = true;
+        }
     }
 
     protected void ForceForegroundActivate()
@@ -152,6 +185,8 @@ public abstract class AcrylicGlassWindow : Window
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == 0 || WindowEffectsBridge.Current is null) return;
 
+        _acrylicDirty = false;
+        _blurActive = true;
         bool light = AdaptiveThemeManager.IsCurrentlyLight;
         double opacityFactor = Math.Clamp(AdaptiveThemeManager.CurrentGlassOpacity / 0.78, 0.55, 1.22);
         Color tint = AdaptiveThemeManager.CurrentGlassTint;
@@ -198,6 +233,7 @@ public abstract class AcrylicGlassWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        IsVisibleChanged -= OnGlassIsVisibleChanged;
         AdaptiveThemeManager.ThemeApplied -= OnAdaptiveThemeApplied;
         base.OnClosed(e);
     }

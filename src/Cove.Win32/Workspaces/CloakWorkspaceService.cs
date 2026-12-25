@@ -37,15 +37,19 @@ public sealed class CloakWorkspaceService : IWorkspaceService
     private readonly SnapGeometryCalculator _snapper = new();
     private readonly object _sync = new();
 
+    private const int MaxCachedThumbnails = 20;
+
     private readonly ConcurrentDictionary<nint, WindowMeta> _metaCache = new();
-    private readonly ConcurrentDictionary<nint, byte[]> _thumbnailCache = new();
+    private readonly ConcurrentDictionary<nint, CachedThumbnail> _thumbnailCache = new();
+    private readonly EventHandler<ShellSettings> _settingsChangedHandler;
 
     private Win32Interop.WinEventDelegate? _winEventDelegate;
     private nint _foregroundHook;
     private nint _lifecycleHook;
     private Timer? _reconcileTimer;
+    private int _isReconciling;
     private bool _started;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public int ActiveWorkspace
     {
@@ -68,12 +72,14 @@ public sealed class CloakWorkspaceService : IWorkspaceService
 
         var ws = settingsStore.Current.Workspaces;
         _state = new WorkspaceStateMachine(ws.MaxWorkspaces, ws.DefaultAutoTile);
-        _settingsStore.SettingsChanged += (_, updated) =>
+        _settingsChangedHandler = (_, updated) =>
         {
+            if (_disposed) return;
             lock (_sync)
                 _state.Configure(updated.Workspaces.MaxWorkspaces, updated.Workspaces.DefaultAutoTile);
             PublishChanged();
         };
+        _settingsStore.SettingsChanged += _settingsChangedHandler;
     }
 
     public void Start()
@@ -102,13 +108,13 @@ public sealed class CloakWorkspaceService : IWorkspaceService
             Win32Interop.WINEVENT_OUTOFCONTEXT | Win32Interop.WINEVENT_SKIPOWNPROCESS);
 
         // 4. Lightweight reconciliation heartbeat for UWP/Electron windows that bypass standard create hooks
-        _reconcileTimer = new Timer(_ => ReconcileWindows(initial: false), null, TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(1100));
+        _reconcileTimer = new Timer(_ => ReconcileWindows(initial: false), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2.5));
         PublishChanged();
     }
 
     private void OnWinEvent(nint hook, uint eventType, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
-        if (hwnd == 0 || idObject != 0)
+        if (_disposed || hwnd == 0 || idObject != 0 || idChild != 0)
             return;
 
         if (eventType == Win32Interop.EVENT_SYSTEM_FOREGROUND)
@@ -117,27 +123,43 @@ public sealed class CloakWorkspaceService : IWorkspaceService
         }
         else if (eventType is Win32Interop.EVENT_OBJECT_DESTROY)
         {
-            bool changed;
-            lock (_sync)
-                changed = _state.UnregisterWindow(hwnd);
-            _metaCache.TryRemove(hwnd, out _);
-            _thumbnailCache.TryRemove(hwnd, out _);
-            if (changed)
-            {
-                if (IsCurrentWorkspaceAutoTiling()) RetileCurrentWorkspace();
-                PublishChanged();
-            }
+            // Fast O(1) check avoids touching _sync or queueing work for untracked child/tooltip windows
+            if (!_metaCache.ContainsKey(hwnd))
+                return;
+
+            ThreadPool.QueueUserWorkItem(_ => HandleDestroyEvent(hwnd));
         }
         else if (eventType is Win32Interop.EVENT_OBJECT_SHOW or Win32Interop.EVENT_OBJECT_CREATE)
         {
+            if (Win32Interop.GetAncestor(hwnd, Win32Interop.GA_ROOT) != hwnd)
+                return;
             ThreadPool.QueueUserWorkItem(_ => TryTrackWindow(hwnd, initial: false));
+        }
+    }
+
+    private void HandleDestroyEvent(nint hwnd)
+    {
+        if (_disposed) return;
+
+        bool changed;
+        lock (_sync)
+            changed = _state.UnregisterWindow(hwnd);
+        _metaCache.TryRemove(hwnd, out _);
+        _thumbnailCache.TryRemove(hwnd, out _);
+        if (changed)
+        {
+            if (IsCurrentWorkspaceAutoTiling()) RetileCurrentWorkspace();
+            PublishChanged();
         }
     }
 
     private void HandleForegroundEvent(nint hwnd)
     {
-        if (!IsEligibleManagedWindow(hwnd, allowManagedCloaked: true))
+        if (_disposed || !IsEligibleManagedWindow(hwnd, allowManagedCloaked: true))
             return;
+
+        // Resolve/refresh window metadata outside _sync so UI/other readers never stall
+        var meta = RefreshMeta(hwnd);
 
         bool changed = false;
         int? targetSwitchWs = null;
@@ -147,7 +169,6 @@ public sealed class CloakWorkspaceService : IWorkspaceService
             var existingWs = _state.GetWorkspace(hwnd);
             if (existingWs is null)
             {
-                var meta = RefreshMeta(hwnd);
                 if (meta is null) return;
                 int assigned = _state.RegisterWindow(hwnd, meta.ProcessName, _settingsStore.Current.Workspaces.AppRules);
                 if (assigned != _state.ActiveWorkspace)
@@ -160,7 +181,6 @@ public sealed class CloakWorkspaceService : IWorkspaceService
                 if (!_state.IsVisibleOnActiveWorkspace(hwnd))
                     targetSwitchWs = existingWs.Value;
                 _state.RecordFocus(hwnd);
-                RefreshMeta(hwnd);
             }
         }
 
@@ -176,8 +196,20 @@ public sealed class CloakWorkspaceService : IWorkspaceService
 
     private void TryTrackWindow(nint hwnd, bool initial)
     {
-        if (!IsEligibleManagedWindow(hwnd, allowManagedCloaked: false))
+        if (_disposed || !IsEligibleManagedWindow(hwnd, allowManagedCloaked: false))
             return;
+
+        if (_metaCache.ContainsKey(hwnd))
+        {
+            lock (_sync)
+            {
+                if (_state.GetWorkspace(hwnd) is not null)
+                    return;
+            }
+        }
+
+        var meta = RefreshMeta(hwnd);
+        if (meta is null) return;
 
         bool newlyAdded = false;
         bool shouldCloak = false;
@@ -186,9 +218,6 @@ public sealed class CloakWorkspaceService : IWorkspaceService
         {
             if (_state.GetWorkspace(hwnd) is not null)
                 return;
-
-            var meta = RefreshMeta(hwnd);
-            if (meta is null) return;
 
             int assigned = _state.RegisterWindow(
                 hwnd,
@@ -211,71 +240,86 @@ public sealed class CloakWorkspaceService : IWorkspaceService
 
     private void ReconcileWindows(bool initial)
     {
-        if (_disposed) return;
+        if (_disposed || Interlocked.Exchange(ref _isReconciling, 1) != 0)
+            return;
 
-        var discovered = new HashSet<nint>();
-        var newlyAdded = new List<(nint Handle, bool ShouldCloak)>();
-
-        Win32Interop.EnumWindows((hwnd, _) =>
+        try
         {
-            if (!IsEligibleManagedWindow(hwnd, allowManagedCloaked: true))
-                return true;
+            var discovered = new HashSet<nint>();
+            var newlyAdded = new List<(nint Handle, bool ShouldCloak)>();
 
-            discovered.Add(hwnd);
-            return true;
-        }, 0);
-
-        bool changed = false;
-        lock (_sync)
-        {
-            int beforeCount = _metaCache.Count;
-            _state.PruneMissingWindows(discovered);
-            foreach (nint cached in _metaCache.Keys)
+            Win32Interop.EnumWindows((hwnd, _) =>
             {
-                if (!discovered.Contains(cached))
-                {
-                    _metaCache.TryRemove(cached, out _);
-                    _thumbnailCache.TryRemove(cached, out _);
-                    changed = true;
-                }
-            }
+                if (!IsEligibleManagedWindow(hwnd, allowManagedCloaked: true))
+                    return true;
 
+                discovered.Add(hwnd);
+                return true;
+            }, 0);
+
+            // Refresh window metadata OUTSIDE _sync so Win32/cache lookups never block readers
+            var resolvedMetas = new List<(nint Handle, WindowMeta Meta)>(discovered.Count);
             foreach (nint hwnd in discovered)
             {
                 var meta = RefreshMeta(hwnd);
-                if (meta is null) continue;
-
-                if (_state.GetWorkspace(hwnd) is null)
-                {
-                    int assigned = _state.RegisterWindow(
-                        hwnd,
-                        meta.ProcessName,
-                        initial ? null : _settingsStore.Current.Workspaces.AppRules,
-                        explicitWorkspace: initial ? 1 : null);
-                    newlyAdded.Add((hwnd, assigned != _state.ActiveWorkspace));
-                    changed = true;
-                }
+                if (meta is not null)
+                    resolvedMetas.Add((hwnd, meta));
             }
 
-            nint fg = Win32Interop.GetForegroundWindow();
-            if (fg != 0 && discovered.Contains(fg))
-                _state.RecordFocus(fg);
+            bool changed = false;
+            lock (_sync)
+            {
+                int beforeCount = _metaCache.Count;
+                _state.PruneMissingWindows(discovered);
+                foreach (nint cached in _metaCache.Keys)
+                {
+                    if (!discovered.Contains(cached))
+                    {
+                        _metaCache.TryRemove(cached, out _);
+                        _thumbnailCache.TryRemove(cached, out _);
+                        changed = true;
+                    }
+                }
 
-            if (beforeCount != _metaCache.Count)
-                changed = true;
+                for (int i = 0; i < resolvedMetas.Count; i++)
+                {
+                    var (hwnd, meta) = resolvedMetas[i];
+                    if (_state.GetWorkspace(hwnd) is null)
+                    {
+                        int assigned = _state.RegisterWindow(
+                            hwnd,
+                            meta.ProcessName,
+                            initial ? null : _settingsStore.Current.Workspaces.AppRules,
+                            explicitWorkspace: initial ? 1 : null);
+                        newlyAdded.Add((hwnd, assigned != _state.ActiveWorkspace));
+                        changed = true;
+                    }
+                }
+
+                nint fg = Win32Interop.GetForegroundWindow();
+                if (fg != 0 && discovered.Contains(fg))
+                    _state.RecordFocus(fg);
+
+                if (beforeCount != _metaCache.Count)
+                    changed = true;
+            }
+
+            foreach (var (hwnd, shouldCloak) in newlyAdded)
+            {
+                if (shouldCloak)
+                    _guard.CloakWindow(hwnd);
+            }
+
+            if (newlyAdded.Count > 0 && IsCurrentWorkspaceAutoTiling())
+                RetileCurrentWorkspace();
+
+            if (changed)
+                PublishChanged();
         }
-
-        foreach (var (hwnd, shouldCloak) in newlyAdded)
+        finally
         {
-            if (shouldCloak)
-                _guard.CloakWindow(hwnd);
+            Interlocked.Exchange(ref _isReconciling, 0);
         }
-
-        if (newlyAdded.Count > 0 && IsCurrentWorkspaceAutoTiling())
-            RetileCurrentWorkspace();
-
-        if (changed)
-            PublishChanged();
     }
 
     public void SwitchToWorkspace(int workspaceOneBased)
@@ -300,31 +344,15 @@ public sealed class CloakWorkspaceService : IWorkspaceService
             plan = _state.SwitchTo(target);
         }
 
-        // Capture lightweight snapshots of outgoing windows in background BEFORE cloaking finishes?
-        // Wait: capture fast while visible ONLY for active foreground window so switch stays <5ms,
-        // or capture synchronously only if tiny; better: snapshot outgoing visible windows asynchronously
-        // on previous focus or quickly here with a strict time budget.
-        foreach (nint outHwnd in outgoingVisible.Take(4))
+        // Execute uncloak -> focus -> cloak atomically with a single crash-guard persistence write
+        _guard.ApplyWorkspaceSwitch(plan.WindowsToShow, plan.FocusCandidate, plan.WindowsToCloak);
+
+        // Snapshot outgoing windows asynchronously off the switch hot path (WCA_CLOAK keeps surfaces intact)
+        if (outgoingVisible.Count > 0)
         {
-            if (!_thumbnailCache.ContainsKey(outHwnd))
-            {
-                byte[]? png = _effects.CaptureWindowThumbnailPng(outHwnd, maxWidth: 320);
-                if (png is not null)
-                    _thumbnailCache[outHwnd] = png;
-            }
+            var targets = outgoingVisible.Take(4).ToList();
+            _ = Task.Run(() => CaptureThumbnailsBackground(targets));
         }
-
-        // 1. UNCLOAK target workspace windows FIRST to guarantee zero desktop flash
-        foreach (nint hwnd in plan.WindowsToShow)
-            _guard.UncloakWindow(hwnd);
-
-        // 2. Focus target workspace's MRU window
-        if (plan.FocusCandidate != 0 && Win32Interop.IsWindow(plan.FocusCandidate))
-            Win32Interop.ForceSetForegroundWindow(plan.FocusCandidate);
-
-        // 3. CLOAK outgoing workspace windows AFTER target windows are mapped
-        foreach (nint hwnd in plan.WindowsToCloak)
-            _guard.CloakWindow(hwnd);
 
         if (IsCurrentWorkspaceAutoTiling())
             RetileCurrentWorkspace();
@@ -345,13 +373,15 @@ public sealed class CloakWorkspaceService : IWorkspaceService
     {
         if (hwnd == 0 || !Win32Interop.IsWindow(hwnd)) return;
 
+        var preMeta = _metaCache.TryGetValue(hwnd, out var cachedMeta) ? cachedMeta : RefreshMeta(hwnd);
+
         int target;
         int currentWs;
         lock (_sync)
         {
             currentWs = _state.ActiveWorkspace;
             if (_state.GetWorkspace(hwnd) is null)
-                _state.RegisterWindow(hwnd, RefreshMeta(hwnd)?.ProcessName);
+                _state.RegisterWindow(hwnd, preMeta?.ProcessName);
             (_, target) = _state.MoveWindow(hwnd, workspaceOneBased);
         }
 
@@ -370,10 +400,9 @@ public sealed class CloakWorkspaceService : IWorkspaceService
         }
         else
         {
-            byte[]? png = _effects.CaptureWindowThumbnailPng(hwnd, maxWidth: 320);
-            if (png is not null) _thumbnailCache[hwnd] = png;
-
             _guard.CloakWindow(hwnd);
+            _ = Task.Run(() => CaptureThumbnailsBackground([hwnd]));
+
             if (IsCurrentWorkspaceAutoTiling()) RetileCurrentWorkspace();
 
             // Focus next remaining window on current workspace
@@ -586,8 +615,52 @@ public sealed class CloakWorkspaceService : IWorkspaceService
         PublishChanged();
     }
 
-    public byte[]? GetCachedThumbnailPng(nint hwnd) =>
-        _thumbnailCache.TryGetValue(hwnd, out var bytes) ? bytes : null;
+    public byte[]? GetCachedThumbnailPng(nint hwnd)
+    {
+        if (_thumbnailCache.TryGetValue(hwnd, out var entry))
+        {
+            entry.LastUsedTicks = Environment.TickCount64;
+            return entry.Png;
+        }
+        return null;
+    }
+
+    private void CaptureThumbnailsBackground(IReadOnlyList<nint> handles)
+    {
+        if (_disposed) return;
+        for (int i = 0; i < handles.Count; i++)
+        {
+            if (_disposed) return;
+            nint hwnd = handles[i];
+            if (_thumbnailCache.ContainsKey(hwnd) || !Win32Interop.IsWindow(hwnd))
+                continue;
+
+            byte[]? png = _effects.CaptureWindowThumbnailPng(hwnd, maxWidth: 320);
+            if (png is not null)
+                CacheThumbnail(hwnd, png);
+        }
+    }
+
+    private void CacheThumbnail(nint hwnd, byte[] png)
+    {
+        if (_thumbnailCache.Count >= MaxCachedThumbnails && !_thumbnailCache.ContainsKey(hwnd))
+        {
+            nint oldestKey = 0;
+            long oldestTicks = long.MaxValue;
+            foreach (var kv in _thumbnailCache)
+            {
+                if (kv.Value.LastUsedTicks < oldestTicks)
+                {
+                    oldestTicks = kv.Value.LastUsedTicks;
+                    oldestKey = kv.Key;
+                }
+            }
+            if (oldestKey != 0)
+                _thumbnailCache.TryRemove(oldestKey, out _);
+        }
+
+        _thumbnailCache[hwnd] = new CachedThumbnail(png, Environment.TickCount64);
+    }
 
     public int? GetWorkspaceForWindow(nint hwnd)
     {
@@ -601,16 +674,26 @@ public sealed class CloakWorkspaceService : IWorkspaceService
 
     public IReadOnlyList<WorkspaceWindowInfo> GetSwitcherWindows(bool allWorkspaces, string? sameAppExecutable = null)
     {
-        ReconcileWindows(initial: false);
         nint fg = Win32Interop.GetForegroundWindow();
 
-        List<nint> ordered;
+        // Snapshot MRU handles + workspace attributes in a single lock acquisition (avoiding sync ReconcileWindows stall)
+        List<(nint Handle, int Workspace, bool Sticky, bool Floating)> entries;
         lock (_sync)
-            ordered = _state.GetMruHandles(allWorkspaces).ToList();
-
-        var result = new List<WorkspaceWindowInfo>(ordered.Count);
-        foreach (nint hwnd in ordered)
         {
+            var ordered = _state.GetMruHandles(allWorkspaces);
+            entries = new List<(nint, int, bool, bool)>(ordered.Count);
+            int activeWs = _state.ActiveWorkspace;
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                nint h = ordered[i];
+                entries.Add((h, _state.GetWorkspace(h) ?? activeWs, _state.IsSticky(h), _state.IsFloating(h)));
+            }
+        }
+
+        var result = new List<WorkspaceWindowInfo>(entries.Count);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var (hwnd, ws, sticky, floating) = entries[i];
             if (!Win32Interop.IsWindow(hwnd)) continue;
             var meta = _metaCache.TryGetValue(hwnd, out var cached) ? cached : RefreshMeta(hwnd);
             if (meta is null) continue;
@@ -618,15 +701,6 @@ public sealed class CloakWorkspaceService : IWorkspaceService
             if (!string.IsNullOrWhiteSpace(sameAppExecutable) &&
                 !string.Equals(meta.ExecutablePath, sameAppExecutable, StringComparison.OrdinalIgnoreCase))
                 continue;
-
-            int ws;
-            bool sticky, floating;
-            lock (_sync)
-            {
-                ws = _state.GetWorkspace(hwnd) ?? _state.ActiveWorkspace;
-                sticky = _state.IsSticky(hwnd);
-                floating = _state.IsFloating(hwnd);
-            }
 
             result.Add(new WorkspaceWindowInfo(
                 hwnd,
@@ -721,7 +795,7 @@ public sealed class CloakWorkspaceService : IWorkspaceService
     private DisplayMonitorInfo GetMonitorForWindow(nint hwnd)
     {
         nint hMon = Win32Interop.MonitorFromWindow(hwnd, Win32Interop.MONITOR_DEFAULTTONEAREST);
-        return _effects.GetAllMonitors().FirstOrDefault(m => m.Handle == hMon) ?? _effects.GetPrimaryMonitor();
+        return _effects.GetMonitorByHandle(hMon);
     }
 
     private bool IsEligibleManagedWindow(nint hwnd, bool allowManagedCloaked)
@@ -772,57 +846,46 @@ public sealed class CloakWorkspaceService : IWorkspaceService
         if (string.IsNullOrWhiteSpace(title))
             return null;
 
-        string? exePath = null;
-        string procName = string.Empty;
-        string appName = title;
-
-        try
+        // Fast-path cache hit: zero process handles, zero MainModule, zero FileVersionInfo disk I/O
+        if (_metaCache.TryGetValue(hwnd, out var cached) && cached.ProcessId == (int)pid)
         {
-            using var proc = Process.GetProcessById((int)pid);
-            procName = proc.ProcessName;
-            if (IgnoredProcesses.Contains(procName))
-                return null;
+            if (string.Equals(cached.Title, title, StringComparison.Ordinal))
+                return cached;
 
-            try { exePath = proc.MainModule?.FileName; } catch { }
+            var updated = cached with { Title = title };
+            _metaCache[hwnd] = updated;
+            return updated;
+        }
 
-            if (!string.IsNullOrWhiteSpace(exePath))
-            {
-                var ver = FileVersionInfo.GetVersionInfo(exePath);
-                appName = !string.IsNullOrWhiteSpace(ver.FileDescription) && ver.FileDescription.Length <= 28
-                    ? ver.FileDescription.Trim()
-                    : !string.IsNullOrWhiteSpace(ver.ProductName) && ver.ProductName.Length <= 28
-                        ? ver.ProductName.Trim()
-                        : Capitalize(procName);
-            }
-            else if (!string.IsNullOrWhiteSpace(procName))
-            {
-                appName = Capitalize(procName);
-            }
-        }
-        catch
-        {
-            if (_metaCache.TryGetValue(hwnd, out var prev))
-                return prev with { Title = title };
-        }
+        var (exePath, procName, appName) = ProcessMetadataCache.Resolve(pid, title);
+        if (!string.IsNullOrEmpty(procName) && IgnoredProcesses.Contains(procName))
+            return null;
 
         var meta = new WindowMeta((int)pid, procName, appName, title, exePath);
         _metaCache[hwnd] = meta;
         return meta;
     }
 
-    private static string Capitalize(string s) =>
-        string.IsNullOrWhiteSpace(s) ? "App" : char.ToUpperInvariant(s[0]) + s[1..];
-
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
 
+        _settingsStore.SettingsChanged -= _settingsChangedHandler;
         _reconcileTimer?.Dispose();
+        _reconcileTimer = null;
         if (_foregroundHook != 0) Win32Interop.UnhookWinEvent(_foregroundHook);
         if (_lifecycleHook != 0) Win32Interop.UnhookWinEvent(_lifecycleHook);
+        _metaCache.Clear();
+        _thumbnailCache.Clear();
         _guard.Dispose();
     }
 
     private sealed record WindowMeta(int ProcessId, string ProcessName, string AppName, string Title, string? ExecutablePath);
+
+    private sealed class CachedThumbnail(byte[] png, long lastUsedTicks)
+    {
+        public byte[] Png { get; } = png;
+        public long LastUsedTicks { get; set; } = lastUsedTicks;
+    }
 }

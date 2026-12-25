@@ -12,6 +12,7 @@ namespace Cove.Win32.Shell;
 public sealed class Win32TrayIconService : ITrayIconService
 {
     private const uint WM_NULL = 0x0000;
+    private const uint WM_DESTROY = 0x0002;
     private const uint WM_TRAYICON = 0x8000 + 42;
     private const uint WM_LBUTTONDBLCLK = 0x0203;
     private const uint WM_RBUTTONUP = 0x0205;
@@ -29,6 +30,7 @@ public sealed class Win32TrayIconService : ITrayIconService
     private const uint TPM_RETURNCMD = 0x0100;
 
     private readonly IShellLogger _logger;
+    private readonly object _lifecycleSync = new();
     private Thread? _trayThread;
     private uint _trayThreadId;
     private uint _taskbarCreatedMsg;
@@ -40,7 +42,8 @@ public sealed class Win32TrayIconService : ITrayIconService
     private Action? _onDoubleClick;
     private Func<IReadOnlyList<TrayMenuEntry>>? _buildMenu;
     private string _tooltip = "Cove Shell";
-    private bool _disposed;
+    private bool _initialized;
+    private volatile bool _disposed;
 
     public Win32TrayIconService(IShellLogger logger)
     {
@@ -49,21 +52,27 @@ public sealed class Win32TrayIconService : ITrayIconService
 
     public void Initialize(string tooltip, Action onDoubleClick, Func<IReadOnlyList<TrayMenuEntry>> buildMenu)
     {
-        _tooltip = tooltip;
-        _onDoubleClick = onDoubleClick;
-        _buildMenu = buildMenu;
-
-        _trayThread = new Thread(TrayThreadMain)
+        lock (_lifecycleSync)
         {
-            Name = "Cove.NativeTray",
-            IsBackground = true
-        };
-        _trayThread.Start();
+            if (_initialized || _disposed) return;
+            _initialized = true;
+
+            _tooltip = tooltip;
+            _onDoubleClick = onDoubleClick;
+            _buildMenu = buildMenu;
+
+            _trayThread = new Thread(TrayThreadMain)
+            {
+                Name = "Cove.NativeTray",
+                IsBackground = true
+            };
+            _trayThread.Start();
+        }
     }
 
     private void TrayThreadMain()
     {
-        _trayThreadId = Win32Interop.GetCurrentThreadId();
+        Volatile.Write(ref _trayThreadId, Win32Interop.GetCurrentThreadId());
         _wndProc = TrayWndProc;
         _taskbarCreatedMsg = Win32Interop.RegisterWindowMessage("TaskbarCreated");
 
@@ -77,34 +86,66 @@ public sealed class Win32TrayIconService : ITrayIconService
             lpszClassName = _windowClassName
         };
 
-        RegisterClassEx(ref wc);
-        _hwnd = CreateWindowEx(0, _windowClassName, "CoveTray", 0, 0, 0, 0, 0, 0, 0, _hInstance, 0);
-        if (_hwnd == 0)
+        ushort atom = RegisterClassEx(ref wc);
+        try
         {
-            _logger.Warn(nameof(Win32TrayIconService), "Failed creating native tray host window.");
-            UnregisterClass(_windowClassName, _hInstance);
-            return;
+            if (atom == 0)
+            {
+                _logger.Warn(nameof(Win32TrayIconService), "Failed registering native tray window class.");
+                return;
+            }
+
+            _hwnd = CreateWindowEx(0, _windowClassName, "CoveTray", 0, 0, 0, 0, 0, 0, 0, _hInstance, 0);
+            if (_hwnd == 0)
+            {
+                _logger.Warn(nameof(Win32TrayIconService), "Failed creating native tray host window.");
+                return;
+            }
+
+            _hIcon = CreateMinimalPrismHIcon();
+            AddTrayIcon(_hwnd, _hIcon, _tooltip);
+
+            while (!_disposed && Win32Interop.GetMessage(out var msg, 0, 0, 0) > 0)
+            {
+                Win32Interop.TranslateMessage(ref msg);
+                Win32Interop.DispatchMessage(ref msg);
+            }
         }
-
-        _hIcon = CreateMinimalPrismHIcon();
-        AddTrayIcon(_hwnd, _hIcon, _tooltip);
-
-        while (Win32Interop.GetMessage(out var msg, 0, 0, 0) > 0)
+        finally
         {
-            Win32Interop.TranslateMessage(ref msg);
-            Win32Interop.DispatchMessage(ref msg);
+            nint hwnd = _hwnd;
+            if (hwnd != 0)
+            {
+                RemoveTrayIcon(hwnd);
+                DestroyWindow(hwnd);
+                _hwnd = 0;
+            }
+            if (_hIcon != 0)
+            {
+                DestroyIcon(_hIcon);
+                _hIcon = 0;
+            }
+            if (atom != 0 && !string.IsNullOrEmpty(_windowClassName))
+                UnregisterClass(_windowClassName, _hInstance);
         }
-
-        RemoveTrayIcon(_hwnd);
-        if (_hIcon != 0) { DestroyIcon(_hIcon); _hIcon = 0; }
-        DestroyWindow(_hwnd);
-        _hwnd = 0;
-        if (!string.IsNullOrEmpty(_windowClassName))
-            UnregisterClass(_windowClassName, _hInstance);
     }
 
     private nint TrayWndProc(nint hwnd, uint msg, nint wParam, nint lParam)
     {
+        if (msg == Win32Interop.WM_CLOSE)
+        {
+            RemoveTrayIcon(hwnd);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+
+        if (msg == WM_DESTROY)
+        {
+            _hwnd = 0;
+            PostQuitMessage(0);
+            return 0;
+        }
+
         if (_taskbarCreatedMsg != 0 && msg == _taskbarCreatedMsg)
         {
             // Explorer restarted — re-register tray icon so Cove stays accessible
@@ -227,11 +268,18 @@ public sealed class Win32TrayIconService : ITrayIconService
     {
         if (_disposed) return;
         _disposed = true;
-        if (_trayThreadId != 0)
-        {
-            Win32Interop.PostThreadMessage(_trayThreadId, Win32Interop.WM_QUIT, 0, 0);
-            _trayThread?.Join(350);
-        }
+
+        // Dismiss any active modal TrackPopupMenuEx loop before signaling WM_CLOSE
+        EndMenu();
+
+        nint hwnd = _hwnd;
+        uint tid = Volatile.Read(ref _trayThreadId);
+        if (hwnd != 0)
+            Win32Interop.PostMessage(hwnd, Win32Interop.WM_CLOSE, 0, 0);
+        else if (tid != 0)
+            Win32Interop.PostThreadMessage(tid, Win32Interop.WM_QUIT, 0, 0);
+
+        _trayThread?.Join(400);
     }
 
     private delegate nint WndProcDelegate(nint hwnd, uint msg, nint wParam, nint lParam);
@@ -287,6 +335,12 @@ public sealed class Win32TrayIconService : ITrayIconService
 
     [DllImport("user32.dll")]
     private static extern bool PostMessage(nint hWnd, uint msg, nint wParam, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern void PostQuitMessage(int nExitCode);
+
+    [DllImport("user32.dll")]
+    private static extern bool EndMenu();
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern nint CreateWindowEx(

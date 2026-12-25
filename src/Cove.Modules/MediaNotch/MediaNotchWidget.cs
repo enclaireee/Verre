@@ -36,6 +36,8 @@ public sealed class MediaNotchWidget : ITopBarWidget
     private LyricsDocument _lyricsDoc = LyricsDocument.NotFound;
     private string _lyricsTrackKey = string.Empty;
     private CancellationTokenSource? _lyricsCts;
+    private readonly EventHandler<FocusPhase> _phaseCompletedHandler;
+    private readonly EventHandler _focusStateChangedHandler;
     private bool _disposed;
 
     public string Id => "media-notch";
@@ -89,21 +91,49 @@ public sealed class MediaNotchWidget : ITopBarWidget
                 _focusTimer.Tick(TimeSpan.FromSeconds(1));
                 _island?.RefreshFocus();
             }
+            else
+            {
+                _focusTickTimer.Stop();
+            }
         };
 
-        _focusTimer.PhaseCompleted += (_, finishedPhase) =>
+        _focusStateChangedHandler = (_, _) =>
         {
+            if (_disposed) return;
             _centerSpacer.Dispatcher.BeginInvoke(() =>
             {
+                if (_disposed) return;
+                SyncFocusTickTimer();
+            });
+        };
+        _focusTimer.StateChanged += _focusStateChangedHandler;
+
+        _phaseCompletedHandler = (_, finishedPhase) =>
+        {
+            if (_disposed) return;
+            _centerSpacer.Dispatcher.BeginInvoke(() =>
+            {
+                if (_disposed) return;
                 System.Media.SystemSounds.Asterisk.Play();
                 _osd.Publish(new OsdNotification(
                     OsdKind.Toast,
                     "\uE823",
                     finishedPhase == FocusPhase.Focus ? "Focus complete · Break time" : "Break finished · Ready",
                     DurationMs: 2600));
+                SyncFocusTickTimer();
                 _island?.RefreshFocus();
             });
         };
+        _focusTimer.PhaseCompleted += _phaseCompletedHandler;
+    }
+
+    private void SyncFocusTickTimer()
+    {
+        bool shouldRun = !_disposed && _focusTimer.IsRunning;
+        if (shouldRun && !_focusTickTimer.IsEnabled)
+            _focusTickTimer.Start();
+        else if (!shouldRun && _focusTickTimer.IsEnabled)
+            _focusTickTimer.Stop();
     }
 
     public object CreateView() => _centerSpacer;
@@ -141,7 +171,7 @@ public sealed class MediaNotchWidget : ITopBarWidget
             ApplyMediaSnapshot(_media.Current);
             _island.UpdatePrivacy(_privacy.Current);
             _island.RefreshFocus();
-            _focusTickTimer.Start();
+            SyncFocusTickTimer();
         });
     }
 
@@ -227,6 +257,8 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _lyricsCts?.Dispose();
         _lyricsCts = null;
 
+        _focusTimer.StateChanged -= _focusStateChangedHandler;
+        _focusTimer.PhaseCompleted -= _phaseCompletedHandler;
         _media.MediaChanged -= OnMediaChanged;
         _privacy.StatusChanged -= OnPrivacyChanged;
         _settingsStore.SettingsChanged -= OnSettingsChanged;

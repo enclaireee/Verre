@@ -46,6 +46,9 @@ public sealed class WindowEffectsService : IWindowEffectsService
         return GetPrimaryMonitor();
     }
 
+    public DisplayMonitorInfo GetMonitorByHandle(nint monitorHandle) =>
+        monitorHandle != 0 ? BuildMonitorInfo(monitorHandle) : GetPrimaryMonitor();
+
     public IReadOnlyList<DisplayMonitorInfo> GetAllMonitors()
     {
         var list = new List<DisplayMonitorInfo>();

@@ -70,6 +70,7 @@ public static class Win32Interop
     public const uint EVENT_OBJECT_DESTROY = 0x8001;
     public const uint EVENT_OBJECT_SHOW = 0x8002;
     public const uint EVENT_OBJECT_HIDE = 0x8003;
+    public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
     public const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
     public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
@@ -237,11 +238,17 @@ public static class Win32Interop
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetWindowText(nint hWnd, StringBuilder lpString, int nMaxCount);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextW")]
+    public static unsafe extern int GetWindowText(nint hWnd, char* lpString, int nMaxCount);
+
     [DllImport("user32.dll")]
     public static extern int GetWindowTextLength(nint hWnd);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetClassName(nint hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetClassNameW")]
+    public static unsafe extern int GetClassName(nint hWnd, char* lpClassName, int nMaxCount);
 
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(nint hWnd, out RECT lpRect);
@@ -384,7 +391,7 @@ public static class Win32Interop
     /// <summary>
     /// Enables Windows 11 Acrylic blur behind a layered borderless WPF window.
     /// </summary>
-    public static void EnableAcrylicBlur(nint hwnd, byte alpha, byte r, byte g, byte b)
+    public static unsafe void EnableAcrylicBlur(nint hwnd, byte alpha, byte r, byte g, byte b)
     {
         uint abgr = ((uint)alpha << 24) | ((uint)b << 16) | ((uint)g << 8) | r;
         var accent = new AccentPolicy
@@ -394,45 +401,25 @@ public static class Win32Interop
             GradientColor = abgr
         };
 
-        int size = Marshal.SizeOf(accent);
-        nint ptr = Marshal.AllocHGlobal(size);
-        try
+        var data = new WindowCompositionAttributeData
         {
-            Marshal.StructureToPtr(accent, ptr, false);
-            var data = new WindowCompositionAttributeData
-            {
-                Attribute = 19, // WCA_ACCENT_POLICY
-                SizeOfData = size,
-                Data = ptr
-            };
-            SetWindowCompositionAttribute(hwnd, ref data);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(ptr);
-        }
+            Attribute = WCA_ACCENT_POLICY,
+            SizeOfData = sizeof(AccentPolicy),
+            Data = (nint)(&accent)
+        };
+        SetWindowCompositionAttribute(hwnd, ref data);
     }
 
-    public static void DisableBlur(nint hwnd)
+    public static unsafe void DisableBlur(nint hwnd)
     {
         var accent = new AccentPolicy { AccentState = AccentState.ACCENT_DISABLED };
-        int size = Marshal.SizeOf(accent);
-        nint ptr = Marshal.AllocHGlobal(size);
-        try
+        var data = new WindowCompositionAttributeData
         {
-            Marshal.StructureToPtr(accent, ptr, false);
-            var data = new WindowCompositionAttributeData
-            {
-                Attribute = 19,
-                SizeOfData = size,
-                Data = ptr
-            };
-            SetWindowCompositionAttribute(hwnd, ref data);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(ptr);
-        }
+            Attribute = WCA_ACCENT_POLICY,
+            SizeOfData = sizeof(AccentPolicy),
+            Data = (nint)(&accent)
+        };
+        SetWindowCompositionAttribute(hwnd, ref data);
     }
 
     public static void ApplyToolWindowStyle(nint hwnd, bool noActivate = false, bool clickThrough = false)
@@ -453,20 +440,40 @@ public static class Win32Interop
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
     }
 
-    public static string GetWindowTitle(nint hwnd)
+    public static unsafe string GetWindowTitle(nint hwnd)
     {
         int len = GetWindowTextLength(hwnd);
         if (len <= 0) return string.Empty;
+        if (len < 256)
+        {
+            char* buf = stackalloc char[256];
+            int copied = GetWindowText(hwnd, buf, 256);
+            return copied > 0 ? new string(buf, 0, copied) : string.Empty;
+        }
         var sb = new StringBuilder(len + 1);
         GetWindowText(hwnd, sb, sb.Capacity);
         return sb.ToString();
     }
 
-    public static string GetWindowClassName(nint hwnd)
+    public static unsafe string GetWindowClassName(nint hwnd)
     {
-        var sb = new StringBuilder(256);
-        GetClassName(hwnd, sb, sb.Capacity);
-        return sb.ToString();
+        char* buf = stackalloc char[256];
+        int copied = GetClassName(hwnd, buf, 256);
+        return copied > 0 ? new string(buf, 0, copied) : string.Empty;
+    }
+
+    public static unsafe bool WindowClassMatchesAny(nint hwnd, ReadOnlySpan<string> classNames)
+    {
+        char* buf = stackalloc char[256];
+        int copied = GetClassName(hwnd, buf, 256);
+        if (copied <= 0) return false;
+        var span = new ReadOnlySpan<char>(buf, copied);
+        for (int i = 0; i < classNames.Length; i++)
+        {
+            if (span.Equals(classNames[i], StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     public static bool IsWindowCloaked(nint hwnd)
@@ -654,6 +661,27 @@ public static class Win32Interop
     public const uint ES_CONTINUOUS = 0x80000000;
     public const uint ES_SYSTEM_REQUIRED = 0x00000001;
     public const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
+    public const uint GA_ROOT = 2;
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+    [DllImport("user32.dll")]
+    public static extern nint GetAncestor(nint hwnd, uint gaFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern nint OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static unsafe extern bool QueryFullProcessImageName(nint hProcess, uint dwFlags, char* lpExeName, ref int lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetProcessTimes(nint hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(nint hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern nint GlobalFree(nint hMem);
 
     /// <summary>
     /// Cloaks or uncloaks a window at the DWM compositor level (WCA_CLOAK = 17).

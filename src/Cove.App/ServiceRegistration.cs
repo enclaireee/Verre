@@ -63,6 +63,7 @@ public static class ServiceRegistration
         services.AddSingleton<IFullscreenDetector, FullscreenDetector>();
         services.AddSingleton<IWallpaperSampler, WallpaperColorSampler>();
         services.AddSingleton<IIconProvider, Win32IconProvider>();
+        services.AddSingleton<Cove.DesignSystem.Controls.IBitmapIconCache, Cove.DesignSystem.Controls.BitmapIconCache>();
         services.AddSingleton<IForegroundWindowService, ForegroundWindowService>();
         services.AddSingleton<IWorkspaceService, CloakWorkspaceService>();
         services.AddSingleton<IGlobalInputService, GlobalInputService>();

@@ -42,10 +42,17 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
     private readonly Button _monoBtn;
     private readonly Border _monoIconHost;
 
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
     private bool _pinned;
     private bool _monospace;
     private bool _isOpen;
     private bool _prewarmed;
+    private bool _noteLoaded;
+    private bool _noteLoading;
+    private bool _suppressTextChanged;
+    private volatile bool _isDirty;
+    private int _saveGeneration;
+    private string _latestText = string.Empty;
 
     public ScratchpadWindow(
         ISettingsStore settingsStore,
@@ -57,7 +64,6 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         _osd = osd;
 
         string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Cove");
-        Directory.CreateDirectory(dir);
         _notePath = Path.Combine(dir, "scratchpad.md");
 
         _pinned = settingsStore.Current.Scratchpad.PinOnTop;
@@ -189,15 +195,20 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         _saveDebounce.Tick += (_, _) =>
         {
             _saveDebounce.Stop();
-            SaveNote();
+            TriggerSaveIfDirty();
         };
 
-        LoadNote();
+        UpdateStats();
         ApplyFontAndPinVisuals();
 
         _editor.TextChanged += (_, _) =>
         {
+            _latestText = _editor.Text ?? string.Empty;
             UpdateStats();
+            if (_suppressTextChanged)
+                return;
+
+            _isDirty = true;
             _savedBadge.Text = "Saving…";
             _saveDebounce.Stop();
             _saveDebounce.Start();
@@ -225,7 +236,11 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
 
     public void Prewarm()
     {
-        if (_prewarmed) return;
+        if (_prewarmed || _isOpen || IsVisible || IsLoaded)
+        {
+            _prewarmed = true;
+            return;
+        }
         _prewarmed = true;
         _springHost.RespectReduceMotion = _settingsStore.Current.Theme.RespectReduceMotion;
         Left = -10000;
@@ -252,6 +267,7 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
     private void OpenPad()
     {
         _isOpen = true;
+        EnsureNoteLoadedAsync();
         RefreshAcrylicBackdrop();
         PositionOnCursorMonitor(PadWidth, PadHeight, verticalBias: 0.42);
         Opacity = 0;
@@ -269,7 +285,8 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
     private void HideSmoothly()
     {
         if (!_isOpen) return;
-        SaveNote();
+        _saveDebounce.Stop();
+        TriggerSaveIfDirty();
         _isOpen = false;
         _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -5, minScale: 0.978), SpringConfig.SpotlightClose, onCompleted: () =>
         {
@@ -302,35 +319,150 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         else _monoBtn.Background = Brushes.Transparent;
     }
 
-    private void LoadNote()
+    private void EnsureNoteLoadedAsync()
     {
-        try
+        if (_noteLoaded || _noteLoading)
+            return;
+        _noteLoading = true;
+
+        _ = Task.Run(async () =>
         {
-            if (File.Exists(_notePath))
-                _editor.Text = File.ReadAllText(_notePath);
-        }
-        catch { }
-        UpdateStats();
+            string? loaded = null;
+            try
+            {
+                if (File.Exists(_notePath))
+                    loaded = await File.ReadAllTextAsync(_notePath).ConfigureAwait(false);
+            }
+            catch { }
+
+            if (_disposed) return;
+
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                _noteLoading = false;
+                _noteLoaded = true;
+                if (_disposed || _isDirty)
+                    return;
+
+                if (!string.IsNullOrEmpty(loaded))
+                {
+                    _suppressTextChanged = true;
+                    try
+                    {
+                        _editor.Text = loaded;
+                        _latestText = loaded;
+                        _editor.CaretIndex = loaded.Length;
+                    }
+                    finally { _suppressTextChanged = false; }
+                    UpdateStats();
+                }
+                _savedBadge.Text = "Saved";
+            });
+        });
     }
 
-    private void SaveNote()
+    private void TriggerSaveIfDirty()
     {
+        if (!_isDirty || _disposed)
+            return;
+
+        string snapshot = _editor.Text ?? string.Empty;
+        _latestText = snapshot;
+        _isDirty = false;
+        int gen = Interlocked.Increment(ref _saveGeneration);
+
+        _ = SaveNoteAsync(snapshot, gen);
+    }
+
+    private async Task SaveNoteAsync(string content, int generation)
+    {
+        bool acquired = false;
         try
         {
-            File.WriteAllText(_notePath, _editor.Text ?? string.Empty);
-            _savedBadge.Text = "Saved";
+            await _saveGate.WaitAsync().ConfigureAwait(false);
+            acquired = true;
+
+            if (generation != Volatile.Read(ref _saveGeneration))
+                return;
+
+            string? dir = Path.GetDirectoryName(_notePath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            await File.WriteAllTextAsync(_notePath, content).ConfigureAwait(false);
+
+            if (!_disposed && generation == Volatile.Read(ref _saveGeneration) && !_isDirty)
+            {
+                _ = Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_disposed && !_isDirty)
+                        _savedBadge.Text = "Saved";
+                });
+            }
         }
         catch { }
+        finally
+        {
+            if (acquired)
+            {
+                try { _saveGate.Release(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    private void FlushDirtySync()
+    {
+        if (!_isDirty) return;
+        string snapshot = _latestText;
+        _isDirty = false;
+        Interlocked.Increment(ref _saveGeneration);
+
+        bool acquired = false;
+        try
+        {
+            acquired = _saveGate.Wait(500);
+            string? dir = Path.GetDirectoryName(_notePath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+            File.WriteAllText(_notePath, snapshot);
+        }
+        catch { }
+        finally
+        {
+            if (acquired)
+            {
+                try { _saveGate.Release(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
     }
 
     private void UpdateStats()
     {
         string text = _editor.Text ?? string.Empty;
         _placeholderText.Visibility = string.IsNullOrEmpty(text) ? Visibility.Visible : Visibility.Collapsed;
-        int words = string.IsNullOrWhiteSpace(text)
-            ? 0
-            : text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+        int words = CountWords(text.AsSpan());
         _statsText.Text = $"{words} word{(words == 1 ? "" : "s")} · {text.Length} chars";
+    }
+
+    private static int CountWords(ReadOnlySpan<char> text)
+    {
+        int words = 0;
+        bool inWord = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (char.IsWhiteSpace(text[i]))
+            {
+                inWord = false;
+            }
+            else if (!inWord)
+            {
+                inWord = true;
+                words++;
+            }
+        }
+        return words;
     }
 
     private static Button MakeToolBtn(string iconPath, string tooltip, Action click, out Border iconHost)
@@ -355,7 +487,7 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         return btn;
     }
 
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public void Dispose()
     {
@@ -364,7 +496,8 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
 
         _settingsStore.SettingsChanged -= _settingsChangedHandler;
         _saveDebounce.Stop();
-        SaveNote();
+        FlushDirtySync();
+        _saveGate.Dispose();
         _springHost.Dispose();
         if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
         {
