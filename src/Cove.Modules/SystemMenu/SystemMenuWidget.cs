@@ -160,7 +160,13 @@ public sealed class SystemMenuWidget : ITopBarWidget
 
             stack.Children.Add(MakeRow(CoveIcons.Moon, "Sleep", string.Empty, () => { AnimateClose(); systemStatus.TriggerSleep(); }));
             stack.Children.Add(MakeRow(CoveIcons.Lock, "Lock Screen", "Win+L", () => { AnimateClose(); systemStatus.TriggerLock(); }));
-            stack.Children.Add(MakeRow(CoveIcons.Power, "Quit Cove", string.Empty, () => { AnimateClose(); actions.RequestQuit(); }, isDanger: true));
+            stack.Children.Add(MakeRow(CoveIcons.Refresh, "Restart PC", string.Empty, () => { AnimateClose(); systemStatus.TriggerRestart(); }));
+            stack.Children.Add(MakeRow(CoveIcons.Power, "Shut Down PC", string.Empty, () => { AnimateClose(); systemStatus.TriggerShutdown(); }, isDanger: true));
+
+            stack.Children.Add(CoveUiChrome.MakeHairlineDivider(verticalMargin: 4, horizontalMargin: 8));
+
+            stack.Children.Add(MakeRow(CoveIcons.Refresh, "Restart Cove", string.Empty, () => { AnimateClose(); actions.RequestRestart(); }));
+            stack.Children.Add(MakeRow(CoveIcons.Close, "Quit Cove", string.Empty, () => { AnimateClose(); actions.RequestQuit(); }, isDanger: true));
 
             SetFlyoutContent(stack, padding: new Thickness(8));
         }

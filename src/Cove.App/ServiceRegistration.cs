@@ -98,7 +98,8 @@ public static class ServiceRegistration
             sp.GetRequiredService<ISystemStatusService>(),
             sp.GetRequiredService<IOsdBus>(),
             sp.GetRequiredService<FrecencyStore>(),
-            shellActions.OpenSettings));
+            shellActions.OpenSettings,
+            shellActions.RequestRestart));
 
         // Pluggable Top-Bar Widgets (Left / Center / Right)
         services.AddSingleton<ITopBarWidget, SystemMenuWidget>();

@@ -25,6 +25,7 @@ public partial class App : Application
 
     private Mutex? _singleInstanceMutex;
     private bool _ownsSingleInstanceMutex;
+    private bool _isRestarting;
     private ServiceProvider? _services;
     private ITrayIconService? _trayIcon;
     private CancellationTokenSource? _cts;
@@ -57,6 +58,26 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        // If spawned by "Restart Cove", wait for the previous instance to exit and release the mutex.
+        for (int i = 0; i < e.Args.Length - 1; i++)
+        {
+            if (string.Equals(e.Args[i], "--wait-pid", StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(e.Args[i + 1], out int priorPid) &&
+                priorPid > 0 && priorPid != Environment.ProcessId)
+            {
+                try
+                {
+                    using var prior = Process.GetProcessById(priorPid);
+                    prior.WaitForExit(10_000);
+                }
+                catch
+                {
+                    // Previous process already exited or is inaccessible.
+                }
+                break;
+            }
+        }
+
         // Enforce strict single-instance execution so multiple Cove bars/AppBars never stack.
         bool createdNew;
         try
@@ -74,7 +95,9 @@ public partial class App : Application
             _singleInstanceMutex?.Dispose();
             _singleInstanceMutex = null;
 
-            string cmd = e.Args.FirstOrDefault(a => a.StartsWith("--", StringComparison.Ordinal))?.ToLowerInvariant() ?? "--settings";
+            string cmd = e.Args.FirstOrDefault(a =>
+                a.StartsWith("--", StringComparison.Ordinal) &&
+                !string.Equals(a, "--wait-pid", StringComparison.OrdinalIgnoreCase))?.ToLowerInvariant() ?? "--settings";
             SendIpcCommandToRunningInstance(cmd);
 
             Shutdown();
@@ -534,6 +557,7 @@ public partial class App : Application
                 new TrayMenuEntry("Toggle Native Taskbar  (Ctrl+Alt+Shift+T)", () => taskbarGuard.ToggleNativeTaskbar()),
                 new TrayMenuEntry("Restore Native Taskbar Now", () => taskbarGuard.RestoreNativeTaskbar()),
                 new TrayMenuEntry(string.Empty, null, IsSeparator: true),
+                new TrayMenuEntry("Restart Cove", RequestRestart),
                 new TrayMenuEntry("Quit Cove (Restores Taskbar & Windows)", RequestQuit)
             ]);
     }
@@ -641,6 +665,34 @@ public partial class App : Application
         });
     }
 
+    private void RequestRestart() => Dispatcher.BeginInvoke(() =>
+    {
+        if (_isRestarting) return;
+        _isRestarting = true;
+
+        try
+        {
+            string? exePath = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+            {
+                var psi = new ProcessStartInfo(exePath, $"--wait-pid {Environment.ProcessId}")
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = AppContext.BaseDirectory
+                };
+                using var _ = Process.Start(psi);
+            }
+        }
+        catch (Exception ex)
+        {
+            _services?.GetService<IShellLogger>()?.Error(nameof(App), "Failed to launch restarted Cove instance", ex);
+            _isRestarting = false;
+            return;
+        }
+
+        Shutdown();
+    });
+
     private void RequestQuit() => Dispatcher.BeginInvoke(() => Shutdown());
 
     private sealed class AppShellActions(App app) : IShellActions
@@ -672,6 +724,7 @@ public partial class App : Application
         public void StartColorPicker() => app.Dispatcher.BeginInvoke(() => app._captureSuite?.StartColorPicker());
         public void StartRegionCapture() => app.Dispatcher.BeginInvoke(() => app._captureSuite?.StartRegionCapture());
         public void OpenSettings() => app.OpenSettingsWindow();
+        public void RequestRestart() => app.RequestRestart();
         public void RequestQuit() => app.RequestQuit();
     }
 

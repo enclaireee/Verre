@@ -43,6 +43,7 @@ public sealed class SpotlightSearchCoordinator
     private readonly IOsdBus _osd;
     private readonly FrecencyStore _frecency;
     private readonly Action _openSettings;
+    private readonly Action? _restartCove;
 
     private readonly StaticCatalogItem[] _systemAndSettingsCatalog;
     private readonly StaticCatalogItem[] _settingsOnlyCatalog;
@@ -70,7 +71,8 @@ public sealed class SpotlightSearchCoordinator
         ISystemStatusService systemStatus,
         IOsdBus osd,
         FrecencyStore frecency,
-        Action openSettings)
+        Action openSettings,
+        Action? restartCove = null)
     {
         _settingsStore = settingsStore;
         _apps = apps;
@@ -84,6 +86,7 @@ public sealed class SpotlightSearchCoordinator
         _osd = osd;
         _frecency = frecency;
         _openSettings = openSettings;
+        _restartCove = restartCove;
 
         (_systemAndSettingsCatalog, _settingsOnlyCatalog) = BuildStaticCatalogs();
     }
@@ -1109,9 +1112,11 @@ public sealed class SpotlightSearchCoordinator
             new("sys:restore-ws", "Restore All Workspace Windows", "Uncloak all background workspace windows", "\uE777", "Cove", SpotlightItemKind.SystemCommand, () => _workspaces.RestoreAllWindows()),
             new("sys:toggle-taskbar", "Toggle Native Windows Taskbar", "Hide or restore native Windows taskbar", "\uE7F4", "Cove", SpotlightItemKind.SystemCommand, () => _taskbarGuard.ToggleNativeTaskbar()),
             new("sys:reload-settings", "Reload settings.json", "Hot-reload Cove settings from disk", "\uE72C", "Cove", SpotlightItemKind.SystemCommand, () => _settingsStore.Reload()),
+            new("sys:restart-cove", "Restart Cove", "Restart the Cove shell cleanly", "\uE72C", "Cove", SpotlightItemKind.SystemCommand, () => _restartCove?.Invoke()),
             new("sys:lock", "Lock PC", "Lock Windows workstation", "\uE72E", "System", SpotlightItemKind.SystemCommand, () => _systemStatus.TriggerLock()),
             new("sys:sleep", "Sleep PC", "Suspend system to sleep", "\uE708", "System", SpotlightItemKind.SystemCommand, () => _systemStatus.TriggerSleep()),
-            new("sys:restart", "Restart PC", "Reboot Windows", "\uE777", "System", SpotlightItemKind.SystemCommand, () => _systemStatus.TriggerRestartPrompt()),
+            new("sys:restart", "Restart PC", "Restart Windows immediately", "\uE777", "System", SpotlightItemKind.SystemCommand, () => _systemStatus.TriggerRestart()),
+            new("sys:shutdown", "Shut Down PC", "Power off Windows immediately", "\uE7E8", "System", SpotlightItemKind.SystemCommand, () => _systemStatus.TriggerShutdown()),
             new("sys:recycle", "Empty Recycle Bin", "Permanently clear Windows Recycle Bin", "\uE74D", "System", SpotlightItemKind.SystemCommand, EmptyRecycleBin)
         ];
 

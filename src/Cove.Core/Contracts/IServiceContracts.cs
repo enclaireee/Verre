@@ -114,6 +114,8 @@ public interface ISystemStatusService : IDisposable
     void OpenWindowsDisplaySettings();
     void TriggerSleep();
     void TriggerLock();
+    void TriggerRestart();
+    void TriggerShutdown();
     void TriggerRestartPrompt();
 }
 
@@ -145,6 +147,7 @@ public interface IShellActions
     void StartColorPicker();
     void StartRegionCapture();
     void OpenSettings();
+    void RequestRestart();
     void RequestQuit();
 }
 

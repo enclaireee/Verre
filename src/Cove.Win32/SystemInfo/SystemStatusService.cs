@@ -235,6 +235,38 @@ public sealed class SystemStatusService : ISystemStatusService
 
     public void TriggerSleep() => Win32Interop.SetSuspendState(hibernate: false, forceCritical: false, disableWakeEvent: false);
 
+    public void TriggerRestart()
+    {
+        try
+        {
+            using var _ = Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 0")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(nameof(SystemStatusService), "Failed to restart Windows", ex);
+        }
+    }
+
+    public void TriggerShutdown()
+    {
+        try
+        {
+            using var _ = Process.Start(new ProcessStartInfo("shutdown.exe", "/s /t 0")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(nameof(SystemStatusService), "Failed to shut down Windows", ex);
+        }
+    }
+
     public void TriggerRestartPrompt()
     {
         try
