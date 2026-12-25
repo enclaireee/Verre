@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Cove.Core.Config;
@@ -42,11 +43,18 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
     private readonly Button _monoBtn;
     private readonly Border _monoIconHost;
 
+    private const long DeactivateGraceMs = 180;
+    private readonly DispatcherTimer _hideFailsafeTimer = new() { Interval = TimeSpan.FromMilliseconds(260) };
     private readonly SemaphoreSlim _saveGate = new(1, 1);
-    private bool _pinned;
+    private volatile bool _pinned;
     private bool _monospace;
-    private bool _isOpen;
+    private volatile bool _isOpen;
+    private volatile bool _isShown;
+    private volatile bool _isWindowActive;
+    private bool _isOpening;
+    private long _openedAtTickMs;
     private bool _prewarmed;
+    private HwndSource? _hwndSource;
     private bool _noteLoaded;
     private bool _noteLoading;
     private bool _suppressTextChanged;
@@ -214,18 +222,52 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
             _saveDebounce.Start();
         };
 
-        PreviewKeyDown += (_, e) =>
+        SourceInitialized += (_, _) =>
         {
-            if (e.Key == Key.Escape)
+            nint hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != 0)
             {
-                e.Handled = true;
-                HideSmoothly();
+                _hwndSource = HwndSource.FromHwnd(hwnd);
+                _hwndSource?.AddHook(WndProc);
             }
         };
 
+        PreviewKeyDown += (_, e) =>
+        {
+            Key key = e.Key == Key.System
+                ? e.SystemKey
+                : e.Key == Key.ImeProcessed
+                    ? e.ImeProcessedKey
+                    : e.Key;
+
+            if (key == Key.Escape)
+            {
+                e.Handled = true;
+                HandleEscape();
+            }
+        };
+
+        _hideFailsafeTimer.Tick += (_, _) =>
+        {
+            _hideFailsafeTimer.Stop();
+            if (!_isOpen && (IsVisible || _isShown))
+                FinishHide();
+        };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible)
+            {
+                _isShown = false;
+                _isWindowActive = false;
+            }
+        };
+        Activated += (_, _) => _isWindowActive = true;
         Deactivated += (_, _) =>
         {
-            if (_isOpen && !_pinned)
+            _isWindowActive = false;
+            if (_isOpening || (Environment.TickCount64 - Volatile.Read(ref _openedAtTickMs)) < DeactivateGraceMs)
+                return;
+            if ((_isOpen || IsVisible) && !_pinned)
                 HideSmoothly();
         };
 
@@ -248,6 +290,7 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         Opacity = 0;
         Show();
         Hide();
+        _isShown = false;
     }
 
     public void Toggle()
@@ -259,23 +302,90 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         });
     }
 
+    public bool IsPadOpen => _isOpen || _isShown;
+
+    /// <summary>
+    /// Unpinned scratchpad always intercepts Escape globally; pinned scratchpad intercepts Escape
+    /// while active or right after launch so Escape still works normally in other apps when pinned aside.
+    /// </summary>
+    public bool ShouldInterceptGlobalEscape =>
+        (_isOpen || _isShown) &&
+        (!_pinned || _isWindowActive || (Environment.TickCount64 - Volatile.Read(ref _openedAtTickMs)) < 1500);
+
+    public void HandleEscapeAsync()
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.Send, HandleEscape);
+    }
+
+    public void HandleEscape()
+    {
+        if (!_isOpen && !IsVisible && !_isShown)
+            return;
+        HideSmoothly();
+    }
+
+    private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+    {
+        const int WM_KEYDOWN = 0x0100;
+        const int WM_SYSKEYDOWN = 0x0104;
+        const int VK_ESCAPE = 0x1B;
+
+        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wParam.ToInt32() == VK_ESCAPE && (_isOpen || IsVisible || _isShown))
+        {
+            handled = true;
+            HandleEscape();
+        }
+
+        return 0;
+    }
+
     public void HideIfOpen()
     {
-        Dispatcher.BeginInvoke(() => { if (_isOpen) HideSmoothly(); });
+        Dispatcher.BeginInvoke(DispatcherPriority.Send, () => { if (_isOpen || IsVisible || _isShown) HideSmoothly(); });
     }
 
     private void OpenPad()
     {
+        _hideFailsafeTimer.Stop();
+        _isOpening = true;
+        Volatile.Write(ref _openedAtTickMs, Environment.TickCount64);
         _isOpen = true;
         EnsureNoteLoadedAsync();
         RefreshAcrylicBackdrop();
         PositionOnCursorMonitor(PadWidth, PadHeight, verticalBias: 0.42);
-        Opacity = 0;
-        Show();
-        ForceForegroundActivate();
-        _editor.Focus();
-        Keyboard.Focus(_editor);
-        _editor.CaretIndex = _editor.Text.Length;
+
+        try
+        {
+            Opacity = 0;
+            _isShown = true;
+            Show();
+            ForceForegroundActivate();
+            _editor.Focus();
+            Keyboard.Focus(_editor);
+            _editor.CaretIndex = _editor.Text.Length;
+        }
+        finally
+        {
+            _isOpening = false;
+            Volatile.Write(ref _openedAtTickMs, Environment.TickCount64);
+        }
+
+        if (!_isOpen)
+        {
+            FinishHide();
+            return;
+        }
+
+        // Re-assert keyboard focus at Input priority so tray/Dock/Alt+N launches stick reliably
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (_isOpen && IsVisible)
+            {
+                ForceForegroundActivate();
+                _editor.Focus();
+                Keyboard.Focus(_editor);
+            }
+        });
 
         _openSpring.SnapTo(0);
         ApplySpringPresence(0, slideDistanceDip: -8, minScale: 0.972);
@@ -284,14 +394,41 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
 
     private void HideSmoothly()
     {
-        if (!_isOpen) return;
+        if (!_isOpen)
+        {
+            if (IsVisible || _isShown)
+                FinishHide();
+            return;
+        }
         _saveDebounce.Stop();
         TriggerSaveIfDirty();
         _isOpen = false;
+
+        if (_openSpring.Value <= 0.02 || Opacity <= 0.02)
+        {
+            FinishHide();
+            return;
+        }
+
+        _hideFailsafeTimer.Stop();
+        _hideFailsafeTimer.Start();
         _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -5, minScale: 0.978), SpringConfig.SpotlightClose, onCompleted: () =>
         {
-            if (!_isOpen) Hide();
+            if (!_isOpen)
+                FinishHide();
         });
+    }
+
+    private void FinishHide()
+    {
+        _hideFailsafeTimer.Stop();
+        _springHost.Cancel(_openSpring);
+        _openSpring.SnapTo(0);
+        Opacity = 0;
+        _isShown = false;
+        _isWindowActive = false;
+        if (IsVisible)
+            Hide();
     }
 
     private void TogglePin()
@@ -495,8 +632,10 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         _disposed = true;
 
         _settingsStore.SettingsChanged -= _settingsChangedHandler;
+        _hideFailsafeTimer.Stop();
         _saveDebounce.Stop();
         FlushDirtySync();
+        _hwndSource?.RemoveHook(WndProc);
         _saveGate.Dispose();
         _springHost.Dispose();
         if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)

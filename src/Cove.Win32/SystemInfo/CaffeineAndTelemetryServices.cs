@@ -446,6 +446,7 @@ public sealed class StartupRegistryService : IStartupService
 {
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string ValueName = "Cove";
+    private const string LegacyValueName = "Verre";
 
     public bool IsLaunchOnLoginEnabled
     {
@@ -466,6 +467,9 @@ public sealed class StartupRegistryService : IStartupService
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
             if (key is null) return;
+
+            // Clean up any pre-rebrand legacy Verre startup entry so old binaries don't launch on reboot
+            key.DeleteValue(LegacyValueName, throwOnMissingValue: false);
 
             if (enabled)
             {

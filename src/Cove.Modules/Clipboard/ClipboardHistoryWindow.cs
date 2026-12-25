@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -57,12 +58,18 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
     private readonly Dictionary<string, LinkedListNode<(string Key, BitmapSource Bitmap)>> _previewCacheMap = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<(string Key, BitmapSource Bitmap)> _previewCacheLru = new();
 
+    private const long DeactivateGraceMs = 180;
+    private readonly DispatcherTimer _hideFailsafeTimer = new() { Interval = TimeSpan.FromMilliseconds(260) };
     private FilterTab _activeTab = FilterTab.All;
     private readonly List<DisplayRow> _rows = new();
     private int _totalMatchCount;
     private int _selectedIndex;
-    private bool _isOpen;
+    private volatile bool _isOpen;
+    private volatile bool _isShown;
+    private bool _isOpening;
+    private long _openedAtTickMs;
     private bool _prewarmed;
+    private HwndSource? _hwndSource;
     private bool _isResettingSearch;
     private int _rebuildScheduled;
     private long _previewGeneration;
@@ -273,6 +280,16 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 
         SetGlassContent(root, new Thickness(0));
 
+        SourceInitialized += (_, _) =>
+        {
+            nint hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != 0)
+            {
+                _hwndSource = HwndSource.FromHwnd(hwnd);
+                _hwndSource?.AddHook(WndProc);
+            }
+        };
+
         PreviewKeyDown += OnPopupKeyDown;
         PreviewMouseMove += (_, e) =>
         {
@@ -284,7 +301,24 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
             }
             _lastMousePos = pos;
         };
-        Deactivated += (_, _) => { if (_isOpen) HideSmoothly(); };
+        _hideFailsafeTimer.Tick += (_, _) =>
+        {
+            _hideFailsafeTimer.Stop();
+            if (!_isOpen && (IsVisible || _isShown))
+                FinishHide();
+        };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible)
+                _isShown = false;
+        };
+        Deactivated += (_, _) =>
+        {
+            if (_isOpening || (Environment.TickCount64 - _openedAtTickMs) < DeactivateGraceMs)
+                return;
+            if (_isOpen || IsVisible)
+                HideSmoothly();
+        };
         _historyChangedHandler = (_, _) =>
         {
             if (_isOpen && !_disposed)
@@ -325,6 +359,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         Opacity = 0;
         Show();
         Hide();
+        _isShown = false;
     }
 
     public void Toggle()
@@ -336,13 +371,58 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         });
     }
 
+    public bool IsPopupOpen => _isOpen || _isShown;
+
+    public void HandleEscapeAsync()
+    {
+        Dispatcher.BeginInvoke(DispatcherPriority.Send, HandleEscape);
+    }
+
+    public void HandleEscape()
+    {
+        if (!_isOpen && !IsVisible && !_isShown)
+            return;
+
+        if (_isOpen && !string.IsNullOrEmpty(_searchBox.Text))
+        {
+            _searchDebounceTimer.Stop();
+            _isResettingSearch = true;
+            _searchBox.Text = string.Empty;
+            _isResettingSearch = false;
+            _placeholder.Visibility = Visibility.Visible;
+            RebuildList();
+        }
+        else
+        {
+            HideSmoothly();
+        }
+    }
+
+    private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
+    {
+        const int WM_KEYDOWN = 0x0100;
+        const int WM_SYSKEYDOWN = 0x0104;
+        const int VK_ESCAPE = 0x1B;
+
+        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wParam.ToInt32() == VK_ESCAPE && (_isOpen || IsVisible || _isShown))
+        {
+            handled = true;
+            HandleEscape();
+        }
+
+        return 0;
+    }
+
     public void HideIfOpen()
     {
-        Dispatcher.BeginInvoke(() => { if (_isOpen) HideSmoothly(); });
+        Dispatcher.BeginInvoke(DispatcherPriority.Send, () => { if (_isOpen || IsVisible || _isShown) HideSmoothly(); });
     }
 
     private void OpenPopup()
     {
+        _hideFailsafeTimer.Stop();
+        _isOpening = true;
+        _openedAtTickMs = Environment.TickCount64;
         _isOpen = true;
         _searchDebounceTimer.Stop();
         _mouseMovedSinceRender = false;
@@ -361,11 +441,37 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         Height = PopupHeight;
         PositionOnCursorMonitor(PopupWidth, PopupHeight, verticalBias: 0.34);
 
-        Opacity = 0;
-        Show();
-        ForceForegroundActivate();
-        _searchBox.Focus();
-        Keyboard.Focus(_searchBox);
+        try
+        {
+            Opacity = 0;
+            _isShown = true;
+            Show();
+            ForceForegroundActivate();
+            _searchBox.Focus();
+            Keyboard.Focus(_searchBox);
+        }
+        finally
+        {
+            _isOpening = false;
+            _openedAtTickMs = Environment.TickCount64;
+        }
+
+        if (!_isOpen)
+        {
+            FinishHide();
+            return;
+        }
+
+        // Re-assert keyboard focus at Input priority so tray/Dock/Alt+V launches stick reliably
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (_isOpen && IsVisible)
+            {
+                ForceForegroundActivate();
+                _searchBox.Focus();
+                Keyboard.Focus(_searchBox);
+            }
+        });
 
         _openSpring.SnapTo(0);
         ApplySpringPresence(0, slideDistanceDip: -8, minScale: 0.972);
@@ -374,23 +480,45 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
 
     private void HideSmoothly()
     {
-        if (!_isOpen) return;
+        if (!_isOpen)
+        {
+            if (IsVisible || _isShown)
+                FinishHide();
+            return;
+        }
         _isOpen = false;
         _searchDebounceTimer.Stop();
         CancelPreviewLoad();
 
+        if (_openSpring.Value <= 0.02 || Opacity <= 0.02)
+        {
+            FinishHide();
+            return;
+        }
+
+        _hideFailsafeTimer.Stop();
+        _hideFailsafeTimer.Start();
         _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -6, minScale: 0.978), SpringConfig.SpotlightClose, onCompleted: () =>
         {
             if (!_isOpen)
-            {
-                Hide();
-                // Release visual trees, rows, and decoded preview bitmaps while hidden
-                _previewPanel.Children.Clear();
-                _listPanel.Children.Clear();
-                _rows.Clear();
-                ClearPreviewCache();
-            }
+                FinishHide();
         });
+    }
+
+    private void FinishHide()
+    {
+        _hideFailsafeTimer.Stop();
+        _springHost.Cancel(_openSpring);
+        _openSpring.SnapTo(0);
+        Opacity = 0;
+        _isShown = false;
+        if (IsVisible)
+            Hide();
+        // Release visual trees, rows, and decoded preview bitmaps while hidden
+        _previewPanel.Children.Clear();
+        _listPanel.Children.Clear();
+        _rows.Clear();
+        ClearPreviewCache();
     }
 
     private void TogglePause()
@@ -901,19 +1029,7 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         if (key == Key.Escape)
         {
             e.Handled = true;
-            if (!string.IsNullOrEmpty(_searchBox.Text))
-            {
-                _searchDebounceTimer.Stop();
-                _isResettingSearch = true;
-                _searchBox.Text = string.Empty;
-                _isResettingSearch = false;
-                _placeholder.Visibility = Visibility.Visible;
-                RebuildList();
-            }
-            else
-            {
-                HideSmoothly();
-            }
+            HandleEscape();
             return;
         }
 
@@ -1007,9 +1123,11 @@ public sealed class ClipboardHistoryWindow : AcrylicGlassWindow, IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        _hideFailsafeTimer.Stop();
         _searchDebounceTimer.Stop();
         CancelPreviewLoad();
         ClearPreviewCache();
+        _hwndSource?.RemoveHook(WndProc);
         _clipboard.HistoryChanged -= _historyChangedHandler;
         _settingsStore.SettingsChanged -= _settingsChangedHandler;
         _springHost.Dispose();

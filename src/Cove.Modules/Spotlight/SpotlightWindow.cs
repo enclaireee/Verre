@@ -92,10 +92,15 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     private IReadOnlyList<SpotlightResult> _results = Array.Empty<SpotlightResult>();
     private IReadOnlyList<SpotlightAction> _activeActions = Array.Empty<SpotlightAction>();
     private string _appliedQuery = string.Empty;
+    private const long DeactivateGraceMs = 180;
+    private readonly DispatcherTimer _hideFailsafeTimer = new() { Interval = TimeSpan.FromMilliseconds(260) };
     private int _selectedIndex;
     private int _selectedActionIndex;
     private bool _isActionPanelOpen;
     private volatile bool _isOpen;
+    private volatile bool _isShown;
+    private bool _isOpening;
+    private long _openedAtTickMs;
     private bool _prewarmed;
     private HwndSource? _hwndSource;
     private bool _isResettingQuery;
@@ -365,9 +370,23 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
             }
             _lastMousePos = pos;
         };
+        _hideFailsafeTimer.Tick += (_, _) =>
+        {
+            _hideFailsafeTimer.Stop();
+            if (!_isOpen && (IsVisible || _isShown))
+                FinishHide();
+        };
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible)
+                _isShown = false;
+        };
         Deactivated += (_, _) =>
         {
-            if (_isOpen) HideSmoothly();
+            if (_isOpening || (Environment.TickCount64 - _openedAtTickMs) < DeactivateGraceMs)
+                return;
+            if (_isOpen || IsVisible)
+                HideSmoothly();
         };
         _settingsChangedHandler = (_, s) =>
         {
@@ -393,6 +412,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         Opacity = 0;
         Show();
         Hide();
+        _isShown = false;
     }
 
     public void Toggle()
@@ -404,19 +424,19 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         });
     }
 
-    public bool IsSpotlightOpen => _isOpen;
+    public bool IsSpotlightOpen => _isOpen || _isShown;
 
     public void HandleEscapeAsync()
     {
-        Dispatcher.BeginInvoke(HandleEscape);
+        Dispatcher.BeginInvoke(DispatcherPriority.Send, HandleEscape);
     }
 
     public void HandleEscape()
     {
-        if (!_isOpen && !IsVisible)
+        if (!_isOpen && !IsVisible && !_isShown)
             return;
 
-        if (_isActionPanelOpen)
+        if (_isOpen && _isActionPanelOpen)
             CloseActionPanel();
         else
             HideSmoothly();
@@ -428,7 +448,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         const int WM_SYSKEYDOWN = 0x0104;
         const int VK_ESCAPE = 0x1B;
 
-        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wParam.ToInt32() == VK_ESCAPE && (_isOpen || IsVisible))
+        if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wParam.ToInt32() == VK_ESCAPE && (_isOpen || IsVisible || _isShown))
         {
             handled = true;
             HandleEscape();
@@ -439,11 +459,14 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
 
     public void HideIfOpen()
     {
-        Dispatcher.BeginInvoke(() => { if (_isOpen || IsVisible) HideSmoothly(); });
+        Dispatcher.BeginInvoke(DispatcherPriority.Send, () => { if (_isOpen || IsVisible || _isShown) HideSmoothly(); });
     }
 
     private void OpenSpotlight()
     {
+        _hideFailsafeTimer.Stop();
+        _isOpening = true;
+        _openedAtTickMs = Environment.TickCount64;
         _isOpen = true;
         _isActionPanelOpen = false;
         _manualPreviewOverride = null;
@@ -480,11 +503,26 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         Height = SearchBarHeight + WindowBorderAllowance;
         PositionOnCursorMonitor(CompactWidth, 420, verticalBias: 0.22);
 
-        Opacity = 0;
-        Show();
-        ForceForegroundActivate();
-        _queryBox.Focus();
-        Keyboard.Focus(_queryBox);
+        try
+        {
+            Opacity = 0;
+            _isShown = true;
+            Show();
+            ForceForegroundActivate();
+            _queryBox.Focus();
+            Keyboard.Focus(_queryBox);
+        }
+        finally
+        {
+            _isOpening = false;
+            _openedAtTickMs = Environment.TickCount64;
+        }
+
+        if (!_isOpen)
+        {
+            FinishHide();
+            return;
+        }
 
         // Re-assert keyboard focus at Input priority so clicks from WS_EX_NOACTIVATE Dock always stick
         Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
@@ -506,11 +544,8 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
     {
         if (!_isOpen)
         {
-            if (IsVisible)
-            {
-                Hide();
-                ClearResultsToMinimalBar();
-            }
+            if (IsVisible || _isShown)
+                FinishHide();
             return;
         }
         _isOpen = false;
@@ -521,14 +556,31 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         Interlocked.Increment(ref _searchGeneration);
         Interlocked.Increment(ref _previewGeneration);
 
+        if (_openSpring.Value <= 0.02 || Opacity <= 0.02)
+        {
+            FinishHide();
+            return;
+        }
+
+        _hideFailsafeTimer.Stop();
+        _hideFailsafeTimer.Start();
         _springHost.Animate(_openSpring, 0.0, p => ApplySpringPresence(p, slideDistanceDip: -6, minScale: 0.98), SpringConfig.SpotlightClose, onCompleted: () =>
         {
             if (!_isOpen)
-            {
-                Hide();
-                ClearResultsToMinimalBar();
-            }
+                FinishHide();
         });
+    }
+
+    private void FinishHide()
+    {
+        _hideFailsafeTimer.Stop();
+        _springHost.Cancel(_openSpring);
+        _openSpring.SnapTo(0);
+        Opacity = 0;
+        _isShown = false;
+        if (IsVisible)
+            Hide();
+        ClearResultsToMinimalBar();
     }
 
     private void ClearResultsToMinimalBar()
@@ -1729,6 +1781,7 @@ public sealed class SpotlightWindow : AcrylicGlassWindow, IDisposable
         _disposed = true;
 
         _settingsStore.SettingsChanged -= _settingsChangedHandler;
+        _hideFailsafeTimer.Stop();
         CancelAsyncSearch();
         CancelPreviewLoad();
         _hwndSource?.RemoveHook(WndProc);

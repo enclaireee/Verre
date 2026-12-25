@@ -249,12 +249,23 @@ public partial class App : Application
         WireGlobalHotkeys(globalInput, workspaceService, taskbarGuard, clipboardService);
         globalInput.EscapeInterceptor = () =>
         {
+            bool handled = false;
             if (_spotlight is { IsSpotlightOpen: true })
             {
                 _spotlight.HandleEscapeAsync();
-                return true;
+                handled = true;
             }
-            return false;
+            if (_clipboardWindow is { IsPopupOpen: true })
+            {
+                _clipboardWindow.HandleEscapeAsync();
+                handled = true;
+            }
+            if (_scratchpad is { ShouldInterceptGlobalEscape: true })
+            {
+                _scratchpad.HandleEscapeAsync();
+                handled = true;
+            }
+            return handled;
         };
         globalInput.Start();
 

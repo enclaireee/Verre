@@ -46,6 +46,15 @@ public sealed class SpringHost : IDisposable
 
         spring.SetTarget(target, config);
 
+        if (spring.IsSettled)
+        {
+            Cancel(spring);
+            spring.SnapTo(target);
+            onUpdate(target);
+            onCompleted?.Invoke();
+            return new SpringHandle(this, spring);
+        }
+
         // Zero-allocation linear scan (usually < 16 active springs)
         SpringBinding? existing = null;
         for (int i = 0; i < _bindings.Count; i++)
