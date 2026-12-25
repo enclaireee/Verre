@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="coveBg" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1E24" />
+      <stop offset="100%" stop-color="#0D0D10" />
+    </linearGradient>
+    <radialGradient id="coveGlow" cx="128" cy="84" r="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E6A95C" stop-opacity="0.52" />
+      <stop offset="48%" stop-color="#E6A95C" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#E6A95C" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="coveRim" x1="128" y1="10" x2="128" y2="246" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF8EE" stop-opacity="0.30" />
+      <stop offset="50%" stop-color="#FFF8EE" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#FFF8EE" stop-opacity="0.06" />
+    </linearGradient>
+    <linearGradient id="coveLightBar" x1="68" y1="0" x2="188" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E6A95C" stop-opacity="0" />
+      <stop offset="22%" stop-color="#E6A95C" stop-opacity="0.95" />
+      <stop offset="50%" stop-color="#FFF5E2" stop-opacity="1" />
+      <stop offset="78%" stop-color="#E6A95C" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#E6A95C" stop-opacity="0" />
+    </linearGradient>
+    <clipPath id="squircle">
+      <rect x="12" y="12" width="232" height="232" rx="54" />
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircle)">
+    <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#coveBg)" />
+    <rect x="12" y="12" width="232" height="232" fill="url(#coveGlow)" />
+
+    <!-- Unified architectural desktop frame with recessed upper Cove bay (zero overlap) -->
+    <path d="M 66 64 H 92 V 82 A 12 12 0 0 0 104 94 H 152 A 12 12 0 0 0 164 82 V 64 H 190 A 26 26 0 0 1 216 90 V 166 A 26 26 0 0 1 190 192 H 66 A 26 26 0 0 1 40 166 V 90 A 26 26 0 0 1 66 64 Z"
+          fill="#0B0B0F" fill-opacity="0.45" stroke="#F5F4F0" stroke-width="9" stroke-linejoin="round" />
+
+    <!-- Recessed bay fill -->
+    <path d="M 92 64 V 82 A 12 12 0 0 0 104 94 H 152 A 12 12 0 0 0 164 82 V 64 Z" fill="#09090C" />
+
+    <!-- Indirect warm architectural cove light filament -->
+    <rect x="76" y="110" width="104" height="5.5" rx="2.75" fill="url(#coveLightBar)" />
+  </g>
+
+  <rect x="13" y="13" width="230" height="230" rx="53" stroke="url(#coveRim)" stroke-width="2" />
+</svg>

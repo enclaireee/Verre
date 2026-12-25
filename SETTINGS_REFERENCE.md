@@ -1,10 +1,10 @@
-# Verre — Configuration Reference (`SETTINGS_REFERENCE.md`)
+# Cove — Configuration Reference (`SETTINGS_REFERENCE.md`)
 
-Verre can be configured in two synchronized ways:
-1. **In-App Settings UI:** Click the top-left **Verre prism icon → Settings…** (or right-click the **system tray icon → Open Settings…**).
-2. **Live JSON File:** Edit `%APPDATA%\Verre\settings.json` directly in any editor. Changes hot-reload automatically within ~200ms—no restart needed.
+Cove can be configured in two synchronized ways:
+1. **In-App Settings UI:** Click the top-left **Cove prism icon → Settings…** (or right-click the **system tray icon → Open Settings…**).
+2. **Live JSON File:** Edit `%APPDATA%\Cove\settings.json` directly in any editor. Changes hot-reload automatically within ~200ms—no restart needed.
 
-> **Editor Autocomplete:** Verre automatically writes `verre-settings.schema.json` next to `settings.json` and links `"$schema": "./verre-settings.schema.json"` so VS Code and modern editors provide inline hover docs, enum dropdowns, and validation.
+> **Editor Autocomplete:** Cove automatically writes `cove-settings.schema.json` next to `settings.json` and links `"$schema": "./cove-settings.schema.json"` so VS Code and modern editors provide inline hover docs, enum dropdowns, and validation.
 
 ---
 
@@ -39,8 +39,8 @@ Verre can be configured in two synchronized ways:
 | Key | Type | Default | Allowed Values / Notes |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `boolean` | `true` | Turns the floating bottom dock on or off. |
-| `replaceWindowsTaskbar` | `boolean` | `true` | Cleanly hides the native Windows taskbar while Verre runs (emergency hotkey **`Ctrl+Alt+Shift+T`**; auto-resyncs if `explorer.exe` restarts). |
-| `restoreTaskbarOnExitOrKill` | `boolean` | `true` | Optional zero-CPU detached watchdog (`Verre.Watchdog.exe`): automatically unhides the native Windows taskbar and restores cloaked workspace windows whenever Verre is closed OR force-killed via Task Manager. |
+| `replaceWindowsTaskbar` | `boolean` | `true` | Cleanly hides the native Windows taskbar while Cove runs (emergency hotkey **`Ctrl+Alt+Shift+T`**; auto-resyncs if `explorer.exe` restarts). |
+| `restoreTaskbarOnExitOrKill` | `boolean` | `true` | Optional zero-CPU detached watchdog (`Cove.Watchdog.exe`): automatically unhides the native Windows taskbar and restores cloaked workspace windows whenever Cove is closed OR force-killed via Task Manager. |
 | `style` | `enum` | `"FloatingCapsule"` | `"FloatingCapsule"` (concentric floating glass pill), `"DockedGlass"` (edge-anchored glass shelf with rounded upper corners), or `"MinimalIcons"` (bare floating icons with subtle hover halo and no container box). |
 | `visibilityMode` | `enum` | `"SmartDodge"` | `"SmartDodge"` (visible on desktop, glides away when any window overlaps it, pops back on bottom-edge hover), `"AlwaysVisible"`, or `"AlwaysAutoHide"`. |
 | `iconSizePx` | `integer` | `38` | `28`–`56`. Icon size inside the bottom dock. |
@@ -57,7 +57,7 @@ Verre can be configured in two synchronized ways:
 
 ---
 
-### `theme` — Tahoe Liquid Rim Material & Motion
+### `theme` — Cove Indirect Glass Material & Motion
 | Key | Type | Default | Allowed Values / Notes |
 | :--- | :--- | :--- | :--- |
 | `mode` | `enum` | `"AdaptiveWallpaper"` | `"AdaptiveWallpaper"` (samples wallpaper luminance & accent automatically, cached across unrelated setting edits), `"DarkGlass"`, or `"LightGlass"`. |
@@ -70,7 +70,7 @@ Verre can be configured in two synchronized ways:
 
 ### `enabledWidgets` — Pluggable Top-Bar Modules
 Set any widget ID to `true` or `false` to show/hide it live:
-- `"system-menu"` — Top-left Verre prism menu (recommended to keep `true`).
+- `"system-menu"` — Top-left Cove prism menu (recommended to keep `true`).
 - `"active-app"` — Foreground app name + quick actions (*Pin Always on Top*, *Mute App*, *Minimize*, *Close*).
 - `"workspaces"` — Minimal Windows 11 Virtual Desktop dot switcher.
 - `"media-notch"` — Center Living Media & Synced Lyrics Notch.
@@ -83,7 +83,7 @@ Set any widget ID to `true` or `false` to show/hide it live:
 ### 1. Ultra-Minimal Bare Wallpaper Setup
 ```json
 {
-  "$schema": "./verre-settings.schema.json",
+  "$schema": "./cove-settings.schema.json",
   "topBar": {
     "heightPx": 30,
     "style": "BareTransparent",
@@ -103,7 +103,7 @@ Set any widget ID to `true` or `false` to show/hide it live:
 ### 2. Always-Visible Classic Mac Style
 ```json
 {
-  "$schema": "./verre-settings.schema.json",
+  "$schema": "./cove-settings.schema.json",
   "topBar": {
     "heightPx": 32,
     "style": "FrostedRail",
@@ -119,7 +119,7 @@ Set any widget ID to `true` or `false` to show/hide it live:
 ```
 
 ### 3. Pinning a Custom App
-You can either click **Verre Settings → Bottom Dock → + Add App (.exe)**, right-click any running app in the dock → **Pin to Dock**, or add an entry under `dock.pinnedApps`:
+You can either click **Cove Settings → Bottom Dock → + Add App (.exe)**, right-click any running app in the dock → **Pin to Dock**, or add an entry under `dock.pinnedApps`:
 ```json
 {
   "id": "vscode",
@@ -141,7 +141,7 @@ You can either click **Verre Settings → Bottom Dock → + Add App (.exe)**, ri
 | `gapOuterPx` / `gapInnerPx` | `integer` | `8` | Pixel gaps for `Win+Alt+Arrows` snapping and BSP auto-tiling. |
 | `appRules` | `array` | `[]` | Auto-route new windows by process name, e.g. `{ "processName": "Code", "workspaceIndex": 2 }`. |
 
-### `altTab` — Fluid Tahoe Glass Switcher
+### `altTab` — Fluid Cove Indirect Glass Switcher
 | Key | Type | Default | Notes |
 | :--- | :--- | :--- | :--- |
 | `enabled` | `boolean` | `true` | Replaces native Windows `Alt+Tab` with hardware-accelerated live DWM thumbnail strip. |
@@ -155,7 +155,7 @@ You can either click **Verre Settings → Bottom Dock → + Add App (.exe)**, ri
 | `maxResults` | `integer` | `8` | Maximum displayed result rows (`4`–`14`). |
 | `enableEverythingIpc` | `boolean` | `true` | Direct zero-DLL `WM_COPYDATA` search against running Voidtools Everything (`<2ms`). |
 | `enablePreviewPane` | `boolean` | `true` | Automatically expands right-hand preview for files, images, colors, math, and clips. |
-| `enableFrecency` | `boolean` | `true` | Learns from your picks (`%APPDATA%\Verre\frecency.json`) and promotes top targets to #1. |
+| `enableFrecency` | `boolean` | `true` | Learns from your picks (`%APPDATA%\Cove\frecency.json`) and promotes top targets to #1. |
 | `webBangs` | `object` | `!g`, `!yt`, `!gh`, … | Custom web search templates using `{q}` placeholder. |
 
 ### `clipboard`, `osd`, `capture`, `scratchpad`, `hotkeys`, `startup`
@@ -170,7 +170,7 @@ You can either click **Verre Settings → Bottom Dock → + Add App (.exe)**, ri
 ## Safety & Recovery
 - **Emergency Taskbar Toggle:** Press **`Ctrl + Alt + Shift + T`** at any time.
 - **Emergency Workspace Uncloak:** Press **`Ctrl + Alt + Shift + W`** to restore every background workspace window immediately.
-- **Explorer Restart Self-Healing:** If `explorer.exe` restarts, Verre automatically re-adds its native tray icon, re-hides the recreated taskbar (when enabled), and re-registers its top AppBar.
-- **Atomic Config & Corrupt JSON Backup:** Saves write atomically via a temporary file. If `settings.json` becomes corrupted on disk, Verre backs it up (`settings.json.corrupt-*.bak`) and falls back safely without losing your live session during mid-edit typos.
-- **CLI Recovery Flags:** Run `Verre.exe --restore-taskbar` or `Verre.exe --recover` to unconditionally uncloak workspace windows and restore the native Windows taskbar without launching the shell.
-- **Logs:** Diagnostic logs are written to `%APPDATA%\Verre\verre.log`.
+- **Explorer Restart Self-Healing:** If `explorer.exe` restarts, Cove automatically re-adds its native tray icon, re-hides the recreated taskbar (when enabled), and re-registers its top AppBar.
+- **Atomic Config & Corrupt JSON Backup:** Saves write atomically via a temporary file. If `settings.json` becomes corrupted on disk, Cove backs it up (`settings.json.corrupt-*.bak`) and falls back safely without losing your live session during mid-edit typos.
+- **CLI Recovery Flags:** Run `Cove.exe --restore-taskbar` or `Cove.exe --recover` to unconditionally uncloak workspace windows and restore the native Windows taskbar without launching the shell.
+- **Logs:** Diagnostic logs are written to `%APPDATA%\Cove\cove.log`.

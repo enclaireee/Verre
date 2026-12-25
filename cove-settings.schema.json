@@ -1,0 +1,383 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.cove/schemas/cove-settings.schema.json",
+  "title": "Cove Shell Settings",
+  "description": "Live-reloading configuration file for Cove (Windows 11 minimal top bar, living media notch, Control Center, and floating bottom dock).",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Path to this JSON Schema for editor autocomplete and validation."
+    },
+    "topBar": {
+      "type": "object",
+      "description": "Minimal macOS-style top bar layout and behavior.",
+      "properties": {
+        "heightPx": {
+          "type": "integer",
+          "minimum": 26,
+          "maximum": 48,
+          "default": 30,
+          "description": "Height of the top bar in device-independent pixels (26-48)."
+        },
+        "style": {
+          "type": "string",
+          "enum": ["FrostedRail", "FloatingIslands", "BareTransparent"],
+          "default": "FrostedRail",
+          "description": "FrostedRail = authentic macOS edge-to-edge real Acrylic blur menu bar. FloatingIslands = matte pills. BareTransparent = floating icons/text."
+        },
+        "topMarginPx": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 12,
+          "default": 4,
+          "description": "Top breathing margin above FloatingIslands pills."
+        },
+        "horizontalPaddingPx": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 24,
+          "default": 10,
+          "description": "Left/right screen-edge padding for the top bar clusters."
+        },
+        "islandCornerRadiusPx": {
+          "type": "integer",
+          "minimum": 6,
+          "maximum": 18,
+          "default": 13,
+          "description": "Corner radius for FloatingIslands glass pills."
+        },
+        "showBatteryPercent": {
+          "type": "boolean",
+          "default": true,
+          "description": "Display numeric battery percentage beside the battery icon."
+        },
+        "showLiveTelemetry": {
+          "type": "boolean",
+          "default": false,
+          "description": "Display an optional compact CPU/RAM/Network stats pill in the right menu bar."
+        },
+        "reserveAppBarSpace": {
+          "type": "boolean",
+          "default": true,
+          "description": "Reserves top screen space via Win32 SHAppBarMessage so maximized windows snap cleanly below the top bar."
+        },
+        "hideOnFullscreen": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically hides Cove and pauses animations when a fullscreen game or video runs on the primary monitor."
+        },
+        "clockFormat": {
+          "type": "string",
+          "default": "ddd, HH:mm",
+          "description": "Standard .NET DateTime format string for the right-side clock (e.g. 'ddd, HH:mm', 'h:mm tt', 'ddd d MMM, HH:mm')."
+        }
+      }
+    },
+    "notch": {
+      "type": "object",
+      "description": "Single-surface spring-morphing macOS Notch & Dynamic Island (Media, Privacy Indicators, Smart Drop Shelf, Focus Timer, Quick Tools).",
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": ["MacNotch", "FloatingPill"],
+          "default": "MacNotch",
+          "description": "MacNotch anchors flush to the top screen edge with concave ears; FloatingPill floats like iOS Dynamic Island."
+        },
+        "idleMode": {
+          "type": "string",
+          "enum": ["MinimalPill", "HiddenUntilActive"],
+          "default": "MinimalPill",
+          "description": "Appearance when no media, privacy alert, or timer is active."
+        },
+        "enableSyncedLyrics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically fetch timestamped synced lyrics from LRCLIB for the active track."
+        },
+        "showPrivacyIndicators": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show live orange/green dots when an app accesses your microphone or camera, with 1-click mic mute."
+        },
+        "expandOnHover": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open the media & lyrics notch automatically when hovering over the center pill."
+        },
+        "hoverExpandDelayMs": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 600,
+          "default": 140,
+          "description": "Delay in milliseconds before hover expands the notch (prevents accidental triggers when crossing the top edge)."
+        }
+      }
+    },
+    "dock": {
+      "type": "object",
+      "description": "Minimal floating glass bottom dock replacing the native Windows 11 taskbar.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable or disable the floating bottom dock."
+        },
+        "replaceWindowsTaskbar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Cleanly hides the native Windows taskbar while Cove is running (always restorable via tray menu or Ctrl+Alt+Shift+T)."
+        },
+        "restoreTaskbarOnExitOrKill": {
+          "type": "boolean",
+          "default": true,
+          "description": "Optional crash/kill watchdog: automatically unhides the native Windows taskbar whenever Cove is closed OR force-killed in Task Manager."
+        },
+        "style": {
+          "type": "string",
+          "enum": ["FloatingCapsule", "DockedGlass", "MinimalIcons"],
+          "default": "FloatingCapsule",
+          "description": "FloatingCapsule = rounded glass pill off the bottom edge. DockedGlass = flush bottom shelf. MinimalIcons = bare icons with hover halo."
+        },
+        "visibilityMode": {
+          "type": "string",
+          "enum": ["SmartDodge", "AlwaysVisible", "AlwaysAutoHide"],
+          "default": "SmartDodge",
+          "description": "SmartDodge hides when a window maximizes/overlaps the dock and reappears on bottom-edge hover; AlwaysVisible stays visible; AlwaysAutoHide stays hidden until bottom-edge hover."
+        },
+        "iconSizePx": {
+          "type": "integer",
+          "minimum": 28,
+          "maximum": 56,
+          "default": 38,
+          "description": "Dock icon size in device-independent pixels (28-56)."
+        },
+        "itemSpacingPx": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 18,
+          "default": 8,
+          "description": "Horizontal spacing between dock icons in DIPs."
+        },
+        "cornerRadiusPx": {
+          "type": "integer",
+          "minimum": 6,
+          "maximum": 28,
+          "default": 18,
+          "description": "Corner radius of the floating dock capsule or docked shelf."
+        },
+        "bottomMarginPx": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 28,
+          "default": 8,
+          "description": "Gap between the bottom of the dock capsule and the bottom edge of the screen."
+        },
+        "enableHoverMagnification": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable spring-damped Gaussian hover wave magnification on dock icons."
+        },
+        "magnificationStrength": {
+          "type": "number",
+          "minimum": 1.0,
+          "maximum": 1.45,
+          "default": 1.28,
+          "description": "Peak hover magnification multiplier (1.0 = off, 1.28 = balanced)."
+        },
+        "showRunningIndicators": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show accent indicator pills under running and focused apps."
+        },
+        "showTooltips": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show in-window gliding glass tooltip pill above hovered dock icons."
+        },
+        "showLauncherButton": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a quick Spotlight search button on the left side of the dock."
+        },
+        "showBorder": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the 1px specular glass edge rim around the dock capsule."
+        },
+        "pinnedApps": {
+          "type": "array",
+          "description": "Apps permanently pinned to the left side of the dock divider.",
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "executablePath"],
+            "properties": {
+              "id": { "type": "string", "description": "Unique identifier for the pinned app." },
+              "name": { "type": "string", "description": "Tooltip & context-menu label." },
+              "executablePath": { "type": "string", "description": "Full path to .exe or command on PATH." },
+              "arguments": { "type": ["string", "null"], "description": "Optional launch arguments." }
+            }
+          }
+        }
+      }
+    },
+    "theme": {
+      "type": "object",
+      "description": "Cove Indirect Glass material, adaptive wallpaper tinting, and motion accessibility.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["AdaptiveWallpaper", "DarkGlass", "LightGlass"],
+          "default": "AdaptiveWallpaper",
+          "description": "AdaptiveWallpaper samples your wallpaper luminance and accent automatically; DarkGlass and LightGlass lock the surface tone."
+        },
+        "accent": {
+          "type": "string",
+          "enum": ["AdaptiveWallpaper", "CoveWarm", "SkyBlue", "Indigo", "Sage", "Amber", "Rose", "Monochrome"],
+          "default": "AdaptiveWallpaper",
+          "description": "Curated accent color preset or AdaptiveWallpaper."
+        },
+        "glassOpacity": {
+          "type": "number",
+          "minimum": 0.35,
+          "maximum": 0.96,
+          "default": 0.76,
+          "description": "Opacity factor for tinted glass surfaces (0.35 = sheer, 0.96 = dense)."
+        },
+        "specularRimIntensity": {
+          "type": "number",
+          "minimum": 0.2,
+          "maximum": 1.5,
+          "default": 1.0,
+          "description": "Brightness multiplier for the 1px directional specular glass edge highlight."
+        },
+        "respectReduceMotion": {
+          "type": "boolean",
+          "default": true,
+          "description": "When enabled, honors Windows' Reduce Motion / Animation Effects preference and replaces springs with clean fades."
+        }
+      }
+    },
+    "workspaces": {
+      "type": "object",
+      "description": "Linux/Hyprland-style instant DWM-cloaked workspaces (Alt+1..9), keyboard snapping (Win+Alt+Arrows), and opt-in BSP auto-tiling.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "maxWorkspaces": { "type": "integer", "minimum": 1, "maximum": 9, "default": 9 },
+        "dockFilterCurrentWorkspace": { "type": "boolean", "default": true },
+        "followMovedWindow": { "type": "boolean", "default": true },
+        "defaultAutoTile": { "type": "boolean", "default": false },
+        "gapOuterPx": { "type": "integer", "minimum": 0, "maximum": 48, "default": 8 },
+        "gapInnerPx": { "type": "integer", "minimum": 0, "maximum": 48, "default": 8 },
+        "customNames": { "type": "object", "additionalProperties": { "type": "string" } },
+        "appRules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["processName", "workspaceIndex"],
+            "properties": {
+              "processName": { "type": "string" },
+              "workspaceIndex": { "type": "integer", "minimum": 1, "maximum": 9 }
+            }
+          }
+        }
+      }
+    },
+    "altTab": {
+      "type": "object",
+      "description": "Fluid Cove Indirect Glass Alt+Tab switcher with hardware-accelerated DWM live thumbnails.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "currentWorkspaceOnlyDefault": { "type": "boolean", "default": true },
+        "showLiveThumbnails": { "type": "boolean", "default": true },
+        "enableSameAppCycle": { "type": "boolean", "default": true }
+      }
+    },
+    "spotlight": {
+      "type": "object",
+      "description": "Pre-warmed Cove Command launcher (Alt+Space) with direct Everything IPC, inline tools, and Ctrl+K Action Panel.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "maxResults": { "type": "integer", "minimum": 4, "maximum": 14, "default": 8 },
+        "enableEverythingIpc": { "type": "boolean", "default": true },
+        "enablePreviewPane": { "type": "boolean", "default": true },
+        "enableFrecency": { "type": "boolean", "default": true },
+        "enableBookmarks": { "type": "boolean", "default": true },
+        "webBangs": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "clipboard": {
+      "type": "object",
+      "description": "Local Clipboard History Manager (Alt+V) with SHA-256 deduplication and password-manager exclusions.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "maxItems": { "type": "integer", "minimum": 20, "maximum": 1000, "default": 250 },
+        "captureImages": { "type": "boolean", "default": true },
+        "ignoredProcesses": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "osd": {
+      "type": "object",
+      "description": "Unified Living Center Notch OSD for Volume, Brightness, Workspace switches, and CapsLock.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "showVolume": { "type": "boolean", "default": true },
+        "showBrightness": { "type": "boolean", "default": true },
+        "showWorkspaceSwitch": { "type": "boolean", "default": true },
+        "showCapsLock": { "type": "boolean", "default": true },
+        "durationMs": { "type": "integer", "minimum": 500, "maximum": 4000, "default": 1200 }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "description": "Quick Screen Capture Suite (WinRT OCR, Loupe Color Picker, Region + Pin-to-Screen).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "defaultColorFormat": { "type": "string", "enum": ["Hex", "RGB", "HSL"], "default": "Hex" },
+        "saveDirectory": { "type": "string", "default": "" }
+      }
+    },
+    "scratchpad": {
+      "type": "object",
+      "description": "Quick Floating Scratchpad (Alt+N) synced to %APPDATA%\\Cove\\scratchpad.md.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "useMonospace": { "type": "boolean", "default": false },
+        "pinOnTop": { "type": "boolean", "default": false }
+      }
+    },
+    "hotkeys": {
+      "type": "object",
+      "description": "Global low-level keyboard hook settings, fullscreen bypass, ignored apps, and customizable chord map.",
+      "properties": {
+        "bypassInFullscreen": { "type": "boolean", "default": true },
+        "ignoredProcesses": { "type": "array", "items": { "type": "string" } },
+        "bindings": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "startup": {
+      "type": "object",
+      "description": "Windows login autostart and multi-monitor top bar preferences.",
+      "properties": {
+        "launchOnWindowsLogin": { "type": "boolean", "default": false },
+        "multiMonitorTopBar": { "type": "boolean", "default": true }
+      }
+    },
+    "enabledWidgets": {
+      "type": "object",
+      "description": "Enable or disable individual modular Top Bar widgets by ID.",
+      "additionalProperties": { "type": "boolean" },
+      "properties": {
+        "system-menu": { "type": "boolean", "default": true, "description": "Top-left Cove system menu." },
+        "active-app": { "type": "boolean", "default": true, "description": "Foreground app icon + title + window snapping & quick actions flyout." },
+        "workspaces": { "type": "boolean", "default": true, "description": "Minimal Cloak Workspace switcher." },
+        "media-notch": { "type": "boolean", "default": true, "description": "Single-surface morphing macOS Notch & Dynamic Island." },
+        "telemetry": { "type": "boolean", "default": false, "description": "Optional compact live CPU/RAM/Net pill + Top Processes flyout." },
+        "audio-quick": { "type": "boolean", "default": true, "description": "Dedicated Sound icon (scroll volume, middle-click mute, right-click cycle output) + WASAPI App Mixer." },
+        "battery-status": { "type": "boolean", "default": true, "description": "Vector Battery indicator + Power Mode & Keep Awake flyout." },
+        "control-center": { "type": "boolean", "default": true, "description": "Wi-Fi & macOS Control Center toggles + Display Brightness + Quick Utilities." },
+        "clock-calendar": { "type": "boolean", "default": true, "description": "Dedicated tabular Date & Clock + interactive Calendar, Quick Timer, and World Clock flyout." }
+      }
+    }
+  }
+}
