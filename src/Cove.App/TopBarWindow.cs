@@ -82,6 +82,7 @@ public sealed class TopBarWindow : Window
     private bool _isFullscreenHidden;
     private bool _widgetsMounted;
     private bool _isClosed;
+    public bool IsTryMode { get; set; }
     private int _layoutScheduled;
     private int _pendingForceAppBar;
     private DispatcherTimer? _workAreaDebounceTimer;
@@ -541,6 +542,11 @@ public sealed class TopBarWindow : Window
             bool explicitEnabled = settings.EnabledWidgets.TryGetValue(widgetId, out bool e) && e;
             return settings.TopBar.ShowLiveTelemetry || explicitEnabled;
         }
+        if (string.Equals(widgetId, "ai-usage", StringComparison.OrdinalIgnoreCase))
+        {
+            bool explicitEnabled = settings.EnabledWidgets.TryGetValue(widgetId, out bool e) && e;
+            return settings.AiUsage.Enabled || explicitEnabled;
+        }
         return settings.IsWidgetEnabled(widgetId);
     }
 
@@ -648,7 +654,7 @@ public sealed class TopBarWindow : Window
         int screenWidthPx = mon is not null ? mon.BoundsPx.Width : (int)Math.Round(screenWidthDip * dpiScale);
         int reservedHeightDip = isIslands ? heightDip + topMargin + 2 : heightDip;
         int barHeightPx = (int)Math.Round(reservedHeightDip * dpiScale);
-        bool shouldReserve = bar.ReserveAppBarSpace && !_isFullscreenHidden;
+        bool shouldReserve = bar.ReserveAppBarSpace && !_isFullscreenHidden && !IsTryMode;
 
         if (forceAppBarUpdate ||
             shouldReserve != _lastAppBarActive ||

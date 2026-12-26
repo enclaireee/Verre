@@ -32,6 +32,12 @@ public sealed class RunningAppsService : IRunningAppsService
 
     private readonly Timer _pollTimer;
     private readonly Timer _debounceTimer;
+    private readonly ConcurrentDictionary<nint, byte> _flashingHandles = new();
+    private Thread? _shellHookThread;
+    private uint _shellHookThreadId;
+    private nint _shellHookHwnd;
+    private uint _shellHookMsg;
+    private ShellHookWndProc? _shellHookProc;
     private int _isRefreshing;
     private volatile bool _disposed;
     private string _lastSignature = string.Empty;
@@ -56,6 +62,8 @@ public sealed class RunningAppsService : IRunningAppsService
         _debounceTimer = new Timer(_ => RefreshSnapshot(forceNotify: false), null, Timeout.Infinite, Timeout.Infinite);
         // WorkspaceChanged and ForegroundChanged drive instant 20ms refreshes; 4s timer is strictly a low-overhead fallback.
         _pollTimer = new Timer(_ => RefreshSnapshot(forceNotify: false), null, TimeSpan.FromMilliseconds(120), TimeSpan.FromSeconds(4));
+
+        StartShellFlashHook();
     }
 
     private void OnWorkspaceChanged(object? sender, WorkspaceSnapshot snap)
@@ -66,6 +74,8 @@ public sealed class RunningAppsService : IRunningAppsService
 
     private void OnForegroundChanged(object? sender, ActiveAppSnapshot snap)
     {
+        if (snap.WindowHandle != 0)
+            _flashingHandles.TryRemove(snap.WindowHandle, out _);
         if (!_disposed)
             ScheduleImmediateRefresh();
     }
@@ -102,6 +112,8 @@ public sealed class RunningAppsService : IRunningAppsService
                 {
                     var win = r.Windows[w];
                     sb.Append(',').Append(win.Handle).Append(':').Append(win.IsMinimized ? 'm' : 'n');
+                    if (_flashingHandles.ContainsKey(win.Handle))
+                        sb.Append('!');
                 }
                 sb.Append(';');
             }
@@ -207,6 +219,7 @@ public sealed class RunningAppsService : IRunningAppsService
 
             if (match is not null)
             {
+                bool flashing = HasAnyFlashingHandle(match.Handles);
                 consumedRunning.Add(match.Key);
                 result.Add(new DockAppInfo(
                     pin.Id,
@@ -217,7 +230,8 @@ public sealed class RunningAppsService : IRunningAppsService
                     IsRunning: true,
                     IsFocused: match.Handles.Contains(fg),
                     WindowHandles: match.Handles,
-                    Windows: match.Windows));
+                    Windows: match.Windows,
+                    IsDemandingAttention: flashing));
             }
             else
             {
@@ -283,7 +297,8 @@ public sealed class RunningAppsService : IRunningAppsService
                 IsRunning: true,
                 IsFocused: run.Handles.Contains(fg),
                 WindowHandles: run.Handles,
-                Windows: run.Windows));
+                Windows: run.Windows,
+                IsDemandingAttention: HasAnyFlashingHandle(run.Handles)));
         }
 
         return result;
@@ -640,6 +655,106 @@ public sealed class RunningAppsService : IRunningAppsService
     private static string NormalizeExeKey(string path) =>
         Path.GetFileNameWithoutExtension(path).Trim().ToLowerInvariant();
 
+    private bool HasAnyFlashingHandle(IReadOnlyList<nint> handles)
+    {
+        if (_flashingHandles.IsEmpty) return false;
+        for (int i = 0; i < handles.Count; i++)
+        {
+            if (_flashingHandles.ContainsKey(handles[i]))
+                return true;
+        }
+        return false;
+    }
+
+    private void StartShellFlashHook()
+    {
+        _shellHookMsg = Win32Interop.RegisterWindowMessage("SHELLHOOK");
+        if (_shellHookMsg == 0) return;
+
+        _shellHookThread = new Thread(ShellHookLoop)
+        {
+            Name = "Cove.ShellFlashHook",
+            IsBackground = true
+        };
+        _shellHookThread.Start();
+    }
+
+    private void ShellHookLoop()
+    {
+        const int HSHELL_FLASH = 0x8006; // HSHELL_REDRAW | HSHELL_HIGHBIT
+        const int HSHELL_WINDOWDESTROYED = 2;
+        const int HSHELL_WINDOWACTIVATED = 4;
+        const int HSHELL_RUDEAPPACTIVATED = 0x8004;
+
+        _shellHookThreadId = Win32Interop.GetCurrentThreadId();
+        _shellHookProc = (hwnd, msg, wParam, lParam) =>
+        {
+            if (msg == _shellHookMsg && lParam != 0)
+            {
+                int code = wParam.ToInt32();
+                if (code == HSHELL_FLASH)
+                {
+                    if (lParam != Win32Interop.GetForegroundWindow())
+                    {
+                        _flashingHandles[lParam] = 1;
+                        ScheduleImmediateRefresh();
+                    }
+                }
+                else if (code is HSHELL_WINDOWDESTROYED or HSHELL_WINDOWACTIVATED or HSHELL_RUDEAPPACTIVATED)
+                {
+                    if (_flashingHandles.TryRemove(lParam, out _))
+                        ScheduleImmediateRefresh();
+                }
+                return 0;
+            }
+
+            if (msg == Win32Interop.WM_CLOSE)
+            {
+                PostQuitMessage(0);
+                return 0;
+            }
+
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+        };
+
+        nint hInst = Win32Interop.GetModuleHandle(null);
+        string clsName = $"CoveShellHook_{Environment.ProcessId}_{Guid.NewGuid():N}";
+        var wc = new WNDCLASSEX
+        {
+            cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_shellHookProc),
+            hInstance = hInst,
+            lpszClassName = clsName
+        };
+        if (RegisterClassEx(ref wc) == 0) return;
+
+        try
+        {
+            _shellHookHwnd = CreateWindowEx(
+                Win32Interop.WS_EX_TOOLWINDOW | Win32Interop.WS_EX_NOACTIVATE,
+                clsName, string.Empty, Win32Interop.WS_POPUP,
+                0, 0, 0, 0, 0, 0, hInst, 0);
+            if (_shellHookHwnd == 0) return;
+
+            RegisterShellHookWindow(_shellHookHwnd);
+            while (!_disposed && Win32Interop.GetMessage(out var m, 0, 0, 0) > 0)
+            {
+                Win32Interop.TranslateMessage(ref m);
+                Win32Interop.DispatchMessage(ref m);
+            }
+        }
+        finally
+        {
+            if (_shellHookHwnd != 0)
+            {
+                DeregisterShellHookWindow(_shellHookHwnd);
+                DestroyWindow(_shellHookHwnd);
+                _shellHookHwnd = 0;
+            }
+            UnregisterClass(clsName, hInst);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -648,7 +763,64 @@ public sealed class RunningAppsService : IRunningAppsService
         _foreground.ForegroundChanged -= OnForegroundChanged;
         _debounceTimer.Dispose();
         _pollTimer.Dispose();
+
+        nint shHwnd = _shellHookHwnd;
+        if (shHwnd != 0)
+            PostMessage(shHwnd, Win32Interop.WM_CLOSE, 0, 0);
+        else if (_shellHookThreadId != 0)
+            Win32Interop.PostThreadMessage(_shellHookThreadId, Win32Interop.WM_QUIT, 0, 0);
+        _shellHookThread?.Join(300);
     }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate nint ShellHookWndProc(nint hwnd, uint msg, nint wParam, nint lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WNDCLASSEX
+    {
+        public uint cbSize;
+        public uint style;
+        public nint lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public nint hInstance;
+        public nint hIcon;
+        public nint hCursor;
+        public nint hbrBackground;
+        public string? lpszMenuName;
+        public string lpszClassName;
+        public nint hIconSm;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort RegisterClassEx(ref WNDCLASSEX lpwcx);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool UnregisterClass(string lpClassName, nint hInstance);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint CreateWindowEx(
+        int dwExStyle, string lpClassName, string lpWindowName, int dwStyle,
+        int x, int y, int nWidth, int nHeight,
+        nint hWndParent, nint hMenu, nint hInstance, nint lpParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyWindow(nint hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern nint DefWindowProc(nint hWnd, uint msg, nint wParam, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern void PostQuitMessage(int nExitCode);
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(nint hWnd, uint msg, nint wParam, nint lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool RegisterShellHookWindow(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool DeregisterShellHookWindow(nint hwnd);
 
     private sealed record RunningGroup(
         string Key,

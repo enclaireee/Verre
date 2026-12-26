@@ -233,6 +233,12 @@
           "default": true,
           "description": "Show inline Prev / Play-Pause / Next controls inside the hover preview for the active media player."
         },
+        "middleClickAction": {
+          "type": "string",
+          "enum": ["NewWindow", "CloseApp"],
+          "default": "NewWindow",
+          "description": "Action when middle-clicking a Dock app icon: open a new window or close all windows of that app."
+        },
         "showLauncherButton": {
           "type": "boolean",
           "default": true,
@@ -384,6 +390,24 @@
         "pinOnTop": { "type": "boolean", "default": false }
       }
     },
+    "calendar": {
+      "type": "object",
+      "description": "Local Agenda, natural-language Quick-Add, .ics subscriptions, and Center Cove next-event glance.",
+      "properties": {
+        "showNextEventInNotch": { "type": "boolean", "default": true },
+        "nextEventLeadMinutes": { "type": "integer", "minimum": 5, "maximum": 60, "default": 15 },
+        "icsSources": { "type": "array", "items": { "type": "string" }, "default": [] }
+      }
+    },
+    "aiUsage": {
+      "type": "object",
+      "description": "Opt-in read-only local AI plan-limits ring (Claude Code, T3 Code caches, %APPDATA%\\Cove\\ai-usage, or custom JSON/URL).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "showUsedInsteadOfRemaining": { "type": "boolean", "default": false },
+        "customSources": { "type": "array", "items": { "type": "string" }, "default": [] }
+      }
+    },
     "hotkeys": {
       "type": "object",
       "description": "Global low-level keyboard hook settings, fullscreen bypass, ignored apps, and customizable chord map.",
@@ -395,10 +419,12 @@
     },
     "startup": {
       "type": "object",
-      "description": "Windows login autostart and multi-monitor top bar preferences.",
+      "description": "Windows login autostart, multi-monitor top bar, and safe GitHub Releases update checking.",
       "properties": {
         "launchOnWindowsLogin": { "type": "boolean", "default": false },
-        "multiMonitorTopBar": { "type": "boolean", "default": true }
+        "multiMonitorTopBar": { "type": "boolean", "default": true },
+        "checkForUpdates": { "type": "boolean", "default": true },
+        "updateRepository": { "type": "string", "default": "enclaireee/Verre" }
       }
     },
     "enabledWidgets": {
@@ -411,6 +437,8 @@
         "workspaces": { "type": "boolean", "default": true, "description": "Minimal Cloak Workspace switcher." },
         "media-notch": { "type": "boolean", "default": true, "description": "Single-surface morphing macOS Notch & Dynamic Island." },
         "telemetry": { "type": "boolean", "default": false, "description": "Optional compact live CPU/RAM/Net pill + Top Processes flyout." },
+        "ai-usage": { "type": "boolean", "default": false, "description": "Opt-in miniature AI plan limits rings in the right top bar." },
+        "system-tray": { "type": "boolean", "default": true, "description": "Pinned Windows notification-area (system tray) icons and overflow chevron." },
         "audio-quick": { "type": "boolean", "default": true, "description": "Dedicated Sound icon (scroll volume, middle-click mute, right-click cycle output) + WASAPI App Mixer." },
         "battery-status": { "type": "boolean", "default": true, "description": "Vector Battery indicator + Power Mode & Keep Awake flyout." },
         "control-center": { "type": "boolean", "default": true, "description": "Wi-Fi & macOS Control Center toggles + Display Brightness + Quick Utilities." },

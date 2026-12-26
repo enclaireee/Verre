@@ -26,6 +26,7 @@ public partial class App : Application
     private Mutex? _singleInstanceMutex;
     private bool _ownsSingleInstanceMutex;
     private bool _isRestarting;
+    private bool _isTryMode;
     private ServiceProvider? _services;
     private ITrayIconService? _trayIcon;
     private CancellationTokenSource? _cts;
@@ -142,8 +143,9 @@ public partial class App : Application
 
     private async Task InitializeShellAsync(StartupEventArgs e)
     {
+        _isTryMode = e.Args.Any(a => string.Equals(a, "--try", StringComparison.OrdinalIgnoreCase));
         var shellActions = new AppShellActions(this);
-        _services = ServiceRegistration.Build(shellActions);
+        _services = ServiceRegistration.Build(shellActions, isTryMode: _isTryMode);
 
         var windowEffects = _services.GetRequiredService<IWindowEffectsService>();
         WindowEffectsBridge.Register(windowEffects);
@@ -164,7 +166,8 @@ public partial class App : Application
             Dispatcher.BeginInvoke(() =>
             {
                 ApplyAdaptiveTheme(wallpaperSampler, updated, resampleWallpaper: false);
-                SyncTaskbarReplacement(taskbarGuard, updated);
+                if (!_isTryMode)
+                    SyncTaskbarReplacement(taskbarGuard, updated);
                 ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService, force: false);
             });
         settingsStore.SettingsChanged += _settingsChangedHandler;
@@ -218,6 +221,7 @@ public partial class App : Application
 
         // 3. Launch primary + secondary Top Bars and Floating Dock immediately
         _topBar = _services.GetRequiredService<TopBarWindow>();
+        _topBar.IsTryMode = _isTryMode;
         _topBar.Show();
 
         // Kick off wallpaper sampling asynchronously after Top Bar is visible
@@ -242,8 +246,9 @@ public partial class App : Application
         _scratchpad = _services.GetRequiredService<ScratchpadWindow>();
         _captureSuite = _services.GetRequiredService<CaptureSuiteCoordinator>();
 
-        // 4. Safely replace Windows taskbar if enabled in settings
-        SyncTaskbarReplacement(taskbarGuard, settingsStore.Current);
+        // 4. Safely replace Windows taskbar if enabled in settings (never in --try mode!)
+        if (!_isTryMode)
+            SyncTaskbarReplacement(taskbarGuard, settingsStore.Current);
 
         // 5. Fullscreen game/video detector, OSD wiring & Global Input Hotkey Engine
         _fullscreenChangedHandler = (_, isFullscreen) =>
@@ -304,7 +309,12 @@ public partial class App : Application
             }
             return handled;
         };
-        globalInput.Start();
+
+        // In --try mode, leave all global hotkeys and the native Windows taskbar untouched!
+        if (!_isTryMode)
+            globalInput.Start();
+
+        _services.GetRequiredService<IAppUpdateService>().StartBackgroundChecks();
 
         // Defer non-critical overlay HWND prewarming until the UI thread goes idle after hotkeys are active
         _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, () =>
@@ -551,8 +561,11 @@ public partial class App : Application
         IClipboardHistoryService clipboardService)
     {
         _trayIcon = _services!.GetRequiredService<ITrayIconService>();
+        string trayTip = _isTryMode
+            ? "Cove (Try Mode — beside native taskbar, no keys taken)"
+            : "Cove v2.3 — Double-click for Settings, right-click for menu";
         _trayIcon.Initialize(
-            "Cove v2.0 — Double-click for Settings, right-click for menu",
+            trayTip,
             OpenSettingsWindow,
             () =>
             [

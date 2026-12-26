@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Cove.App.Logging;
+using Cove.Core.Calendar;
 using Cove.Core.Clipboard;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
@@ -9,6 +10,7 @@ using Cove.Core.Notifications;
 using Cove.Core.Osd;
 using Cove.Core.Spotlight;
 using Cove.Modules.ActiveApp;
+using Cove.Modules.AiUsage;
 using Cove.Modules.AltTab;
 using Cove.Modules.Audio;
 using Cove.Modules.Battery;
@@ -35,6 +37,7 @@ using Cove.Win32.Notifications;
 using Cove.Win32.Search;
 using Cove.Win32.Shell;
 using Cove.Win32.SystemInfo;
+using Cove.Win32.Updates;
 using Cove.Win32.Workspaces;
 
 namespace Cove.App;
@@ -45,7 +48,7 @@ namespace Cove.App;
 /// </summary>
 public static class ServiceRegistration
 {
-    public static ServiceProvider Build(IShellActions shellActions)
+    public static ServiceProvider Build(IShellActions shellActions, bool isTryMode = false)
     {
         var services = new ServiceCollection();
 
@@ -56,6 +59,7 @@ public static class ServiceRegistration
         services.AddSingleton<ILyricsProvider, LrcLibProvider>();
         services.AddSingleton<IOsdBus, OsdBus>();
         services.AddSingleton<IScreenshotLandingBus, ScreenshotLandingBus>();
+        services.AddSingleton<ICalendarAndTodoService>(sp => new CalendarAndTodoStore(sp.GetRequiredService<ISettingsStore>()));
         services.AddSingleton<FocusTimerEngine>();
         services.AddSingleton<FrecencyStore>();
         services.AddSingleton<ISnippetStore, SnippetStore>();
@@ -86,6 +90,12 @@ public static class ServiceRegistration
         services.AddSingleton<ISystemTrayHostService, SystemTrayHostService>();
         services.AddSingleton<ICaffeineService, CaffeineService>();
         services.AddSingleton<ISystemTelemetryService, SystemTelemetryService>();
+        services.AddSingleton<IAiUsageService, AiUsageMonitorService>();
+        services.AddSingleton<IAppUpdateService>(sp => new AppUpdateService(
+            sp.GetRequiredService<ISettingsStore>(),
+            sp.GetRequiredService<IOsdBus>(),
+            sp.GetRequiredService<IShellLogger>(),
+            isTryMode));
         services.AddSingleton<IScreenCaptureService, ScreenCaptureOcrService>();
         services.AddSingleton<IStartupService, StartupRegistryService>();
         services.AddSingleton<ITrayIconService, Win32TrayIconService>();
@@ -113,6 +123,7 @@ public static class ServiceRegistration
         services.AddSingleton<ITopBarWidget, WorkspacesWidget>();
         services.AddSingleton<ITopBarWidget, MediaNotchWidget>();
         services.AddSingleton<ITopBarWidget, TelemetryWidget>();
+        services.AddSingleton<ITopBarWidget, AiUsageWidget>();
         services.AddSingleton<ITopBarWidget, SystemTrayWidget>();
         services.AddSingleton<ITopBarWidget, AudioWidget>();
         services.AddSingleton<ITopBarWidget, BatteryWidget>();

@@ -609,7 +609,12 @@ public sealed class DockWindow : Window, IShellModule
                 Point pt = e.GetPosition(_dockAssembly);
                 var hit = FindTileAtPointerX(pt.X - _hostCenterX);
                 if (hit is not null && !hit.IsLauncher)
-                    _runningApps.LaunchNewInstance(hit.App);
+                {
+                    if (_settingsStore.Current.Dock.MiddleClickAction == DockMiddleClickAction.CloseApp && hit.App.IsRunning)
+                        _runningApps.CloseAllWindows(hit.App);
+                    else
+                        _runningApps.LaunchNewInstance(hit.App);
+                }
             }
         };
 
@@ -2204,25 +2209,30 @@ public sealed class DockWindow : Window, IShellModule
         if (tile.IsLauncher) return;
 
         bool multi = showIndicators && app.IsRunning && app.WindowHandles.Count > 1;
-        var nextState = (showIndicators, app.IsRunning, app.IsFocused, app.IsRunningOnOtherWorkspace, multi);
+        bool attention = app.IsDemandingAttention && !app.IsFocused;
+        var nextState = (showIndicators, app.IsRunning, app.IsFocused, app.IsRunningOnOtherWorkspace, multi, attention);
         if (tile.LastIndicatorState == nextState)
             return;
         tile.LastIndicatorState = nextState;
 
-        if (!showIndicators)
+        if (!showIndicators && !attention)
         {
             tile.IndicatorPrimary.Opacity = 0;
             tile.IndicatorSecondary.Visibility = Visibility.Collapsed;
             return;
         }
 
-        double targetW = app.IsFocused ? 14.0 : app.IsRunningOnOtherWorkspace ? 5.0 : 4.8;
-        tile.IndicatorPrimary.Height = app.IsRunningOnOtherWorkspace ? 5.0 : 3.2;
-        tile.IndicatorPrimary.CornerRadius = new CornerRadius(app.IsRunningOnOtherWorkspace ? 2.5 : 1.6);
-        tile.IndicatorPrimary.BorderThickness = new Thickness(app.IsRunningOnOtherWorkspace ? 1.15 : 0);
-        tile.IndicatorPrimary.Opacity = app.IsRunning ? 1.0 : app.IsRunningOnOtherWorkspace ? 0.72 : 0.0;
+        double targetW = attention ? 12.0 : app.IsFocused ? 14.0 : app.IsRunningOnOtherWorkspace ? 5.0 : 4.8;
+        tile.IndicatorPrimary.Height = attention ? 4.0 : app.IsRunningOnOtherWorkspace ? 5.0 : 3.2;
+        tile.IndicatorPrimary.CornerRadius = new CornerRadius(attention ? 2.0 : app.IsRunningOnOtherWorkspace ? 2.5 : 1.6);
+        tile.IndicatorPrimary.BorderThickness = new Thickness(app.IsRunningOnOtherWorkspace && !attention ? 1.15 : 0);
+        tile.IndicatorPrimary.Opacity = attention ? 1.0 : app.IsRunning ? 1.0 : app.IsRunningOnOtherWorkspace ? 0.72 : 0.0;
 
-        if (app.IsRunningOnOtherWorkspace)
+        if (attention)
+        {
+            tile.IndicatorPrimary.SetResourceReference(Border.BackgroundProperty, "StateWarningBrush");
+        }
+        else if (app.IsRunningOnOtherWorkspace)
         {
             tile.IndicatorPrimary.Background = Brushes.Transparent;
             tile.IndicatorPrimary.SetResourceReference(Border.BorderBrushProperty, "TextSecondaryBrush");
@@ -2232,8 +2242,8 @@ public sealed class DockWindow : Window, IShellModule
             tile.IndicatorPrimary.SetResourceReference(Border.BackgroundProperty, app.IsFocused ? "AccentBrush" : "TextSecondaryBrush");
         }
 
-        tile.IndicatorSecondary.Visibility = multi ? Visibility.Visible : Visibility.Collapsed;
-        if (multi)
+        tile.IndicatorSecondary.Visibility = multi && !attention ? Visibility.Visible : Visibility.Collapsed;
+        if (multi && !attention)
             tile.IndicatorSecondary.SetResourceReference(Border.BackgroundProperty, app.IsFocused ? "AccentBrush" : "TextMutedBrush");
 
         if (!animate || IsReducedMotionActive)
@@ -2599,7 +2609,7 @@ public sealed class DockWindow : Window, IShellModule
         public double LastRestCenterX { get; set; }
         public double CachedTooltipWidth { get; set; } = 72.0;
         public double LastAppliedIndWidth { get; set; }
-        public (bool Show, bool IsRunning, bool IsFocused, bool IsOtherWs, bool Multi)? LastIndicatorState { get; set; }
+        public (bool Show, bool IsRunning, bool IsFocused, bool IsOtherWs, bool Multi, bool Attention)? LastIndicatorState { get; set; }
 
         // Launch bounce state
         public bool IsBouncing { get; set; }

@@ -39,6 +39,8 @@ public sealed class SettingsWindow : AcrylicGlassWindow
     private readonly ITaskbarGuard _taskbarGuard;
     private readonly IWorkspaceService _workspaceService;
     private readonly IStartupService _startupService;
+    private readonly IAppUpdateService _updateService;
+    private readonly IShellActions _shellActions;
     private readonly IBitmapIconCache _iconCache;
     private readonly IReadOnlyList<ITopBarWidget> _widgets;
 
@@ -66,6 +68,8 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         ITaskbarGuard taskbarGuard,
         IWorkspaceService workspaceService,
         IStartupService startupService,
+        IAppUpdateService updateService,
+        IShellActions shellActions,
         IBitmapIconCache iconCache,
         IEnumerable<ITopBarWidget> widgets)
     {
@@ -73,6 +77,8 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         _taskbarGuard = taskbarGuard;
         _workspaceService = workspaceService;
         _startupService = startupService;
+        _updateService = updateService;
+        _shellActions = shellActions;
         _iconCache = iconCache;
         _widgets = widgets.OrderBy(w => w.Zone).ThenBy(w => w.Order).ToList();
 
@@ -504,6 +510,12 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeToggle(s.ShowLiveTelemetry, v => Mutate(c => c.TopBar.ShowLiveTelemetry = v))),
             MakeSettingRow("Host System Tray Icons", "Mirror background app tray icons in Control Center and allow pinning icons to the top bar.",
                 MakeToggle(s.EnableSystemTrayHost, v => Mutate(c => c.TopBar.EnableSystemTrayHost = v))),
+            MakeSettingRow("AI Plan Limits Ring (Opt-In)", "Show quiet circular usage rings for local Claude Code / T3 Code / custom JSON usage limits.",
+                MakeToggle(_settingsStore.Current.AiUsage.Enabled, v => Mutate(c =>
+                {
+                    c.AiUsage.Enabled = v;
+                    c.EnabledWidgets["ai-usage"] = v;
+                }))),
             MakeSettingRow("Reserve Screen Space (AppBar)", "Maximized windows snap below the top bar instead of hiding beneath it.",
                 MakeToggle(s.ReserveAppBarSpace, v => Mutate(c => c.TopBar.ReserveAppBarSpace = v))),
             MakeSettingRow("Hide on Fullscreen", "Auto-hide Cove during fullscreen games or videos for zero FPS impact.",
@@ -540,6 +552,8 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeToggle(s.EnableOtpDetection, v => Mutate(c => c.Notch.EnableOtpDetection = v))),
             MakeSettingRow("Screenshot Landing & Quick Markup", "Briefly land new screenshots in Center Cove for instant drag-out or quick Draw annotation.",
                 MakeToggle(s.EnableScreenshotLanding, v => Mutate(c => c.Notch.EnableScreenshotLanding = v))),
+            MakeSettingRow("Next Calendar Event Glance", "Briefly glance upcoming Agenda / .ics events in Center Cove 15 minutes before start.",
+                MakeToggle(_settingsStore.Current.Calendar.ShowNextEventInNotch, v => Mutate(c => c.Calendar.ShowNextEventInNotch = v))),
             MakeSettingRow("Synced Lyrics (LRCLIB)", "Fetch timestamped .lrc lyrics automatically for the active song.",
                 MakeToggle(s.EnableSyncedLyrics, v => Mutate(c => c.Notch.EnableSyncedLyrics = v))),
             MakeSettingRow("Unified Notch OSD", "Morph Volume, Brightness, Workspace switches, and CapsLock inside the notch.",
@@ -644,7 +658,16 @@ public sealed class SettingsWindow : AcrylicGlassWindow
             MakeSettingRow("Multi-Monitor Mirror Top Bar", "Display a quiet workspace and clock top bar on secondary monitors.",
                 MakeToggle(st.MultiMonitorTopBar, v => Mutate(c => c.Startup.MultiMonitorTopBar = v))),
             MakeSettingRow("Bypass Hotkeys in Fullscreen Games", "Pass all shortcuts through untouched while fullscreen apps or games run.",
-                MakeToggle(hk.BypassInFullscreen, v => Mutate(c => c.Hotkeys.BypassInFullscreen = v))));
+                MakeToggle(hk.BypassInFullscreen, v => Mutate(c => c.Hotkeys.BypassInFullscreen = v))),
+            MakeSettingRow("Check for GitHub Updates", "Gently checks GitHub Releases without ever installing automatically (rollback-safe).",
+                MakeToggle(st.CheckForUpdates, v => Mutate(c => c.Startup.CheckForUpdates = v))),
+            MakeSettingRow(
+                _updateService.AvailableRelease is { } rel ? $"Cove v{rel.Version} Available" : $"Cove v{_updateService.CurrentVersion}",
+                _updateService.StatusMessage,
+                _updateService.AvailableRelease is not null
+                    ? MakeActionButton("Update Now", () => _ = _updateService.DownloadAndApplyUpdateAsync(_shellActions.RequestQuit))
+                    : MakeActionButton("Check Now", () => _ = _updateService.CheckForUpdatesAsync(manual: true).ContinueWith(_ =>
+                        Dispatcher.BeginInvoke(() => { if (_activeSection == "hotkeys") SelectSection("hotkeys", animate: false, resetScroll: false); })))));
 
         // Clean tactile keycap table (zero repeated boilerplate!)
         var shortcuts = new (string Action, string[] Keys)[]
@@ -751,6 +774,11 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeToggle(s.ShowHoverWindowPreviews, v => Mutate(c => c.Dock.ShowHoverWindowPreviews = v))),
             MakeSettingRow("Inline Media Controls on Preview", "Show Play/Pause/Prev/Next controls inside the hover preview of the active media player.",
                 MakeToggle(s.EnableDockMediaControls, v => Mutate(c => c.Dock.EnableDockMediaControls = v))),
+            MakeSettingRow("Middle-Click Dock App", "Choose whether middle-clicking a Dock icon opens a new window or closes the app.",
+                MakeSegmented(
+                    [("New Window", DockMiddleClickAction.NewWindow), ("Close App", DockMiddleClickAction.CloseApp)],
+                    s.MiddleClickAction,
+                    v => Mutate(c => c.Dock.MiddleClickAction = v))),
             MakeSettingRow("Show Specular Glass Border", "Subtle 1px directional highlight rim around the dock capsule.",
                 MakeToggle(s.ShowBorder, v => Mutate(c => c.Dock.ShowBorder = v))));
 

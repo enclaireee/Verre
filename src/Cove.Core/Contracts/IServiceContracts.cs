@@ -201,7 +201,8 @@ public sealed record DockAppInfo(
     IReadOnlyList<nint> WindowHandles,
     bool IsRunningOnOtherWorkspace = false,
     int? OtherWorkspaceIndex = null,
-    IReadOnlyList<DockWindowItem>? Windows = null);
+    IReadOnlyList<DockWindowItem>? Windows = null,
+    bool IsDemandingAttention = false);
 
 public interface IRunningAppsService : IDisposable
 {

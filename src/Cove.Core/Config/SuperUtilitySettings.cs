@@ -108,8 +108,24 @@ public sealed class HotkeySettings
     };
 }
 
+public sealed class CalendarSettings
+{
+    public bool ShowNextEventInNotch { get; set; } = true;
+    public int NextEventLeadMinutes { get; set; } = 15;
+    public List<string> IcsSources { get; set; } = new();
+}
+
+public sealed class AiUsageSettings
+{
+    public bool Enabled { get; set; } = false;
+    public bool ShowUsedInsteadOfRemaining { get; set; } = false;
+    public List<string> CustomSources { get; set; } = new();
+}
+
 public sealed class StartupSettings
 {
     public bool LaunchOnWindowsLogin { get; set; } = false;
     public bool MultiMonitorTopBar { get; set; } = true;
+    public bool CheckForUpdates { get; set; } = true;
+    public string UpdateRepository { get; set; } = "enclaireee/Verre";
 }

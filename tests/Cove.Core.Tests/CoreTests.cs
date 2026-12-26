@@ -1,5 +1,8 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text;
+using Cove.Core.AiUsage;
+using Cove.Core.Calendar;
 using Cove.Core.Clipboard;
 using Cove.Core.Clock;
 using Cove.Core.Config;
@@ -11,6 +14,7 @@ using Cove.Core.Notifications;
 using Cove.Core.Physics;
 using Cove.Core.Shell;
 using Cove.Core.Spotlight;
+using Cove.Core.Updates;
 using Cove.Core.Workspaces;
 using Xunit;
 
@@ -1139,6 +1143,234 @@ public sealed class Tier1FeaturesTests
             Assert.Equal(12000, reloaded.Current.Notch.ScreenshotLandingDurationMs);
             Assert.False(reloaded.Current.Dock.ShowHoverWindowPreviews);
             Assert.False(reloaded.Current.Dock.EnableDockMediaControls);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+}
+
+public sealed class Tier2FeaturesTests
+{
+    [Fact]
+    public void QuickAddParser_ParsesNaturalLanguageEventsAccurately()
+    {
+        // Saturday, Dec 26, 2026 at 10:00 AM local
+        var now = new DateTimeOffset(2026, 12, 26, 10, 0, 0, TimeSpan.FromHours(7));
+
+        var dentist = QuickAddParser.TryParse("Dentist at 3 pm tomorrow", now);
+        Assert.NotNull(dentist);
+        Assert.Equal("Dentist", dentist!.Title);
+        Assert.Equal(new DateTime(2026, 12, 27, 15, 0, 0), dentist.StartLocal.DateTime);
+        Assert.False(dentist.IsAllDay);
+
+        var standup = QuickAddParser.TryParse("Standup 14:30", now);
+        Assert.NotNull(standup);
+        Assert.Equal("Standup", standup!.Title);
+        Assert.Equal(new DateTime(2026, 12, 26, 14, 30, 0), standup.StartLocal.DateTime);
+
+        // Time already passed today -> schedules tomorrow automatically
+        var pastTime = QuickAddParser.TryParse("Morning Coffee at 8am", now);
+        Assert.NotNull(pastTime);
+        Assert.Equal(new DateTime(2026, 12, 27, 8, 0, 0), pastTime!.StartLocal.DateTime);
+
+        var inDays = QuickAddParser.TryParse("Ship release in 3 days at 11:15am", now);
+        Assert.NotNull(inDays);
+        Assert.Equal("Ship release", inDays!.Title);
+        Assert.Equal(new DateTime(2026, 12, 29, 11, 15, 0), inDays.StartLocal.DateTime);
+    }
+
+    [Fact]
+    public void IcsCalendarParser_ParsesUnfoldedEventsDurationsAndWeeklyRRule()
+    {
+        string ics = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            BEGIN:VEVENT
+            UID:ev-1
+            SUMMARY:Weekly Design
+              Sync
+            DTSTART:20261228T090000
+            DURATION:PT45M
+            RRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3
+            END:VEVENT
+            BEGIN:VEVENT
+            UID:ev-2
+            SUMMARY:New Year\, 2027
+            DTSTART;VALUE=DATE:20270101
+            END:VEVENT
+            END:VCALENDAR
+            """;
+
+        var events = IcsCalendarParser.Parse(
+            ics,
+            "Work",
+            new DateTime(2026, 12, 27),
+            new DateTime(2027, 1, 10));
+
+        Assert.Equal(4, events.Count);
+        Assert.Equal("Weekly Design Sync", events[0].Title);
+        Assert.Equal(TimeSpan.FromMinutes(45), events[0].EndLocal - events[0].StartLocal);
+        Assert.Contains(events, e => e.IsAllDay && e.Title == "New Year, 2027");
+    }
+
+    [Fact]
+    public void CalendarAndTodoStore_PersistsEventsTodosAndComputesNextUpcomingEvent()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"cove-cal-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        string settingsPath = Path.Combine(dir, "settings.json");
+        try
+        {
+            using var settings = new JsonSettingsStore(settingsPath);
+            using var store = new CalendarAndTodoStore(settings, dir);
+
+            var now = new DateTimeOffset(2026, 12, 26, 14, 0, 0, TimeSpan.FromHours(7));
+            var added = store.AddQuickEvent("Call Alex at 14:10", now);
+            Assert.NotNull(added);
+
+            var next = store.GetNextUpcomingEvent(now, TimeSpan.FromMinutes(15));
+            Assert.NotNull(next);
+            Assert.Equal("Call Alex", next!.Title);
+
+            var todo = store.AddTodo("Ship Tier 2");
+            Assert.NotNull(todo);
+            Assert.False(todo!.IsCompleted);
+            store.ToggleTodo(todo.Id);
+            Assert.True(store.GetTodos().Single().IsCompleted);
+
+            // Verify persistence across reload
+            using var reloaded = new CalendarAndTodoStore(settings, dir);
+            Assert.Single(reloaded.GetTodos());
+            Assert.True(reloaded.GetTodos()[0].IsCompleted);
+            Assert.Single(reloaded.GetEventsInRange(now.Date, now.Date.AddDays(1)));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AiUsageParser_ParsesOpenSchemaClaudeFormatAndComputesPace()
+    {
+        var nowUtc = new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero);
+        var resetsAt = nowUtc.AddHours(2); // 2h left out of a 5h (300m) window -> 60% elapsed
+
+        string openJson = $$"""
+            {
+              "name": "Budget",
+              "windows": [
+                {
+                  "label": "Tokens",
+                  "used": 160,
+                  "of": 200,
+                  "resets_at": "{{resetsAt:O}}",
+                  "minutes": 300
+                }
+              ]
+            }
+            """;
+
+        var parsed = AiUsageParser.ParseJson(openJson, "Custom", nowUtc);
+        Assert.Single(parsed);
+        Assert.Equal("Budget", parsed[0].Name);
+        var win = Assert.Single(parsed[0].Windows);
+        Assert.Equal(80.0, win.UsedPercent, precision: 1);
+        Assert.Equal(20.0, win.RemainingPercent, precision: 1);
+        Assert.True(win.IsOverPace); // 80% used in 60% elapsed -> projected 133% -> fast pace!
+        Assert.Equal("160 / 200", win.DetailValue);
+
+        string claudeJson = $$"""
+            {
+              "name": "Claude Pro",
+              "five_hour": { "utilization": 0.25, "resets_at": "{{resetsAt:O}}" },
+              "seven_day": { "utilization": 42, "resets_at": "{{nowUtc.AddDays(3):O}}" }
+            }
+            """;
+        var claude = AiUsageParser.ParseJson(claudeJson, "Claude", nowUtc);
+        Assert.Single(claude);
+        Assert.Equal(2, claude[0].Windows.Count);
+        Assert.Equal(75.0, claude[0].Windows[0].RemainingPercent, precision: 1);
+        Assert.False(claude[0].Windows[0].IsOverPace);
+
+        // Corrupt JSON returns empty without throwing
+        Assert.Empty(AiUsageParser.ParseJson("{ bad json", "Custom", nowUtc));
+    }
+
+    [Fact]
+    public void GitHubReleaseParser_ValidatesSemVerDraftsSha256AndVersionOutput()
+    {
+        byte[] samplePayload = Encoding.UTF8.GetBytes("cove-release-binary");
+        string expectedSha = Convert.ToHexString(SHA256.HashData(samplePayload)).ToLowerInvariant();
+
+        string releaseJson = $$"""
+            {
+              "tag_name": "v2.4.0",
+              "name": "Cove 2.4.0",
+              "draft": false,
+              "prerelease": false,
+              "body": "Tier 2 features",
+              "html_url": "https://github.com/enclaireee/Verre/releases/tag/v2.4.0",
+              "published_at": "2026-12-26T12:00:00Z",
+              "assets": [
+                {
+                  "name": "Cove.exe",
+                  "browser_download_url": "https://github.com/enclaireee/Verre/releases/download/v2.4.0/Cove.exe",
+                  "digest": "sha256:{{expectedSha}}"
+                }
+              ]
+            }
+            """;
+
+        var rel = GitHubReleaseParser.ParseLatestRelease(releaseJson, "2.3.0");
+        Assert.NotNull(rel);
+        Assert.Equal("2.4.0", rel!.Version);
+        Assert.Equal(expectedSha, rel.ExpectedSha256);
+
+        // Older or equal version returns null
+        Assert.Null(GitHubReleaseParser.ParseLatestRelease(releaseJson, "2.4.0"));
+        Assert.Null(GitHubReleaseParser.ParseLatestRelease(releaseJson, "2.5.0"));
+
+        // Draft/prerelease returns null
+        Assert.Null(GitHubReleaseParser.ParseLatestRelease(releaseJson.Replace("\"draft\": false", "\"draft\": true"), "2.3.0"));
+        Assert.Null(GitHubReleaseParser.ParseLatestRelease(releaseJson.Replace("\"prerelease\": false", "\"prerelease\": true"), "2.3.0"));
+
+        // SHA-256 & --version probe checks
+        Assert.True(GitHubReleaseParser.VerifySha256Hex(samplePayload, expectedSha));
+        Assert.False(GitHubReleaseParser.VerifySha256Hex(samplePayload, "deadbeef"));
+        Assert.True(GitHubReleaseParser.MatchesExpectedVersionOutput("Cove 2.4.0\r\n", "2.4.0"));
+        Assert.False(GitHubReleaseParser.MatchesExpectedVersionOutput("Cove 2.3.0\r\n", "2.4.0"));
+    }
+
+    [Fact]
+    public void ShellSettings_Tier2OptionsRoundTripCleanly()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), $"cove-tier2-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var store = new JsonSettingsStore(temp);
+            var s = store.Current;
+            s.Dock.MiddleClickAction = DockMiddleClickAction.CloseApp;
+            s.Calendar.ShowNextEventInNotch = false;
+            s.Calendar.NextEventLeadMinutes = 20;
+            s.Calendar.IcsSources = ["https://example.com/cal.ics"];
+            s.AiUsage.Enabled = true;
+            s.AiUsage.ShowUsedInsteadOfRemaining = true;
+            s.AiUsage.CustomSources = [@"C:\temp\usage.json"];
+            s.Startup.CheckForUpdates = false;
+            store.Save(s);
+
+            using var reloaded = new JsonSettingsStore(temp);
+            Assert.Equal(DockMiddleClickAction.CloseApp, reloaded.Current.Dock.MiddleClickAction);
+            Assert.False(reloaded.Current.Calendar.ShowNextEventInNotch);
+            Assert.Equal(20, reloaded.Current.Calendar.NextEventLeadMinutes);
+            Assert.Single(reloaded.Current.Calendar.IcsSources);
+            Assert.True(reloaded.Current.AiUsage.Enabled);
+            Assert.True(reloaded.Current.AiUsage.ShowUsedInsteadOfRemaining);
+            Assert.Single(reloaded.Current.AiUsage.CustomSources);
+            Assert.False(reloaded.Current.Startup.CheckForUpdates);
         }
         finally
         {

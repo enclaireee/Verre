@@ -219,6 +219,7 @@ public sealed class DynamicIslandWindow : Window
     private OsdNotification? _activeOsd;
     private OtpNotification? _activeOtp;
     private ScreenshotLandingItem? _activeScreenshot;
+    private CalendarEventItem? _upcomingEvent;
     private string? _activeScreenshotDragPath;
     private IslandView _activeView = IslandView.Tools;
     private bool _isExpanded;
@@ -965,6 +966,13 @@ public sealed class DynamicIslandWindow : Window
         RefreshVisualState(animate: true);
     }
 
+    public void SetUpcomingEvent(CalendarEventItem? ev)
+    {
+        if (Equals(_upcomingEvent, ev)) return;
+        _upcomingEvent = ev;
+        RefreshVisualState(animate: true);
+    }
+
     public void RefreshFocus()
     {
         var snap = _focus.Snapshot;
@@ -1306,6 +1314,20 @@ public sealed class DynamicIslandWindow : Window
                 _compactLabel.Visibility = Visibility.Visible;
                 SetCapsuleOpacity(1.0);
             }
+            else if (_upcomingEvent is { } ev)
+            {
+                _idleNotchIndicator.Visibility = Visibility.Collapsed;
+                _compactSplitGrid.Visibility = Visibility.Visible;
+                _miniArtHost.Visibility = Visibility.Collapsed;
+                _eqBarsPanel.Visibility = Visibility.Collapsed;
+                SetCompactOsdIcon(CoveIcons.Calendar, 12, "NotchAccentBrush");
+                int minsAway = (int)Math.Ceiling((ev.StartLocal - DateTimeOffset.Now).TotalMinutes);
+                _compactLabel.Text = minsAway <= 0 ? $"Now · {ev.Title}" : $"In {minsAway}m · {ev.Title}";
+                _compactLabel.HorizontalAlignment = HorizontalAlignment.Left;
+                _compactLabel.Margin = new Thickness(2, 0, 4, 0);
+                _compactLabel.Visibility = Visibility.Visible;
+                SetCapsuleOpacity(1.0);
+            }
             else
             {
                 _miniArtHost.Visibility = Visibility.Collapsed;
@@ -1405,6 +1427,11 @@ public sealed class DynamicIslandWindow : Window
         else if (_shelfFiles.Count > 0)
         {
             compactW = 148;
+        }
+        else if (_upcomingEvent is not null)
+        {
+            double evW = MeasureTextWidth(_compactLabel.Text, 11.5, FontWeights.Medium, 168);
+            compactW = Math.Clamp(evW + 52, 144, 240);
         }
         else
         {

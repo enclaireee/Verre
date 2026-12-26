@@ -22,6 +22,7 @@ public sealed class MediaNotchWidget : ITopBarWidget
     private readonly IClipboardHistoryService _clipboard;
     private readonly IOtpNotificationService _otpService;
     private readonly IScreenshotLandingBus _screenshotBus;
+    private readonly ICalendarAndTodoService _calendar;
     private readonly IShellActions _actions;
     private readonly ILyricsProvider _lyrics;
     private readonly IOsdBus _osd;
@@ -33,6 +34,7 @@ public sealed class MediaNotchWidget : ITopBarWidget
     private readonly DispatcherTimer _osdHideTimer;
     private readonly DispatcherTimer _otpExpireTimer;
     private readonly DispatcherTimer _screenshotHideTimer;
+    private readonly DispatcherTimer _nextEventTimer;
     private readonly DispatcherTimer _focusTickTimer;
     private readonly List<string> _shelfFiles = new();
 
@@ -58,6 +60,7 @@ public sealed class MediaNotchWidget : ITopBarWidget
         IClipboardHistoryService clipboard,
         IOtpNotificationService otpService,
         IScreenshotLandingBus screenshotBus,
+        ICalendarAndTodoService calendar,
         IShellActions actions,
         ILyricsProvider lyrics,
         IOsdBus osd,
@@ -72,6 +75,7 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _clipboard = clipboard;
         _otpService = otpService;
         _screenshotBus = screenshotBus;
+        _calendar = calendar;
         _actions = actions;
         _lyrics = lyrics;
         _osd = osd;
@@ -114,6 +118,9 @@ public sealed class MediaNotchWidget : ITopBarWidget
             _screenshotHideTimer.Stop();
             _island?.SetActiveScreenshot(null);
         };
+
+        _nextEventTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        _nextEventTimer.Tick += (_, _) => RefreshUpcomingEventGlance();
 
         _focusTickTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _focusTickTimer.Tick += (_, _) =>
@@ -176,6 +183,7 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _privacy.StatusChanged += OnPrivacyChanged;
         _otpService.ActiveOtpChanged += OnOtpChanged;
         _screenshotBus.ScreenshotLanded += OnScreenshotLanded;
+        _calendar.Changed += OnCalendarChanged;
         _settingsStore.SettingsChanged += OnSettingsChanged;
         _osd.Notified += OnOsdNotified;
         _fullscreen.FullscreenStateChanged += OnFullscreenChanged;
@@ -206,8 +214,27 @@ public sealed class MediaNotchWidget : ITopBarWidget
             ApplyMediaSnapshot(_media.Current);
             _island.UpdatePrivacy(_privacy.Current);
             _island.RefreshFocus();
+            RefreshUpcomingEventGlance();
+            _nextEventTimer.Start();
             SyncFocusTickTimer();
         });
+    }
+
+    private void OnCalendarChanged(object? sender, EventArgs e) =>
+        _centerSpacer.Dispatcher.BeginInvoke(RefreshUpcomingEventGlance);
+
+    private void RefreshUpcomingEventGlance()
+    {
+        if (_disposed || _island is null) return;
+        var cal = _settingsStore.Current.Calendar;
+        if (!cal.ShowNextEventInNotch)
+        {
+            _island.SetUpcomingEvent(null);
+            return;
+        }
+        int lead = Math.Clamp(cal.NextEventLeadMinutes, 5, 60);
+        var next = _calendar.GetNextUpcomingEvent(DateTimeOffset.Now, TimeSpan.FromMinutes(lead));
+        _island.SetUpcomingEvent(next);
     }
 
     private void OnFullscreenChanged(object? sender, bool isFullscreen) =>
@@ -317,6 +344,7 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _osdHideTimer.Stop();
         _otpExpireTimer.Stop();
         _screenshotHideTimer.Stop();
+        _nextEventTimer.Stop();
         _focusTickTimer.Stop();
         try { _lyricsCts?.Cancel(); } catch { }
         _lyricsCts?.Dispose();
@@ -328,6 +356,7 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _privacy.StatusChanged -= OnPrivacyChanged;
         _otpService.ActiveOtpChanged -= OnOtpChanged;
         _screenshotBus.ScreenshotLanded -= OnScreenshotLanded;
+        _calendar.Changed -= OnCalendarChanged;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
         _osd.Notified -= OnOsdNotified;
         _fullscreen.FullscreenStateChanged -= OnFullscreenChanged;

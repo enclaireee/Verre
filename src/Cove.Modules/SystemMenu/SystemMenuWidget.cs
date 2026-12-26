@@ -18,6 +18,7 @@ public sealed class SystemMenuWidget : ITopBarWidget
     private readonly ISettingsStore _settingsStore;
     private readonly ITaskbarGuard _taskbarGuard;
     private readonly ISystemStatusService _systemStatus;
+    private readonly IAppUpdateService _updateService;
     private readonly IShellActions _actions;
 
     private Button? _triggerButton;
@@ -33,11 +34,13 @@ public sealed class SystemMenuWidget : ITopBarWidget
         ISettingsStore settingsStore,
         ITaskbarGuard taskbarGuard,
         ISystemStatusService systemStatus,
+        IAppUpdateService updateService,
         IShellActions actions)
     {
         _settingsStore = settingsStore;
         _taskbarGuard = taskbarGuard;
         _systemStatus = systemStatus;
+        _updateService = updateService;
         _actions = actions;
     }
 
@@ -67,7 +70,7 @@ public sealed class SystemMenuWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        var flyout = new SystemMenuFlyout(_settingsStore, _taskbarGuard, _systemStatus, _actions);
+        var flyout = new SystemMenuFlyout(_settingsStore, _taskbarGuard, _systemStatus, _updateService, _actions);
         flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
         _flyout = flyout;
         var (anchorX, bottomY) = FluidFlyoutWindow.GetAnchorPoint(_triggerButton, FlyoutAnchorAlignment.Left);
@@ -94,12 +97,49 @@ public sealed class SystemMenuWidget : ITopBarWidget
             ISettingsStore settingsStore,
             ITaskbarGuard taskbarGuard,
             ISystemStatusService systemStatus,
+            IAppUpdateService updateService,
             IShellActions actions)
         {
-            var stack = new StackPanel { Width = 244 };
+            var stack = new StackPanel { Width = 248 };
             var cur = settingsStore.Current;
 
+            if (updateService.IsTryMode)
+            {
+                var tryPill = new Border
+                {
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(8, 4, 8, 4),
+                    Margin = new Thickness(4, 2, 4, 6),
+                    Child = new TextBlock
+                    {
+                        Text = "Try Mode · Native taskbar & hotkeys untouched",
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold
+                    }
+                };
+                tryPill.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
+                if (tryPill.Child is TextBlock tb)
+                    tb.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+                stack.Children.Add(tryPill);
+            }
+
             stack.Children.Add(MakeRow(CoveIcons.Settings, "Cove Settings…", "Ctrl+,", () => { AnimateClose(); actions.OpenSettings(); }));
+            if (updateService.AvailableRelease is { } rel)
+            {
+                stack.Children.Add(MakeRow(CoveIcons.Sparkles, $"Update to Cove v{rel.Version}", "Now", () =>
+                {
+                    AnimateClose();
+                    _ = updateService.DownloadAndApplyUpdateAsync(actions.RequestQuit);
+                }));
+            }
+            else
+            {
+                stack.Children.Add(MakeRow(CoveIcons.Refresh, "Check for Updates…", $"v{updateService.CurrentVersion}", () =>
+                {
+                    AnimateClose();
+                    _ = updateService.CheckForUpdatesAsync(manual: true);
+                }));
+            }
             stack.Children.Add(CoveUiChrome.MakeHairlineDivider(verticalMargin: 4, horizontalMargin: 8));
 
             // Daily Super Utilities

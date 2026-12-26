@@ -24,6 +24,7 @@ public sealed class ClockCalendarWidget : ITopBarWidget
 {
     private readonly ISettingsStore _settingsStore;
     private readonly FocusTimerEngine _focusTimer;
+    private readonly ICalendarAndTodoService _calendar;
     private readonly IOsdBus _osd;
 
     private readonly Button _triggerButton;
@@ -39,10 +40,15 @@ public sealed class ClockCalendarWidget : ITopBarWidget
     public TopBarZone Zone => TopBarZone.Right;
     public int Order => 30;
 
-    public ClockCalendarWidget(ISettingsStore settingsStore, FocusTimerEngine focusTimer, IOsdBus osd)
+    public ClockCalendarWidget(
+        ISettingsStore settingsStore,
+        FocusTimerEngine focusTimer,
+        ICalendarAndTodoService calendar,
+        IOsdBus osd)
     {
         _settingsStore = settingsStore;
         _focusTimer = focusTimer;
+        _calendar = calendar;
         _osd = osd;
 
         _clockText = new TextBlock
@@ -120,7 +126,7 @@ public sealed class ClockCalendarWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        var flyout = new ClockCalendarFlyout(_focusTimer, _osd);
+        var flyout = new ClockCalendarFlyout(_focusTimer, _calendar, _osd);
         flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
         _flyout = flyout;
 
@@ -159,25 +165,33 @@ public sealed class ClockCalendarWidget : ITopBarWidget
         }
 
         private readonly FocusTimerEngine _focus;
+        private readonly ICalendarAndTodoService _calendar;
         private readonly IOsdBus _osd;
 
         private readonly TextBlock _liveTime;
         private readonly TextBlock _liveDate;
         private readonly TextBlock _monthTitle;
         private readonly Grid _daysGrid;
+        private readonly Border _agendaTabBtn;
+        private readonly Border _todosTabBtn;
+        private readonly TextBox _quickInputBox;
+        private readonly TextBlock _quickPlaceholder;
+        private readonly StackPanel _itemsList;
         private readonly TextBlock[] _worldClockValues = new TextBlock[WorldZones.Length];
         private readonly DispatcherTimer _secTimer;
         private DateTime _displayMonth;
+        private bool _showingTodos;
         private int _lastMinuteKey = -1;
         private int _lastDayKey = -1;
 
-        public ClockCalendarFlyout(FocusTimerEngine focus, IOsdBus osd)
+        public ClockCalendarFlyout(FocusTimerEngine focus, ICalendarAndTodoService calendar, IOsdBus osd)
         {
             _focus = focus;
+            _calendar = calendar;
             _osd = osd;
             _displayMonth = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
 
-            var root = new StackPanel { Width = 280 };
+            var root = new StackPanel { Width = 304 };
 
             // 1. Live Digital Clock Header
             _liveTime = new TextBlock
@@ -256,6 +270,81 @@ public sealed class ClockCalendarWidget : ITopBarWidget
 
             root.Children.Add(CoveUiChrome.MakeHairlineDivider(verticalMargin: 10));
 
+            // 3b. Agenda (ICS + Quick-Add) / Local To-Dos Segmented Section
+            var tabHeader = new Grid { Margin = new Thickness(2, 0, 2, 6) };
+            tabHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            tabHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var tabStrip = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _agendaTabBtn = MakeSectionTab("Agenda", active: true, () => { _showingTodos = false; UpdateTabChrome(); RenderAgendaOrTodos(); });
+            _todosTabBtn = MakeSectionTab("To-Dos", active: false, () => { _showingTodos = true; UpdateTabChrome(); RenderAgendaOrTodos(); });
+            _todosTabBtn.Margin = new Thickness(4, 0, 0, 0);
+            tabStrip.Children.Add(_agendaTabBtn);
+            tabStrip.Children.Add(_todosTabBtn);
+            tabHeader.Children.Add(tabStrip);
+            root.Children.Add(tabHeader);
+
+            // Quick-add input (natural-language event OR to-do task)
+            var inputHost = new Grid();
+            _quickPlaceholder = new TextBlock
+            {
+                Text = "Dentist at 3 pm tomorrow",
+                FontSize = 11.5,
+                Margin = new Thickness(9, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false
+            };
+            _quickPlaceholder.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+            _quickPlaceholder.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+
+            _quickInputBox = new TextBox
+            {
+                FontSize = 11.5,
+                Padding = new Thickness(8, 5, 8, 5),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            _quickInputBox.SetResourceReference(TextBox.FontFamilyProperty, "FontPrimary");
+            _quickInputBox.SetResourceReference(TextBox.ForegroundProperty, "TextPrimaryBrush");
+            _quickInputBox.SetResourceReference(TextBox.CaretBrushProperty, "AccentBrush");
+            _quickInputBox.TextChanged += (_, _) =>
+                _quickPlaceholder.Visibility = string.IsNullOrEmpty(_quickInputBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+            _quickInputBox.KeyDown += (_, e) =>
+            {
+                if (e.Key == Key.Enter)
+                {
+                    e.Handled = true;
+                    SubmitQuickInput();
+                }
+            };
+
+            inputHost.Children.Add(_quickPlaceholder);
+            inputHost.Children.Add(_quickInputBox);
+
+            var inputBoxBorder = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 0, 6),
+                Child = inputHost
+            };
+            inputBoxBorder.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+            inputBoxBorder.SetResourceReference(Border.BorderBrushProperty, "DividerBrush");
+            root.Children.Add(inputBoxBorder);
+
+            _itemsList = new StackPanel();
+            var itemsScroll = new ScrollViewer
+            {
+                MaxHeight = 132,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = _itemsList
+            };
+            root.Children.Add(itemsScroll);
+
+            root.Children.Add(CoveUiChrome.MakeHairlineDivider(verticalMargin: 10));
+
             // 4. Quick Timer Strip
             root.Children.Add(CoveUiChrome.MakeSectionLabel("Quick Timer", new Thickness(2, 0, 2, 6)));
 
@@ -314,14 +403,239 @@ public sealed class ClockCalendarWidget : ITopBarWidget
 
             _secTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             _secTimer.Tick += (_, _) => RefreshTimeAndWorldClocks();
+            _calendar.Changed += OnCalendarChanged;
             IsVisibleChanged += (_, _) =>
             {
-                if (IsVisible) { RefreshTimeAndWorldClocks(); RenderCalendar(); _secTimer.Start(); }
+                if (IsVisible) { RefreshTimeAndWorldClocks(); RenderCalendar(); RenderAgendaOrTodos(); _secTimer.Start(); }
                 else _secTimer.Stop();
             };
 
             RefreshTimeAndWorldClocks();
             RenderCalendar();
+            RenderAgendaOrTodos();
+        }
+
+        private void OnCalendarChanged(object? sender, EventArgs e) =>
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (IsVisible)
+                {
+                    RenderCalendar();
+                    RenderAgendaOrTodos();
+                }
+            });
+
+        private void SubmitQuickInput()
+        {
+            string raw = _quickInputBox.Text?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(raw)) return;
+
+            if (_showingTodos)
+            {
+                if (_calendar.AddTodo(raw) is not null)
+                    _quickInputBox.Clear();
+            }
+            else
+            {
+                var added = _calendar.AddQuickEvent(raw, DateTimeOffset.Now);
+                if (added is not null)
+                {
+                    _quickInputBox.Clear();
+                    _osd.Publish(new OsdNotification(
+                        OsdKind.Toast,
+                        "\uE787",
+                        $"Added · {added.Title} ({added.StartLocal:ddd HH:mm})",
+                        DurationMs: 1600));
+                }
+            }
+        }
+
+        private void UpdateTabChrome()
+        {
+            ApplyTabVisual(_agendaTabBtn, !_showingTodos);
+            ApplyTabVisual(_todosTabBtn, _showingTodos);
+            _quickPlaceholder.Text = _showingTodos ? "Add a to-do and press Enter…" : "Dentist at 3 pm tomorrow";
+        }
+
+        private static Border MakeSectionTab(string label, bool active, Action onClick)
+        {
+            var tb = new TextBlock
+            {
+                Text = label,
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            tb.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+
+            var b = new Border
+            {
+                Height = 22,
+                Padding = new Thickness(8, 0, 8, 0),
+                CornerRadius = new CornerRadius(5),
+                Cursor = Cursors.Hand,
+                Child = tb
+            };
+            ApplyTabVisual(b, active);
+            b.MouseLeftButtonUp += (_, e) => { e.Handled = true; onClick(); };
+            return b;
+        }
+
+        private static void ApplyTabVisual(Border tab, bool active)
+        {
+            tab.SetResourceReference(Border.BackgroundProperty, active ? "AccentSoftFill" : "SubtleControlFill");
+            if (tab.Child is TextBlock tb)
+                tb.SetResourceReference(TextBlock.ForegroundProperty, active ? "AccentBrush" : "TextSecondaryBrush");
+        }
+
+        private void RenderAgendaOrTodos()
+        {
+            _itemsList.Children.Clear();
+
+            if (_showingTodos)
+            {
+                var todos = _calendar.GetTodos();
+                if (todos.Count == 0)
+                {
+                    AddEmptyHint("No to-dos yet · Type above and press Enter");
+                    return;
+                }
+
+                foreach (var todo in todos)
+                {
+                    var row = new Grid { Margin = new Thickness(2, 2, 2, 2) };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    var checkBox = new Border
+                    {
+                        Width = 15,
+                        Height = 15,
+                        CornerRadius = new CornerRadius(4),
+                        BorderThickness = new Thickness(1.2),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        Cursor = Cursors.Hand,
+                        Child = todo.IsCompleted ? CoveIcons.Create(CoveIcons.Check, 10, "AccentForegroundBrush", strokeThickness: 2.0) : null
+                    };
+                    checkBox.SetResourceReference(Border.BackgroundProperty, todo.IsCompleted ? "AccentBrush" : "SubtleControlFill");
+                    checkBox.SetResourceReference(Border.BorderBrushProperty, todo.IsCompleted ? "AccentBrush" : "DividerBrush");
+                    checkBox.MouseLeftButtonUp += (_, e) => { e.Handled = true; _calendar.ToggleTodo(todo.Id); };
+
+                    var title = new TextBlock
+                    {
+                        Text = todo.Title,
+                        FontSize = 11.5,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        TextDecorations = todo.IsCompleted ? TextDecorations.Strikethrough : null,
+                        Opacity = todo.IsCompleted ? 0.52 : 1.0,
+                        Cursor = Cursors.Hand
+                    };
+                    title.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+                    title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+                    title.MouseLeftButtonUp += (_, e) => { e.Handled = true; _calendar.ToggleTodo(todo.Id); };
+
+                    var delBtn = MakeRowDeleteBtn(() => _calendar.DeleteTodo(todo.Id));
+
+                    Grid.SetColumn(checkBox, 0);
+                    Grid.SetColumn(title, 1);
+                    Grid.SetColumn(delBtn, 2);
+                    row.Children.Add(checkBox);
+                    row.Children.Add(title);
+                    row.Children.Add(delBtn);
+                    _itemsList.Children.Add(row);
+                }
+                return;
+            }
+
+            var upcoming = _calendar.GetEventsInRange(DateTime.Today, DateTime.Today.AddDays(14));
+            if (upcoming.Count == 0)
+            {
+                AddEmptyHint("No upcoming events · Try \"Standup at 10am tomorrow\"");
+                return;
+            }
+
+            foreach (var ev in upcoming.Take(8))
+            {
+                var row = new Grid { Margin = new Thickness(2, 3, 2, 3) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                string when = ev.StartLocal.Date == DateTime.Today
+                    ? (ev.IsAllDay ? "Today" : ev.StartLocal.ToString("HH:mm"))
+                    : ev.StartLocal.Date == DateTime.Today.AddDays(1)
+                        ? (ev.IsAllDay ? "Tmrw" : $"Tmrw {ev.StartLocal:HH:mm}")
+                        : (ev.IsAllDay ? ev.StartLocal.ToString("MMM d") : ev.StartLocal.ToString("ddd HH:mm"));
+
+                var timeLbl = new TextBlock
+                {
+                    Text = when,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                timeLbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+                timeLbl.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+                Typography.SetNumeralAlignment(timeLbl, FontNumeralAlignment.Tabular);
+
+                var titleLbl = new TextBlock
+                {
+                    Text = ev.Title,
+                    FontSize = 11.5,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                };
+                titleLbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+                titleLbl.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryBrush");
+
+                Grid.SetColumn(timeLbl, 0);
+                Grid.SetColumn(titleLbl, 1);
+                row.Children.Add(timeLbl);
+                row.Children.Add(titleLbl);
+
+                if (ev.IsLocal)
+                {
+                    var delBtn = MakeRowDeleteBtn(() => _calendar.DeleteLocalEvent(ev.Id));
+                    Grid.SetColumn(delBtn, 2);
+                    row.Children.Add(delBtn);
+                }
+
+                _itemsList.Children.Add(row);
+            }
+        }
+
+        private void AddEmptyHint(string text)
+        {
+            var tb = new TextBlock
+            {
+                Text = text,
+                FontSize = 11,
+                Margin = new Thickness(4, 4, 4, 2)
+            };
+            tb.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+            tb.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            _itemsList.Children.Add(tb);
+        }
+
+        private static Border MakeRowDeleteBtn(Action onDelete)
+        {
+            var b = new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(4),
+                Cursor = Cursors.Hand,
+                Opacity = 0.55,
+                ToolTip = "Remove",
+                Child = CoveIcons.Create(CoveIcons.Close, 9, "TextSecondaryBrush", strokeThickness: 1.7)
+            };
+            b.MouseEnter += (_, _) => b.Opacity = 1.0;
+            b.MouseLeave += (_, _) => b.Opacity = 0.55;
+            b.MouseLeftButtonUp += (_, e) => { e.Handled = true; onDelete(); };
+            return b;
         }
 
         private void RefreshTimeAndWorldClocks()
@@ -361,6 +675,11 @@ public sealed class ClockCalendarWidget : ITopBarWidget
             var cursor = firstDay.AddDays(-offset);
             var today = DateTime.Today;
 
+            var monthEvents = _calendar.GetEventsInRange(cursor, cursor.AddDays(42));
+            var eventDates = new HashSet<DateTime>();
+            foreach (var ev in monthEvents)
+                eventDates.Add(ev.StartLocal.Date);
+
             for (int r = 0; r < 6; r++)
             {
                 for (int c = 0; c < 7; c++)
@@ -368,6 +687,7 @@ public sealed class ClockCalendarWidget : ITopBarWidget
                     DateTime cellDate = cursor;
                     bool inMonth = cellDate.Month == _displayMonth.Month;
                     bool isToday = cellDate.Date == today;
+                    bool hasEvent = eventDates.Contains(cellDate.Date);
 
                     var tb = new TextBlock
                     {
@@ -383,6 +703,24 @@ public sealed class ClockCalendarWidget : ITopBarWidget
                     tb.SetResourceReference(TextBlock.ForegroundProperty,
                         isToday ? "AccentForegroundBrush" : inMonth ? "TextPrimaryBrush" : "TextMutedBrush");
 
+                    UIElement cellChild = tb;
+                    if (hasEvent)
+                    {
+                        var dot = new System.Windows.Shapes.Ellipse
+                        {
+                            Width = 3.2,
+                            Height = 3.2,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Bottom,
+                            Margin = new Thickness(0, 0, 0, 1.5)
+                        };
+                        dot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, isToday ? "AccentForegroundBrush" : "AccentBrush");
+                        var g = new Grid();
+                        g.Children.Add(tb);
+                        g.Children.Add(dot);
+                        cellChild = g;
+                    }
+
                     var cell = new Border
                     {
                         Width = 26,
@@ -392,7 +730,7 @@ public sealed class ClockCalendarWidget : ITopBarWidget
                         Background = Brushes.Transparent,
                         Cursor = Cursors.Hand,
                         ToolTip = $"{cellDate:ddd, MMM d, yyyy} · Click to copy",
-                        Child = tb
+                        Child = cellChild
                     };
                     if (isToday)
                     {
@@ -423,6 +761,7 @@ public sealed class ClockCalendarWidget : ITopBarWidget
         protected override void OnClosed(EventArgs e)
         {
             _secTimer.Stop();
+            _calendar.Changed -= OnCalendarChanged;
             base.OnClosed(e);
         }
 

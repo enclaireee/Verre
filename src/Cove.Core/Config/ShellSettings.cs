@@ -68,6 +68,15 @@ public enum DockVisibilityMode
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
+public enum DockMiddleClickAction
+{
+    /// <summary>Open a new window/instance of the clicked application (default).</summary>
+    NewWindow,
+    /// <summary>Close all open windows of the clicked application.</summary>
+    CloseApp
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
 public enum ThemeModePreference
 {
     AdaptiveWallpaper,
@@ -91,6 +100,8 @@ public sealed class ShellSettings
     public OsdSettings Osd { get; set; } = new();
     public CaptureSettings Capture { get; set; } = new();
     public ScratchpadSettings Scratchpad { get; set; } = new();
+    public CalendarSettings Calendar { get; set; } = new();
+    public AiUsageSettings AiUsage { get; set; } = new();
     public HotkeySettings Hotkeys { get; set; } = new();
     public StartupSettings Startup { get; set; } = new();
     public Dictionary<string, bool> EnabledWidgets { get; set; } = new(StringComparer.OrdinalIgnoreCase)
@@ -100,6 +111,7 @@ public sealed class ShellSettings
         ["workspaces"] = true,
         ["media-notch"] = true,
         ["telemetry"] = false,
+        ["ai-usage"] = false,
         ["system-tray"] = true,
         ["audio-quick"] = true,
         ["battery-status"] = true,
@@ -157,6 +169,7 @@ public sealed class DockSettings
     public bool ShowTooltips { get; set; } = true;
     public bool ShowHoverWindowPreviews { get; set; } = true;
     public bool EnableDockMediaControls { get; set; } = true;
+    public DockMiddleClickAction MiddleClickAction { get; set; } = DockMiddleClickAction.NewWindow;
     public bool ShowLauncherButton { get; set; } = true;
     public bool ShowBorder { get; set; } = true;
     public List<PinnedAppEntry> PinnedApps { get; set; } = CreateDefaultPinnedApps();
