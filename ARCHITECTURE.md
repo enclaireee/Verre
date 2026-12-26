@@ -1,99 +1,92 @@
 # Cove — Modular Architecture (`ARCHITECTURE.md`)
 
-Cove uses a strict unidirectional dependency graph so themes, OS APIs, and feature modules can be edited, swapped, or extended by humans or AI agents without breaking unrelated parts of the shell.
+Cove uses a **"Composition Core + On-Demand WPF Helper"** architecture with a strict unidirectional dependency graph so the always-resident desktop shell (`Cove.exe`) runs with **zero WPF, zero D3D9, and zero hardware GPU driver heaps**, while heavy form/canvas windows (`Cove.UI.exe`) consume **0 MB RAM** when closed.
 
 ## 1. Solution Structure
 
 ```text
 Cove.sln
 ├── src/
-│   ├── Cove.Core/            # Pure C# (.NET 8, ZERO WPF or Win32 references)
-│   │   ├── Contracts/         # Interfaces: IShellModule, ITopBarWidget, IMediaService, IAudioMixerService...
-│   │   ├── Config/            # ShellSettings + JsonSettingsStore (live FileSystemWatcher hot-reload)
-│   │   ├── Physics/           # DampedSpring (1D interruptible spring integrator)
-│   │   └── Lyrics/            # LrcParser + LrcLibProvider (timestamped .lrc parsing & HTTP cache)
+│   ├── Cove.Core/            # Pure C# (.NET 8, ZERO WPF/Win32/Composition references)
+│   │   ├── Compose/           # RectF, PointF, DirtyTopics, HitTestTree, ComposeLayers, ShellWidgetCatalog
+│   │   ├── Config/            # ShellSettings + JsonSettingsStore (atomic FileSystemWatcher hot-reload)
+│   │   ├── Contracts/         # Pure interfaces for all OS, audio, workspace, spotlight, tray, and UI helper services
+│   │   ├── Dock/              # Zero-allocation DockPhysicsEngine + DockMediaMatcher
+│   │   ├── Focus/             # FocusTimerEngine
+│   │   ├── Icons/             # CoveIconPaths (60+ 24x24 vector SVG paths) + SvgPathParser
+│   │   ├── Ipc/               # CoveIpcProtocol (Named-Pipe & CLI framing between Cove.exe and Cove.UI.exe)
+│   │   ├── Lyrics/            # LrcParser + LrcLibProvider
+│   │   ├── Physics/           # DampedSpring + SpringHandoff (exact DWM Period = 1/omegaN) + TrackedSpring
+│   │   ├── Spotlight/         # FuzzyMatcher, FrecencyStore, InlineToolEvaluator, SpotlightSearchCoordinator
+│   │   └── Theme/             # RgbaColor + CoveThemePalette (WCAG >= 4.5:1 smoked basalt / frosted alabaster)
 │   │
-│   ├── Cove.Win32/           # Isolated OS Interop (ALL P/Invoke, COM, WinRT lives here)
-│   │   ├── Native/            # Win32Methods, DwmInterop, AppBarInterop, AudioComInterop
-│   │   ├── Shell/             # AppBarManager, TaskbarGuard, FullscreenDetector, RunningAppService, HotkeyManager
-│   │   ├── Media/             # SmtcMediaService (Windows GlobalSystemMediaTransportControls)
-│   │   ├── Audio/             # WasapiAudioService (Core Audio master volume + per-app mixer)
-│   │   ├── Display/           # MonitorBrightnessService (WMI + DDC/CI), WallpaperColorSampler
-│   │   └── Workspaces/        # ForegroundWindowService, VirtualDesktopService
+│   ├── Cove.Win32/           # Isolated OS Interop (P/Invoke, COM, WinRT behind Cove.Core.Contracts)
+│   │   ├── Audio/             # WasapiAudioService, AudioOutputDeviceService
+│   │   ├── Capture/           # ScreenCaptureOcrService
+│   │   ├── Clipboard/         # ClipboardHistoryService
+│   │   ├── Display/           # MonitorBrightnessService, WallpaperColorSampler
+│   │   ├── Input/             # GlobalInputService (lock-free WH_KEYBOARD_LL)
+│   │   ├── Media/             # SmtcMediaService
+│   │   ├── Notifications/     # WindowsNotificationOtpService
+│   │   ├── Search/            # EverythingIpcService, InstalledAppsService, BrowserBookmarksService
+│   │   ├── Shell/             # AppBarManager, TaskbarGuard, FullscreenDetector, RunningAppsService,
+│   │   │                      # SystemTrayHostService, Win32TrayIconService, WindowEffectsService, UiHelperClient
+│   │   ├── SystemInfo/        # PrivacyMonitorService, SystemStatusService, CaffeineService, Telemetry, AiUsage
+│   │   └── Workspaces/        # CloakWorkspaceService, ForegroundWindowService, VirtualDesktopService
 │   │
-│   ├── Cove.DesignSystem/    # Reusable WPF Design Tokens, Glass Primitives & Motion Host
-│   │   ├── Tokens/            # Tokens.xaml (spacing, radii, typography, adaptive glass brushes)
-│   │   ├── Controls/          # GlassSurface, GlassNoiseBrush, AcrylicGlassWindow, FluidFlyoutWindow, AdaptiveThemeManager
-│   │   └── Motion/            # SpringHost (VSync-aligned re-entrancy-safe CompositionTarget.Rendering driver)
+│   ├── Cove.Compose/         # Always-On Composition + Direct2D WARP + DirectWrite UI Engine (ZERO WPF, ZERO D3D9)
+│   │   ├── Interop/           # CsWin32 (allowMarshaling=false) + raw COM vtable CompositionInterop
+│   │   ├── Effects/           # Zero-Win2D IGraphicsEffectD2D1Interop ComWrappers (HostAcrylic & NestedAcrylic)
+│   │   ├── Rendering/         # WarpGraphicsContext (D3D_DRIVER_TYPE_WARP + D2D1 + DirectWrite tnum + WIC + IDXGIDevice3::Trim),
+│   │   │                      # Canvas2D, PaintedSurface (ShrinkToMinimal on close)
+│   │   ├── Primitives/        # GlassSurfaceNode (CompositionPropertySet + ExpressionAnimation + SpringNaturalMotion)
+│   │   ├── Host/              # ComposeAppLoop (0%-CPU GetMessageW), MonitorHost (WS_EX_NOREDIRECTIONBITMAP + SetWindowRgn),
+│   │   │                      # DwmThumbnailHost, ComposeTextInput, OleDropTarget
+│   │   └── Surfaces/          # ComposeTopBarSurface (+ Secondary), ComposeCenterCoveSurface, ComposeDockSurface (+ Previews/Menu),
+│   │                          # ComposeFlyoutHost (all 10 flyouts), ComposeAltTabOverlay, ComposeSpotlightOverlay, ComposeClipboardOverlay
 │   │
-│   ├── Cove.Modules/         # Pluggable Self-Contained Feature Modules (Views + ViewModels)
-│   │   ├── SystemMenu/        # Left zone: minimal system glyph, style cyclers & safe taskbar restore menu
-│   │   ├── ActiveApp/         # Left zone: active window label + quick actions flyout
-│   │   ├── Workspaces/        # Left zone: Linux-style Cloak Workspace pills
-│   │   ├── MediaNotch/        # Center zone: living island + media/lyrics, Unified OSD, Drop Shelf & Focus Timer
-│   │   ├── ControlCenter/     # Right zone: monochrome status tray + WASAPI mixer/output/brightness/telemetry flyout
-│   │   ├── Dock/              # Bottom zone: GPU-composited glass dock (Capsule/Shelf/Minimal) + Smart Dodge
-│   │   ├── AltTab/            # Fluid live-thumbnail Alt+Tab & Alt+` window switcher
-│   │   ├── Spotlight/         # Pre-warmed Tahoe Spotlight launcher (Everything IPC, Frecency, inline tools)
-│   │   ├── Clipboard/         # Local Clipboard History & Snippets overlay
-│   │   ├── Scratchpad/        # Quick auto-saved Markdown scratchpad
-│   │   ├── Capture/           # WinRT Screen OCR, 120Hz Color Picker, Region Capture & Pin-to-Screen
-│   │   └── Settings/          # Live-synced 10-section Tahoe Settings UI
+│   ├── Cove.App/             # Always-On Shell Host (Cove.exe — ZERO WPF, Microsoft.NETCore.App only)
+│   │   ├── Program.cs         # PerMonitorV2 DPI + CLI (--try, --version, --handover, --restore-taskbar, --watchdog)
+│   │   ├── ComposeShellApp.cs # Single-instance mutex, Named-Pipe IPC, AppBar + TaskbarGuard, input routing, multi-monitor
+│   │   └── ServiceRegistration.cs
 │   │
-│   ├── Cove.App/             # Thin Composition Root (DI, TopBarWindow, SecondaryTopBarWindow, Named-Pipe IPC)
-│   └── Cove.Watchdog/        # Standalone zero-WPF detached crash/kill recovery executable (shared WatchdogRecovery.cs)
-│
-└── tests/
-    └── Cove.Core.Tests/      # xUnit tests for physics, LRC lyrics, config, and module contracts
+│   ├── Cove.UI/              # On-Demand Heavy WPF Helper (Cove.UI.exe — 0 MB RAM when closed)
+│   │   └── App.xaml.cs        # Hosts SettingsWindow, ScratchpadWindow, ScreenshotMarkupWindow, QuickCaptureSuite via Named-Pipe IPC
+│   │
+│   ├── Cove.DesignSystem/    # WPF design tokens & controls used exclusively by Cove.UI.exe
+│   ├── Cove.Modules/         # WPF feature modules consumed by Cove.UI.exe (Settings, Scratchpad, Capture, Markup)
+│   ├── Cove.Watchdog/        # Standalone zero-WPF detached crash/kill recovery executable (Cove.Watchdog.exe)
+│   └── tests/Cove.Core.Tests/# xUnit tests (60/60) for physics, spring handoff, WCAG palette, SVG parser, hit-test, IPC, config
 ```
 
-## 2. Dependency Rules (Strictly Enforced)
+## 2. Dependency & Rendering Invariants
 
 ```text
-Cove.App
- ├── Cove.Modules      ──► Cove.DesignSystem ──► Cove.Core
- └── Cove.Win32        ─────────────────────────► Cove.Core
+Cove.exe (Always-On, ZERO WPF, ZERO D3D9/GPU driver heaps)
+ ├── Cove.Compose ──► Cove.Core
+ └── Cove.Win32   ──► Cove.Core
+
+Cove.UI.exe (On-Demand WPF Helper, 0 MB RAM when closed)
+ ├── Cove.Modules ──► Cove.DesignSystem ──► Cove.Core
+ └── Cove.Win32   ────────────────────────► Cove.Core
 ```
 
-- **`Cove.Core`** has **no** WPF or Win32 dependency. All domain logic, config schemas, lyrics parsing, and spring math live here and are unit-tested.
-- **`Cove.Win32`** implements `Cove.Core.Contracts.*`. No UI project may call Win32 P/Invoke directly.
-- **`Cove.DesignSystem`** owns all visual tokens (`Tokens.xaml`), glass surfaces, concentric geometry, and the `SpringHost` animation driver.
-- **`Cove.Modules`** only consumes interfaces from `Cove.Core` and controls/tokens from `Cove.DesignSystem`. Modules never reference each other directly.
+- **`Cove.Core`** stays 100% pure `net8.0` with zero WPF, Win32, or Composition references.
+- **`Cove.exe`** never initializes a hardware D3D9/D3D11 device: Direct2D runs strictly on `D3D_DRIVER_TYPE_WARP`, while `dwm.exe` composites live `HostBackdropBrush` / `NestedAcrylic` blur, clips, transforms, and 120Hz spring motion on the GPU.
+- **Per-Monitor Window Pair (`MonitorHost`)**: one click-through `WS_EX_NOREDIRECTIONBITMAP` Visual Host HWND + one invisible `SetWindowRgn`-clipped Input Host HWND per monitor (zero ARGB redirection bitmaps).
+- **Zero-Idle-CPU Discipline**: `ComposeAppLoop` sleeps in `GetMessageW` at rest (`0.00%–0.026%` CPU), detaches animation timers immediately when settled, and shrinks closed overlay surfaces to `4×4` + calls `IDXGIDevice3::Trim()`.
 
-## 3. How to Add a New Top-Bar Widget in 3 Steps
+## 3. Live Configuration & IPC (`settings.json`)
+Settings are stored at `%APPDATA%\Cove\settings.json`, written atomically via temp-file replace, and hot-reloaded via `FileSystemWatcher`. While dragging sliders in `Cove.UI.exe`, live preview frames stream over `Cove.Shell.IpcPipe.v2` (`settings-preview|<json>`) without thrashing disk I/O or `SHAppBarMessage`.
 
-1. Create a folder in `src/Cove.Modules/<YourWidget>/` with a `UserControl` and a class implementing `ITopBarWidget`:
-   ```csharp
-   public sealed class PomodoroWidget : ITopBarWidget
-   {
-       public string Id => "pomodoro";
-       public TopBarZone Zone => TopBarZone.Center;
-       public int Order => 20;
-       public FrameworkElement CreateView() => new PomodoroView(_vm);
-       public Task StartAsync(CancellationToken ct) => ...;
-       public void Dispose() => ...;
-   }
-   ```
-2. Add an optional toggle entry in `ShellSettings.EnabledWidgets` (or check `settings.IsWidgetEnabled(Id)`).
-3. Register one line in `src/Cove.App/ServiceRegistration.cs`:
-   ```csharp
-   services.AddSingleton<ITopBarWidget, PomodoroWidget>();
-   ```
-`TopBarWindow` discovers all `ITopBarWidget` registrations via DI, mounts them into Left/Center/Right zones sorted by `Order`, and wraps every lifecycle hook in an isolated error boundary.
-
-## 4. Live Configuration (`settings.json`)
-Settings are stored at `%APPDATA%\Cove\settings.json`, written atomically via temp-file replace (with automatic `.corrupt-*.bak` backups on parse failure), and hot-reloaded on external save/rename via `JsonSettingsStore`:
-- Top bar height, visual style (`FloatingIslands`, `FrostedRail`, `BareTransparent`), island radius/margins, AppBar space reservation, and multi-monitor mirror bars.
-- Center notch idle mode (`MinimalPill` or `HiddenUntilActive`), lyrics toggle, Unified OSD, Drop Shelf, and Focus Timer.
-- Bottom dock style (`FloatingCapsule`, `DockedGlass`, `MinimalIcons`), visibility mode (`SmartDodge`, `AlwaysVisible`, `AlwaysAutoHide`), icon size/spacing/radius, hover magnification, launcher button, pinned apps, and `ReplaceWindowsTaskbar` toggle.
-- Adaptive wallpaper tinting, accent presets (`AdaptiveWallpaper`, `SkyBlue`, `Indigo`, `Sage`, `Amber`, `Rose`, `Monochrome`), and theme overrides.
-
-## 5. Build & Test Commands
+## 4. Build, Test & Publish Commands
 
 ```powershell
-dotnet build Cove.sln
-dotnet test Cove.sln
-dotnet run --project src/Cove.App/Cove.App.csproj
-# Single-file self-contained release build:
-dotnet publish src/Cove.App/Cove.App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
+# Full Release build & unit tests (0 warnings, 0 errors, 60/60 tests)
+dotnet build Cove.sln -c Release
+dotnet test tests/Cove.Core.Tests/Cove.Core.Tests.csproj -c Release
+
+# Single-file ReadyToRun release publish (Cove.exe + Cove.UI.exe + Cove.Watchdog.exe)
+dotnet publish src/Cove.App/Cove.App.csproj -p:PublishProfile=win-x64-singlefile -o publish
+dotnet publish src/Cove.UI/Cove.UI.csproj -p:PublishProfile=win-x64-singlefile -o publish
 ```

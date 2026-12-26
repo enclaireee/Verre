@@ -105,6 +105,42 @@ public sealed class SystemTrayHostService : ISystemTrayHostService
             IconsChanged?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>
+    /// Temporarily yields Z-order below Explorer's real Shell_TrayWnd while SHAppBarMessage runs,
+    /// because shell32's SHAppBarMessage allocates shared memory in the PID of whichever Shell_TrayWnd
+    /// FindWindow finds first.
+    /// </summary>
+    public void RunWithExplorerTrayOnTop(Action action)
+    {
+        nint proxy = _proxyHwnd;
+        if (proxy == 0)
+        {
+            action();
+            return;
+        }
+
+        Win32Interop.SetWindowPos(
+            proxy,
+            new nint(1), // HWND_BOTTOM
+            0, 0, 0, 0,
+            Win32Interop.SWP_NOMOVE | Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOACTIVATE);
+        try
+        {
+            action();
+        }
+        finally
+        {
+            if (!_disposed && _proxyHwnd == proxy)
+            {
+                Win32Interop.SetWindowPos(
+                    proxy,
+                    0, // HWND_TOP
+                    0, 0, 0, 0,
+                    Win32Interop.SWP_NOMOVE | Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOACTIVATE);
+            }
+        }
+    }
+
     public void SendClick(HostedTrayIcon icon, bool rightClick, bool doubleClick, int screenPxX, int screenPxY)
     {
         if (icon.OwnerHwnd == 0 || !Win32Interop.IsWindow(icon.OwnerHwnd) || icon.CallbackMessage == 0)

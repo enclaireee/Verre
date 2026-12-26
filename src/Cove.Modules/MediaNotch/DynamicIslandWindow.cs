@@ -3768,17 +3768,10 @@ public sealed class DynamicIslandWindow : Window
         if (_markupWindow is { IsVisible: true })
             _markupWindow.Close();
 
-        var win = new ScreenshotMarkupWindow(item.ImagePath, _clipboard, _osd, exportedPath =>
-        {
-            if (!File.Exists(exportedPath)) return;
-            _activeScreenshotDragPath = exportedPath;
-            _screenshotThumb.Source = LoadThumbBitmap(exportedPath, 96);
-        });
-        win.Closed += (_, _) => { if (ReferenceEquals(_markupWindow, win)) _markupWindow = null; };
-        _markupWindow = win;
+        string path = item.ImagePath;
         SetActiveScreenshot(null);
-        win.Show();
-        win.Activate();
+        // Delegate to on-demand Cove.UI.exe helper so Cove.exe stays zero-WPF
+        _actions.OpenScreenshotMarkup(path);
     }
 
     private static string? PrepareFriendlyScreenshotDragFile(ScreenshotLandingItem item)

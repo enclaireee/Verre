@@ -27,6 +27,7 @@ public sealed class CaptureSuiteCoordinator : IDisposable
     private readonly IClipboardHistoryService _clipboard;
     private readonly ISettingsStore _settingsStore;
     private readonly IOsdBus _osd;
+    private readonly IScreenshotLandingBus? _screenshotBus;
     private readonly List<PinnedClipWindow> _pinnedWindows = new();
     private Window? _activeOverlay;
 
@@ -35,13 +36,15 @@ public sealed class CaptureSuiteCoordinator : IDisposable
         IWindowEffectsService effects,
         IClipboardHistoryService clipboard,
         ISettingsStore settingsStore,
-        IOsdBus osd)
+        IOsdBus osd,
+        IScreenshotLandingBus? screenshotBus = null)
     {
         _capture = capture;
         _effects = effects;
         _clipboard = clipboard;
         _settingsStore = settingsStore;
         _osd = osd;
+        _screenshotBus = screenshotBus;
     }
 
     public void StartOcrCapture() => LaunchOverlay(ocrOnly: true, colorPicker: false);
@@ -80,7 +83,8 @@ public sealed class CaptureSuiteCoordinator : IDisposable
 
             var regionWin = new RegionCaptureOverlayWindow(
                 mon, frame, ocrOnly, _capture, _clipboard, _settingsStore, _osd,
-                pinnedPng => SpawnPinnedClip(pinnedPng));
+                pinnedPng => SpawnPinnedClip(pinnedPng),
+                _screenshotBus);
             regionWin.Closed += (_, _) => _activeOverlay = null;
             _activeOverlay = regionWin;
             regionWin.Show();
@@ -139,6 +143,7 @@ internal sealed class RegionCaptureOverlayWindow : Window
     private readonly ISettingsStore _settingsStore;
     private readonly IOsdBus _osd;
     private readonly Action<byte[]> _pinClip;
+    private readonly IScreenshotLandingBus? _screenshotBus;
 
     private CapturedFrame? _monitorFrame;
     private Image? _bgImage;
@@ -185,7 +190,8 @@ internal sealed class RegionCaptureOverlayWindow : Window
         IClipboardHistoryService clipboard,
         ISettingsStore settingsStore,
         IOsdBus osd,
-        Action<byte[]> pinClip)
+        Action<byte[]> pinClip,
+        IScreenshotLandingBus? screenshotBus = null)
     {
         _monitor = monitor;
         _monitorFrame = monitorFrame;
@@ -195,6 +201,7 @@ internal sealed class RegionCaptureOverlayWindow : Window
         _settingsStore = settingsStore;
         _osd = osd;
         _pinClip = pinClip;
+        _screenshotBus = screenshotBus;
 
         double scale = Math.Max(0.5, monitor.DpiScale);
         WindowStyle = WindowStyle.None;
@@ -482,6 +489,13 @@ internal sealed class RegionCaptureOverlayWindow : Window
         string path = _capture.SavePngToDisk(png, _settingsStore.Current.Capture.SaveDirectory);
         _clipboard.CopyText(path);
         _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE74E", $"Saved {System.IO.Path.GetFileName(path)}", DurationMs: 1500));
+        _screenshotBus?.Publish(new ScreenshotLandingItem(
+            Guid.NewGuid().ToString("N"),
+            path,
+            (int)Math.Round(_selectionDip.Width * Math.Max(0.5, _monitor.DpiScale)),
+            (int)Math.Round(_selectionDip.Height * Math.Max(0.5, _monitor.DpiScale)),
+            "Cove Capture",
+            DateTimeOffset.UtcNow));
     }
 
     private void OcrAction(byte[] png)

@@ -10,6 +10,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using Cove.Core.Compose;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
 using Cove.Core.Physics;
@@ -42,7 +43,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
     private readonly IAppUpdateService _updateService;
     private readonly IShellActions _shellActions;
     private readonly IBitmapIconCache _iconCache;
-    private readonly IReadOnlyList<ITopBarWidget> _widgets;
+    private readonly IReadOnlyList<WidgetDescriptor> _widgets;
 
     private readonly SpringHost _springHost = new();
     private readonly DampedSpring _openSpring = new(0, SpringConfig.SpotlightOpen);
@@ -72,6 +73,27 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         IShellActions shellActions,
         IBitmapIconCache iconCache,
         IEnumerable<ITopBarWidget> widgets)
+        : this(
+            settingsStore,
+            taskbarGuard,
+            workspaceService,
+            startupService,
+            updateService,
+            shellActions,
+            iconCache,
+            widgets.Select(w => new WidgetDescriptor(w.Id, w.DisplayName, w.Zone, w.Order)))
+    {
+    }
+
+    public SettingsWindow(
+        ISettingsStore settingsStore,
+        ITaskbarGuard taskbarGuard,
+        IWorkspaceService workspaceService,
+        IStartupService startupService,
+        IAppUpdateService updateService,
+        IShellActions shellActions,
+        IBitmapIconCache iconCache,
+        IEnumerable<WidgetDescriptor>? widgetDescriptors = null)
     {
         _settingsStore = settingsStore;
         _taskbarGuard = taskbarGuard;
@@ -80,7 +102,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         _updateService = updateService;
         _shellActions = shellActions;
         _iconCache = iconCache;
-        _widgets = widgets.OrderBy(w => w.Zone).ThenBy(w => w.Order).ToList();
+        _widgets = (widgetDescriptors ?? ShellWidgetCatalog.BuiltIn).OrderBy(w => w.Zone).ThenBy(w => w.Order).ToList();
 
         _sliderPreviewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _sliderPreviewTimer.Tick += (_, _) => FlushSliderPreview();
@@ -373,6 +395,13 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         CoveIcons.SetBrushKey(item.Icon, active ? "AccentBrush" : "TextSecondaryBrush");
         item.Label.SetResourceReference(TextBlock.ForegroundProperty, active ? "TextPrimaryBrush" : "TextSecondaryBrush");
         item.Label.FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
+    }
+
+    public void SelectSectionById(string? sectionId)
+    {
+        if (string.IsNullOrWhiteSpace(sectionId)) return;
+        if (_navItems.ContainsKey(sectionId))
+            SelectSection(sectionId, animate: false, resetScroll: true);
     }
 
     private void SelectSection(string sectionId, bool animate = true, bool resetScroll = true)

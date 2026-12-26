@@ -419,6 +419,8 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         });
     }
 
+    public bool CloseOnDismiss { get; set; }
+
     private void FinishHide()
     {
         _hideFailsafeTimer.Stop();
@@ -427,6 +429,12 @@ public sealed class ScratchpadWindow : AcrylicGlassWindow, IDisposable
         Opacity = 0;
         _isShown = false;
         _isWindowActive = false;
+        if (CloseOnDismiss)
+        {
+            FlushDirtySync();
+            try { Close(); } catch { }
+            return;
+        }
         if (IsVisible)
             Hide();
     }

@@ -146,6 +146,7 @@ public interface IShellActions
     void StartOcrCapture();
     void StartColorPicker();
     void StartRegionCapture();
+    void OpenScreenshotMarkup(string imagePath) { }
     void OpenSettings();
     void RequestRestart();
     void RequestQuit();

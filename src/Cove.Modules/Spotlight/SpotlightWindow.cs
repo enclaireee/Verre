@@ -11,6 +11,7 @@ using System.Windows.Threading;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
 using Cove.Core.Physics;
+using Cove.Core.Spotlight;
 using Cove.DesignSystem.Controls;
 using Cove.DesignSystem.Motion;
 

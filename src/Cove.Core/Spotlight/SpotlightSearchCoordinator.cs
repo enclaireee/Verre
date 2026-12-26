@@ -6,7 +6,7 @@ using Cove.Core.Config;
 using Cove.Core.Contracts;
 using Cove.Core.Spotlight;
 
-namespace Cove.Modules.Spotlight;
+namespace Cove.Core.Spotlight;
 
 /// <summary>
 /// Aggregates all Cove Spotlight providers with two-phase instant + async Everything IPC search:
@@ -1417,3 +1417,4 @@ public sealed class SpotlightSearchCoordinator
         return $"{(int)diff.TotalDays}d ago";
     }
 }
+
