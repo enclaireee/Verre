@@ -6,6 +6,7 @@ using Cove.Core.Dock;
 using Cove.Core.Focus;
 using Cove.Core.Lyrics;
 using Cove.Core.Physics;
+using Cove.Core.Shell;
 using Cove.Core.Spotlight;
 using Cove.Core.Workspaces;
 using Xunit;
@@ -916,5 +917,55 @@ public sealed class Part3OptimizationTests
             Assert.True(idx > prev, $"Expected strictly ascending matched indices, saw {idx} after {prev}");
             prev = idx;
         }
+    }
+}
+
+public sealed class WorkAreaRecoveryGuardTests
+{
+    [Fact]
+    public void TryConsume_AllowsNormalBursts_BlocksStormAndRecoversAfterCooldown()
+    {
+        var guard = new WorkAreaRecoveryGuard(maxReappliesPerWindow: 3, windowMs: 1000, cooldownMs: 500);
+
+        Assert.True(guard.TryConsume(100));
+        Assert.True(guard.TryConsume(200));
+        Assert.True(guard.TryConsume(300));
+
+        // 4th attempt inside the 1000ms window trips the burst guard and enters 500ms cooldown
+        Assert.False(guard.TryConsume(400));
+        Assert.False(guard.TryConsume(899));
+
+        // After cooldown expires (400 + 500 = 900), normal re-applies resume cleanly
+        Assert.True(guard.TryConsume(900));
+    }
+
+    [Fact]
+    public void TryConsume_SlidesWindowAndResetClearsCooldown()
+    {
+        var guard = new WorkAreaRecoveryGuard(maxReappliesPerWindow: 2, windowMs: 500, cooldownMs: 1000);
+
+        Assert.True(guard.TryConsume(0));
+        Assert.True(guard.TryConsume(100));
+        // Sliding past the 500ms window frees prior ticks without tripping cooldown
+        Assert.True(guard.TryConsume(601));
+
+        // Trip cooldown then verify explicit Reset (e.g. on fresh wake) immediately clears it
+        Assert.True(guard.TryConsume(650));
+        Assert.False(guard.TryConsume(700));
+        guard.Reset();
+        Assert.True(guard.TryConsume(701));
+    }
+
+    [Fact]
+    public void PostWakeCheckpoints_AreStrictlyIncreasingAndBounded()
+    {
+        Assert.NotEmpty(WorkAreaRecoveryGuard.PostWakeCheckpointsMs);
+        int prev = 0;
+        foreach (int ms in WorkAreaRecoveryGuard.PostWakeCheckpointsMs)
+        {
+            Assert.True(ms > prev, $"Expected strictly increasing checkpoint, saw {ms} after {prev}");
+            prev = ms;
+        }
+        Assert.True(prev <= 5000);
     }
 }

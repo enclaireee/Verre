@@ -37,7 +37,20 @@ public static class Win32Interop
 
     public const uint WM_CLOSE = 0x0010;
     public const uint WM_SETTINGCHANGE = 0x001A;
+    public const uint WM_DISPLAYCHANGE = 0x007E;
+    public const uint WM_POWERBROADCAST = 0x0218;
     public const uint WM_HOTKEY = 0x0312;
+
+    public const int PBT_APMRESUMESUSPEND = 0x0007;
+    public const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+    public const int PBT_POWERSETTINGCHANGE = 0x8013;
+    public const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
+
+    /// <summary>
+    /// Console display state power setting GUID (0 = Off, 1 = On, 2 = Dimmed).
+    /// Reliably fires on Modern Standby (S0ix) screen-on and laptop lid-open wakes.
+    /// </summary>
+    public static readonly Guid GUID_CONSOLE_DISPLAY_STATE = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
 
     public const uint MOD_ALT = 0x0001;
     public const uint MOD_CONTROL = 0x0002;
@@ -314,6 +327,12 @@ public static class Win32Interop
 
     [DllImport("powrprof.dll", SetLastError = true)]
     public static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern nint RegisterPowerSettingNotification(nint hRecipient, ref Guid PowerSettingGuid, uint Flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnregisterPowerSettingNotification(nint Handle);
 
     // SendInput for reliable Windows 11 Virtual Desktop shortcut switching (Win+Ctrl+Left/Right)
     public const uint INPUT_KEYBOARD = 1;
@@ -740,6 +759,32 @@ public static class Win32Interop
         {
             if (attachedTarget) AttachThreadInput(currentThread, targetThread, false);
             if (attachedFg) AttachThreadInput(currentThread, fgThread, false);
+        }
+    }
+
+    /// <summary>
+    /// Reads the GUID and 32-bit DWORD payload from a WM_POWERBROADCAST PBT_POWERSETTINGCHANGE lParam.
+    /// </summary>
+    public static bool TryReadPowerSettingDword(nint lParam, out Guid settingGuid, out int value)
+    {
+        settingGuid = Guid.Empty;
+        value = 0;
+        if (lParam == 0)
+            return false;
+
+        try
+        {
+            settingGuid = Marshal.PtrToStructure<Guid>(lParam);
+            int dataLength = Marshal.ReadInt32(lParam, 16);
+            if (dataLength < sizeof(int))
+                return false;
+
+            value = Marshal.ReadInt32(lParam, 20);
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

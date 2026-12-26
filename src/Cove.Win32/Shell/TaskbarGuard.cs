@@ -158,9 +158,11 @@ public sealed class TaskbarGuard : ITaskbarGuard
     {
         lock (_sync)
         {
+            // Flip _hidden BEFORE broadcasting SPI_SETWORKAREA so TopBarWindow's
+            // WM_SETTINGCHANGE listener never mistakes our own restore for an Explorer reset.
+            _hidden = false;
             SetAllTaskbarsVisible(true);
             RestorePrimaryWorkAreaBottom();
-            _hidden = false;
             _logger.Info(nameof(TaskbarGuard), "Native Windows taskbar and work area restored.");
         }
     }
@@ -173,12 +175,13 @@ public sealed class TaskbarGuard : ITaskbarGuard
             HideNativeTaskbar();
     }
 
-    public void ReapplyWorkAreaIfHidden()
+    public void ReapplyWorkAreaIfHidden(bool refreshClippedMaximized = false)
     {
         lock (_sync)
         {
             if (_disposed || !_hidden) return;
-            ExpandPrimaryWorkAreaToMonitorBottom();
+            EnsureAllTaskbarsHidden();
+            ExpandPrimaryWorkAreaToMonitorBottom(refreshClippedMaximized);
         }
     }
 
@@ -212,6 +215,23 @@ public sealed class TaskbarGuard : ITaskbarGuard
         }
     }
 
+    private static void EnsureAllTaskbarsHidden()
+    {
+        nint primary = Win32Interop.FindWindow("Shell_TrayWnd", null);
+        if (primary != 0 && Win32Interop.IsWindowVisible(primary))
+            Win32Interop.ShowWindow(primary, Win32Interop.SW_HIDE);
+
+        nint secondary = 0;
+        while (true)
+        {
+            secondary = Win32Interop.FindWindowEx(0, secondary, "Shell_SecondaryTrayWnd", null);
+            if (secondary == 0)
+                break;
+            if (Win32Interop.IsWindowVisible(secondary))
+                Win32Interop.ShowWindow(secondary, Win32Interop.SW_HIDE);
+        }
+    }
+
     private static bool TryGetWorkArea(out Win32Interop.RECT rect)
     {
         rect = default;
@@ -233,7 +253,7 @@ public sealed class TaskbarGuard : ITaskbarGuard
         return rect;
     }
 
-    private void ExpandPrimaryWorkAreaToMonitorBottom()
+    private void ExpandPrimaryWorkAreaToMonitorBottom(bool refreshClippedMaximized = false)
     {
         nint monitor = Win32Interop.MonitorFromWindow(0, Win32Interop.MONITOR_DEFAULTTOPRIMARY);
         var info = new Win32Interop.MONITORINFO { cbSize = Marshal.SizeOf<Win32Interop.MONITORINFO>() };
@@ -259,6 +279,20 @@ public sealed class TaskbarGuard : ITaskbarGuard
 
             if (ok && after.Bottom > oldBottom)
                 RefreshMaximizedWindowsToWorkArea(monitor, oldBottom, after);
+        }
+        else if (refreshClippedMaximized)
+        {
+            // During post-wake settle, a slow maximized window (e.g., Chromium/Electron) may have
+            // finished shrinking to Shell_TrayWnd.Top after work.Bottom was already re-expanded.
+            nint primary = Win32Interop.FindWindow("Shell_TrayWnd", null);
+            if (primary != 0 &&
+                Win32Interop.GetWindowRect(primary, out var trayRect) &&
+                trayRect.Height > 0 &&
+                trayRect.Top > info.rcMonitor.Top &&
+                trayRect.Top < work.Bottom)
+            {
+                RefreshMaximizedWindowsToWorkArea(monitor, trayRect.Top, work);
+            }
         }
     }
 
@@ -377,12 +411,13 @@ public sealed class TaskbarGuard : ITaskbarGuard
         {
             if (_disposed) return;
             _disposed = true;
-            if (_hidden && _settingsStore.Current.Dock.RestoreTaskbarOnExitOrKill)
+            bool wasHidden = _hidden;
+            _hidden = false;
+            if (wasHidden && _settingsStore.Current.Dock.RestoreTaskbarOnExitOrKill)
             {
                 SetAllTaskbarsVisible(true);
                 RestorePrimaryWorkAreaBottom();
             }
-            _hidden = false;
         }
         AppDomain.CurrentDomain.ProcessExit -= OnEmergencyExit;
         AppDomain.CurrentDomain.UnhandledException -= OnEmergencyExit;

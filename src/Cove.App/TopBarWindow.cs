@@ -3,8 +3,10 @@ using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
+using System.Windows.Threading;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
+using Cove.Core.Shell;
 using Cove.DesignSystem.Controls;
 using Cove.Win32.Native;
 using Cove.Win32.Shell;
@@ -74,13 +76,17 @@ public sealed class TopBarWindow : Window
     private readonly Dictionary<string, Border> _mountedSlots = new(StringComparer.OrdinalIgnoreCase);
 
     private HwndSource? _hwndSource;
+    private nint _displayPowerNotifyHandle;
+    private int _lastConsoleDisplayState = -1;
     private uint _taskbarCreatedMsg;
     private bool _isFullscreenHidden;
     private bool _widgetsMounted;
     private bool _isClosed;
-    private long _lastAppBarReapplyTick;
     private int _layoutScheduled;
     private int _pendingForceAppBar;
+    private DispatcherTimer? _workAreaDebounceTimer;
+    private CancellationTokenSource? _wakeSettleCts;
+    private readonly WorkAreaRecoveryGuard _workAreaRecoveryGuard = new();
 
     // Cached OS state so dragging visual sliders never thrashes SHAppBarMessage / SPI_SETWORKAREA
     private int _lastAppBarHeightPx = -1;
@@ -275,6 +281,13 @@ public sealed class TopBarWindow : Window
             Win32Interop.MOD_CONTROL | Win32Interop.MOD_ALT | Win32Interop.MOD_SHIFT | Win32Interop.MOD_NOREPEAT,
             (uint)'T');
 
+        // Listen for Modern Standby (S0ix) display off -> on transitions (lid open / wake)
+        var displayStateGuid = Win32Interop.GUID_CONSOLE_DISPLAY_STATE;
+        _displayPowerNotifyHandle = Win32Interop.RegisterPowerSettingNotification(
+            hwnd,
+            ref displayStateGuid,
+            Win32Interop.DEVICE_NOTIFY_WINDOW_HANDLE);
+
         ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: true);
     }
 
@@ -297,22 +310,145 @@ public sealed class TopBarWindow : Window
                 if (_isClosed) return;
                 _taskbarGuard.ResyncAfterExplorerRestart();
                 ApplyLayoutAndStyle(_settingsStore.Current, forceAppBarUpdate: true);
+                StartPostWakeSettleSweep();
             });
             handled = true;
         }
         else if (_appBar.CallbackMessageId != 0 &&
                  msg == (int)_appBar.CallbackMessageId &&
-                 wParam.ToInt32() == 1 && // ABN_POSCHANGED
-                 !_isFullscreenHidden)
+                 wParam.ToInt32() == 1) // ABN_POSCHANGED
         {
-            long now = Environment.TickCount64;
-            if (now - _lastAppBarReapplyTick > 500)
+            if (!_isFullscreenHidden && _taskbarGuard.IsNativeTaskbarHidden)
+                ScheduleDebouncedWorkAreaReapply();
+        }
+        else if (msg == (int)Win32Interop.WM_SETTINGCHANGE &&
+                 wParam == (nint)Win32Interop.SPI_SETWORKAREA)
+        {
+            // Cove's own SPI_SETWORKAREA omits SPIF_SENDCHANGE, so any broadcast here came
+            // from Explorer or another AppBar resetting the work area (e.g. after sleep/wake).
+            if (!_isFullscreenHidden && _taskbarGuard.IsNativeTaskbarHidden)
+                ScheduleDebouncedWorkAreaReapply();
+        }
+        else if (msg == (int)Win32Interop.WM_DISPLAYCHANGE)
+        {
+            NotifySystemWakeOrDisplayChange("WM_DISPLAYCHANGE");
+        }
+        else if (msg == (int)Win32Interop.WM_POWERBROADCAST)
+        {
+            int powerEvent = wParam.ToInt32();
+            if (powerEvent == Win32Interop.PBT_APMRESUMEAUTOMATIC ||
+                powerEvent == Win32Interop.PBT_APMRESUMESUSPEND)
             {
-                _lastAppBarReapplyTick = now;
-                Dispatcher.BeginInvoke(() => _taskbarGuard.ReapplyWorkAreaIfHidden());
+                NotifySystemWakeOrDisplayChange("WM_POWERBROADCAST");
+            }
+            else if (powerEvent == Win32Interop.PBT_POWERSETTINGCHANGE &&
+                     Win32Interop.TryReadPowerSettingDword(lParam, out var guid, out int displayState) &&
+                     guid == Win32Interop.GUID_CONSOLE_DISPLAY_STATE)
+            {
+                int priorState = _lastConsoleDisplayState;
+                _lastConsoleDisplayState = displayState;
+                // Trigger wake recovery only when returning to Display On (1) from Off (0) or Dimmed (2),
+                // ignoring the initial state broadcast emitted upon RegisterPowerSettingNotification.
+                if (displayState == 1 && priorState is 0 or 2)
+                    NotifySystemWakeOrDisplayChange("DisplayOn");
             }
         }
         return 0;
+    }
+
+    private void ScheduleDebouncedWorkAreaReapply()
+    {
+        if (_isClosed || _isFullscreenHidden || !_taskbarGuard.IsNativeTaskbarHidden)
+            return;
+
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(ScheduleDebouncedWorkAreaReapply);
+            return;
+        }
+
+        if (_workAreaDebounceTimer is null)
+        {
+            _workAreaDebounceTimer = new DispatcherTimer(DispatcherPriority.Normal, Dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(WorkAreaRecoveryGuard.DefaultDebounceMs)
+            };
+            _workAreaDebounceTimer.Tick += OnWorkAreaDebounceTick;
+        }
+
+        // Trailing debounce: wait until Explorer's burst settles, then re-expand once.
+        _workAreaDebounceTimer.Stop();
+        _workAreaDebounceTimer.Start();
+    }
+
+    private void OnWorkAreaDebounceTick(object? sender, EventArgs e)
+    {
+        _workAreaDebounceTimer?.Stop();
+        if (_isClosed || _isFullscreenHidden || !_taskbarGuard.IsNativeTaskbarHidden)
+            return;
+
+        if (!_workAreaRecoveryGuard.TryConsume(Environment.TickCount64))
+        {
+            _logger.Warn(nameof(TopBarWindow), "Work-area reapply burst guard active; skipping rapid repeat.");
+            return;
+        }
+
+        _taskbarGuard.ReapplyWorkAreaIfHidden(refreshClippedMaximized: true);
+    }
+
+    public void NotifySystemWakeOrDisplayChange(string reason)
+    {
+        if (_isClosed) return;
+
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(() => NotifySystemWakeOrDisplayChange(reason));
+            return;
+        }
+
+        _logger.Info(nameof(TopBarWindow), $"System wake/display sync triggered ({reason}).");
+        _workAreaRecoveryGuard.Reset();
+        ScheduleLayout(forceAppBarUpdate: true);
+        StartPostWakeSettleSweep();
+    }
+
+    private void StartPostWakeSettleSweep()
+    {
+        _wakeSettleCts?.Cancel();
+        _wakeSettleCts?.Dispose();
+
+        if (_isClosed || !_taskbarGuard.IsNativeTaskbarHidden)
+        {
+            _wakeSettleCts = null;
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _wakeSettleCts = cts;
+        _ = RunPostWakeSettleSweepAsync(cts.Token);
+    }
+
+    private async Task RunPostWakeSettleSweepAsync(CancellationToken ct)
+    {
+        int elapsedMs = 0;
+        foreach (int checkpointMs in WorkAreaRecoveryGuard.PostWakeCheckpointsMs)
+        {
+            int delayMs = Math.Max(0, checkpointMs - elapsedMs);
+            elapsedMs = checkpointMs;
+            try
+            {
+                await Task.Delay(delayMs, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (ct.IsCancellationRequested || _isClosed || _isFullscreenHidden || !_taskbarGuard.IsNativeTaskbarHidden)
+                return;
+
+            _taskbarGuard.ReapplyWorkAreaIfHidden(refreshClippedMaximized: true);
+        }
     }
 
     public async Task MountAndStartWidgetsAsync(CancellationToken ct)
@@ -584,8 +720,23 @@ public sealed class TopBarWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _isClosed = true;
+        if (_workAreaDebounceTimer is not null)
+        {
+            _workAreaDebounceTimer.Stop();
+            _workAreaDebounceTimer.Tick -= OnWorkAreaDebounceTick;
+            _workAreaDebounceTimer = null;
+        }
+        _wakeSettleCts?.Cancel();
+        _wakeSettleCts?.Dispose();
+        _wakeSettleCts = null;
+
         _settingsStore.SettingsChanged -= OnSettingsChanged;
         AdaptiveThemeManager.ThemeApplied -= OnThemeApplied;
+        if (_displayPowerNotifyHandle != 0)
+        {
+            Win32Interop.UnregisterPowerSettingNotification(_displayPowerNotifyHandle);
+            _displayPowerNotifyHandle = 0;
+        }
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != 0)
             Win32Interop.UnregisterHotKey(hwnd, HotkeyToggleTaskbarId);

@@ -48,6 +48,7 @@ public partial class App : Application
     private UserPreferenceChangedEventHandler? _userPrefChangedHandler;
     private EventHandler? _displaySettingsChangedHandler;
     private SessionSwitchEventHandler? _sessionSwitchHandler;
+    private PowerModeChangedEventHandler? _powerModeChangedHandler;
     private EventHandler<ShellSettings>? _settingsChangedHandler;
     private EventHandler<bool>? _fullscreenChangedHandler;
     private EventHandler<bool>? _capsLockChangedHandler;
@@ -177,7 +178,7 @@ public partial class App : Application
 
         _displaySettingsChangedHandler = (_, _) =>
         {
-            _topBar?.ReapplyLayout();
+            _topBar?.NotifySystemWakeOrDisplayChange("DisplaySettingsChanged");
             _dock?.Dispatcher.BeginInvoke(() => _dock.RepositionCentered());
             Dispatcher.BeginInvoke(() => ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService, force: true));
         };
@@ -189,13 +190,26 @@ public partial class App : Application
             {
                 Dispatcher.BeginInvoke(() =>
                 {
-                    _topBar?.ReapplyLayout();
+                    _topBar?.NotifySystemWakeOrDisplayChange("SessionUnlock");
                     _dock?.RepositionCentered();
-                    taskbarGuard.ReapplyWorkAreaIfHidden();
                 });
             }
         };
         SystemEvents.SessionSwitch += _sessionSwitchHandler;
+
+        _powerModeChangedHandler = (_, args) =>
+        {
+            if (args.Mode == PowerModes.Resume)
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _topBar?.NotifySystemWakeOrDisplayChange("PowerModeResume");
+                    _dock?.RepositionCentered();
+                    ReconcileSecondaryTopBars(windowEffects, settingsStore, workspaceService, force: true);
+                });
+            }
+        };
+        SystemEvents.PowerModeChanged += _powerModeChangedHandler;
 
         // 2. Start Cloak Workspaces (with crash recovery), Clipboard Monitor & WinForms-free Win32 Tray
         workspaceService.Start();
@@ -741,6 +755,7 @@ public partial class App : Application
             if (_userPrefChangedHandler is not null) SystemEvents.UserPreferenceChanged -= _userPrefChangedHandler;
             if (_displaySettingsChangedHandler is not null) SystemEvents.DisplaySettingsChanged -= _displaySettingsChangedHandler;
             if (_sessionSwitchHandler is not null) SystemEvents.SessionSwitch -= _sessionSwitchHandler;
+            if (_powerModeChangedHandler is not null) SystemEvents.PowerModeChanged -= _powerModeChangedHandler;
             if (_settingsChangedHandler is not null && _services?.GetService<ISettingsStore>() is { } ss)
                 ss.SettingsChanged -= _settingsChangedHandler;
             if (_fullscreenChangedHandler is not null && _services?.GetService<IFullscreenDetector>() is { } fd)

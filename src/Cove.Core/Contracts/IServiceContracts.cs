@@ -224,7 +224,7 @@ public interface ITaskbarGuard : IDisposable
     void HideNativeTaskbar();
     void RestoreNativeTaskbar();
     void ToggleNativeTaskbar();
-    void ReapplyWorkAreaIfHidden();
+    void ReapplyWorkAreaIfHidden(bool refreshClippedMaximized = false);
     void ResyncAfterExplorerRestart();
 }
 
