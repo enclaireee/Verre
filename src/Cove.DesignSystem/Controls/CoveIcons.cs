@@ -104,6 +104,12 @@ public static class CoveIcons
     public const string Check = "M 5,13 L 9.5,17.5 L 19,7";
     public const string Bolt = "M 13,2 L 4,14 H 11 L 10,22 L 19,10 H 12 Z";
     public const string Zip = "M 6,3 H 18 A 2,2 0 0 1 20,5 V 19 A 2,2 0 0 1 18,21 H 6 A 2,2 0 0 1 4,19 V 5 A 2,2 0 0 1 6,3 Z M 12,3 V 21 M 10,7 H 12 M 12,10 H 14 M 10,13 H 12 M 12,16 H 14";
+    public const string Key = "M 15,7 A 4,4 0 1 0 15,15 A 4,4 0 1 0 15,7 Z M 11.4,12.8 L 3,21 M 6,18 L 8.5,20.5 M 8.5,15.5 L 10.5,17.5";
+    public const string Pen = "M 16.5,3.5 A 2.1,2.1 0 0 1 19.5,6.5 L 8,18 L 3.5,19.5 L 5,15 Z M 14,6 L 17,9";
+    public const string Highlighter = "M 9,11 L 15,5 L 19,9 L 13,15 Z M 9,11 L 6,14 L 5,19 L 10,18 L 13,15 M 4,21 H 12";
+    public const string ArrowDiag = "M 6,18 L 18,6 M 9,6 H 18 V 15";
+    public const string Undo = "M 9,7 L 4,12 L 9,17 M 4,12 H 15 A 5,5 0 0 1 15,22 H 12";
+    public const string TrayOverflow = "M 5,14 L 12,7 L 19,14 M 5,19 H 19";
 
     /// <summary>
     /// Creates a crisp, optically balanced vector icon scaled cleanly into a 24x24 coordinate frame.

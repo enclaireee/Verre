@@ -404,6 +404,57 @@ public sealed class RunningAppsService : IRunningAppsService
         ScheduleImmediateRefresh();
     }
 
+    public void MoveWindowToScreenPoint(nint hwnd, int screenX, int screenY)
+    {
+        if (hwnd == 0 || !Win32Interop.IsWindow(hwnd))
+            return;
+
+        try
+        {
+            // Restore first if minimized or maximized so Windows allows cross-monitor repositioning
+            if (Win32Interop.IsIconic(hwnd) || Win32Interop.IsZoomed(hwnd))
+                Win32Interop.ShowWindow(hwnd, Win32Interop.SW_RESTORE);
+
+            if (!Win32Interop.GetWindowRect(hwnd, out var rect))
+                return;
+
+            int width = Math.Max(320, rect.Width);
+            int height = Math.Max(200, rect.Height);
+
+            var pt = new Win32Interop.POINT { X = screenX, Y = screenY };
+            nint targetMon = Win32Interop.MonitorFromPoint(pt, Win32Interop.MONITOR_DEFAULTTONEAREST);
+            var monInfo = new Win32Interop.MONITORINFO { cbSize = MonitorInfoSize };
+            int x = screenX - (width / 2);
+            int y = screenY - Math.Min(48, height / 4);
+
+            if (targetMon != 0 && Win32Interop.GetMonitorInfo(targetMon, ref monInfo))
+            {
+                var work = monInfo.rcWork;
+                width = Math.Min(width, Math.Max(320, work.Width));
+                height = Math.Min(height, Math.Max(200, work.Height));
+                x = Math.Clamp(x, work.Left, Math.Max(work.Left, work.Right - width));
+                y = Math.Clamp(y, work.Top, Math.Max(work.Top, work.Bottom - height));
+            }
+
+            // Use SWP_ASYNCWINDOWPOS so a hung app can never block the Dock UI thread
+            Win32Interop.SetWindowPos(
+                hwnd,
+                0,
+                x,
+                y,
+                width,
+                height,
+                Win32Interop.SWP_NOZORDER | Win32Interop.SWP_ASYNCWINDOWPOS);
+
+            _workspaces.ActivateWindow(hwnd);
+            ScheduleImmediateRefresh();
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn(nameof(RunningAppsService), $"MoveWindowToScreenPoint failed: {ex.Message}");
+        }
+    }
+
     public bool IsActiveWindowOverlappingBottomZone(
         int dockZoneHeightPx,
         double dockLeftPx = double.NaN,

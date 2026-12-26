@@ -502,6 +502,8 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeToggle(s.ShowBatteryPercent, v => Mutate(c => c.TopBar.ShowBatteryPercent = v))),
             MakeSettingRow("Show Live System Stats Pill", "Display compact CPU/RAM/Network readout in the right menu bar.",
                 MakeToggle(s.ShowLiveTelemetry, v => Mutate(c => c.TopBar.ShowLiveTelemetry = v))),
+            MakeSettingRow("Host System Tray Icons", "Mirror background app tray icons in Control Center and allow pinning icons to the top bar.",
+                MakeToggle(s.EnableSystemTrayHost, v => Mutate(c => c.TopBar.EnableSystemTrayHost = v))),
             MakeSettingRow("Reserve Screen Space (AppBar)", "Maximized windows snap below the top bar instead of hiding beneath it.",
                 MakeToggle(s.ReserveAppBarSpace, v => Mutate(c => c.TopBar.ReserveAppBarSpace = v))),
             MakeSettingRow("Hide on Fullscreen", "Auto-hide Cove during fullscreen games or videos for zero FPS impact.",
@@ -534,6 +536,10 @@ public sealed class SettingsWindow : AcrylicGlassWindow
         AddGroup("Media, Privacy & Unified OSD",
             MakeSettingRow("Live Mic & Camera Privacy Dots", "Shows amber/green indicators whenever an app accesses your microphone or webcam.",
                 MakeToggle(s.ShowPrivacyIndicators, v => Mutate(c => c.Notch.ShowPrivacyIndicators = v))),
+            MakeSettingRow("Offline 2FA / OTP Code Detection", "Locally spot verification codes in Windows notifications and show a 1-click Copy chip in Center Cove.",
+                MakeToggle(s.EnableOtpDetection, v => Mutate(c => c.Notch.EnableOtpDetection = v))),
+            MakeSettingRow("Screenshot Landing & Quick Markup", "Briefly land new screenshots in Center Cove for instant drag-out or quick Draw annotation.",
+                MakeToggle(s.EnableScreenshotLanding, v => Mutate(c => c.Notch.EnableScreenshotLanding = v))),
             MakeSettingRow("Synced Lyrics (LRCLIB)", "Fetch timestamped .lrc lyrics automatically for the active song.",
                 MakeToggle(s.EnableSyncedLyrics, v => Mutate(c => c.Notch.EnableSyncedLyrics = v))),
             MakeSettingRow("Unified Notch OSD", "Morph Volume, Brightness, Workspace switches, and CapsLock inside the notch.",
@@ -566,7 +572,7 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeActionButton("Restore All Windows", () => _workspaceService.RestoreAllWindows())));
 
         AddGroup("Fluid Alt+Tab Switcher",
-            MakeSettingRow("Replace Native Alt+Tab", "Live DWM preview strip (Space toggles all workspaces, W closes, 1–9 moves).",
+            MakeSettingRow("Replace Native Alt+Tab", "Live DWM preview strip (type to filter, 1–9 jump, Del close, Shift+1–9 move workspace).",
                 MakeToggle(at.Enabled, v => Mutate(c => c.AltTab.Enabled = v))),
             MakeSettingRow("Current Workspace Default", "Start Alt+Tab filtered to the active workspace (press Space while holding Alt for all).",
                 MakeToggle(at.CurrentWorkspaceOnlyDefault, v => Mutate(c => c.AltTab.CurrentWorkspaceOnlyDefault = v))),
@@ -741,6 +747,10 @@ public sealed class SettingsWindow : AcrylicGlassWindow
                 MakeToggle(s.ShowRunningIndicators, v => Mutate(c => c.Dock.ShowRunningIndicators = v))),
             MakeSettingRow("Show Gliding Tooltips", "Frosted label pill gliding smoothly above hovered icons.",
                 MakeToggle(s.ShowTooltips, v => Mutate(c => c.Dock.ShowTooltips = v))),
+            MakeSettingRow("Live Window Previews on Hover", "Show live DWM window thumbnails above hovered running Dock apps (drag to move across screens).",
+                MakeToggle(s.ShowHoverWindowPreviews, v => Mutate(c => c.Dock.ShowHoverWindowPreviews = v))),
+            MakeSettingRow("Inline Media Controls on Preview", "Show Play/Pause/Prev/Next controls inside the hover preview of the active media player.",
+                MakeToggle(s.EnableDockMediaControls, v => Mutate(c => c.Dock.EnableDockMediaControls = v))),
             MakeSettingRow("Show Specular Glass Border", "Subtle 1px directional highlight rim around the dock capsule.",
                 MakeToggle(s.ShowBorder, v => Mutate(c => c.Dock.ShowBorder = v))));
 

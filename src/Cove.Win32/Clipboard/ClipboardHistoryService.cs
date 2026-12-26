@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
+using Cove.Core.Notifications;
 using Cove.Win32.Native;
 
 namespace Cove.Win32.Clipboard;
@@ -29,6 +30,7 @@ public sealed class ClipboardHistoryService : IClipboardHistoryService
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
 
     private readonly ISettingsStore _settingsStore;
+    private readonly IScreenshotLandingBus _screenshotBus;
     private readonly IShellLogger _logger;
     private readonly string _dataDir;
     private readonly string _indexFile;
@@ -59,9 +61,10 @@ public sealed class ClipboardHistoryService : IClipboardHistoryService
 
     public event EventHandler? HistoryChanged;
 
-    public ClipboardHistoryService(ISettingsStore settingsStore, IShellLogger logger)
+    public ClipboardHistoryService(ISettingsStore settingsStore, IScreenshotLandingBus screenshotBus, IShellLogger logger)
     {
         _settingsStore = settingsStore;
+        _screenshotBus = screenshotBus;
         _logger = logger;
 
         _dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Cove", "clipboard");
@@ -112,6 +115,30 @@ public sealed class ClipboardHistoryService : IClipboardHistoryService
         if (string.IsNullOrEmpty(text)) return;
         // Win32 OpenClipboard/SetClipboardData is pure user32 (no COM STA thread required)
         SetClipboardUnicodeText(text);
+    }
+
+    public void CopyImageFile(string imagePath)
+    {
+        if (string.IsNullOrWhiteSpace(imagePath) || !File.Exists(imagePath))
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            _suppressNextCapture = true;
+            try
+            {
+                SetClipboardImageFromFile(imagePath);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn(nameof(ClipboardHistoryService), $"CopyImageFile failed: {ex.Message}");
+            }
+            finally
+            {
+                try { await Task.Delay(180).ConfigureAwait(false); } catch { }
+                _suppressNextCapture = false;
+            }
+        });
     }
 
     public void PasteTextDirectly(string text)
@@ -425,7 +452,7 @@ public sealed class ClipboardHistoryService : IClipboardHistoryService
                     if (!File.Exists(imgFile))
                         File.WriteAllBytes(imgFile, pngBytes);
 
-                    AddOrPromoteEntry(new ClipboardEntry(
+                    var entry = new ClipboardEntry(
                         Id: Guid.NewGuid().ToString("N")[..12],
                         Hash: hash,
                         Kind: ClipboardContentKind.Image,
@@ -435,7 +462,20 @@ public sealed class ClipboardHistoryService : IClipboardHistoryService
                         FilePaths: null,
                         SourceApp: src,
                         CapturedAtUtc: DateTimeOffset.UtcNow,
-                        IsPinned: false));
+                        IsPinned: false);
+                    AddOrPromoteEntry(entry);
+
+                    if (_settingsStore.Current.Notch.EnableScreenshotLanding &&
+                        ScreenshotDetector.IsLikelyScreenshot(src, width, height, acceptUnknownSource: true))
+                    {
+                        _screenshotBus.Publish(new ScreenshotLandingItem(
+                            entry.Id,
+                            imgFile,
+                            width,
+                            height,
+                            src,
+                            entry.CapturedAtUtc));
+                    }
                 }
                 catch { }
                 finally

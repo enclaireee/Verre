@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Text;
 using Cove.Core.Clipboard;
 using Cove.Core.Clock;
 using Cove.Core.Config;
@@ -5,6 +7,7 @@ using Cove.Core.Contracts;
 using Cove.Core.Dock;
 using Cove.Core.Focus;
 using Cove.Core.Lyrics;
+using Cove.Core.Notifications;
 using Cove.Core.Physics;
 using Cove.Core.Shell;
 using Cove.Core.Spotlight;
@@ -967,5 +970,179 @@ public sealed class WorkAreaRecoveryGuardTests
             prev = ms;
         }
         Assert.True(prev <= 5000);
+    }
+}
+
+public sealed class Tier1FeaturesTests
+{
+    [Fact]
+    public void AltTabFilterEngine_MatchesAppNameTitleAndExe_PreservingRankAndMruTies()
+    {
+        var windows = new WorkspaceWindowInfo[]
+        {
+            new(1, 101, "Visual Studio Code", "Cove — AltTabSwitcherWindow.cs", @"C:\VSCode\Code.exe", 1, false, false, true, false, false),
+            new(2, 102, "Google Chrome", "fursonek/smooth - GitHub", @"C:\Chrome\chrome.exe", 1, false, false, false, false, false),
+            new(3, 103, "Windows Terminal", "pwsh — Cove", @"C:\WT\WindowsTerminal.exe", 1, false, false, false, false, false),
+            new(4, 104, "Spotify", "Lo-Fi Beats", @"C:\Spotify\Spotify.exe", 2, false, false, false, false, true)
+        };
+
+        // Empty query returns input untouched
+        Assert.Equal(4, AltTabFilterEngine.Filter(windows, "").Count);
+
+        // App name hit ranks first
+        var spot = AltTabFilterEngine.Filter(windows, "spot");
+        Assert.Single(spot);
+        Assert.Equal(4, spot[0].Handle);
+
+        // Title hit matches GitHub tab in Chrome
+        var gh = AltTabFilterEngine.Filter(windows, "smooth");
+        Assert.Single(gh);
+        Assert.Equal(2, gh[0].Handle);
+
+        // Shared token ("cove") matches both VS Code and Terminal
+        var cove = AltTabFilterEngine.Filter(windows, "cove");
+        Assert.Equal(2, cove.Count);
+
+        // Non-matching query returns empty
+        Assert.Empty(AltTabFilterEngine.Filter(windows, "zzzznotfound"));
+    }
+
+    [Fact]
+    public void OtpCodeExtractor_ExtractsValid2FaCodes_AndRejectsFalsePositives()
+    {
+        var google = OtpCodeExtractor.TryExtract("Google", "G-482910 is your Google verification code.");
+        Assert.NotNull(google);
+        Assert.Equal("482910", google!.RawCode);
+        Assert.Equal("482 910", google.DisplayCode);
+
+        var split = OtpCodeExtractor.TryExtract("GitHub", "Your login code: 123-456. Do not share.");
+        Assert.NotNull(split);
+        Assert.Equal("123456", split!.RawCode);
+        Assert.Equal("123 456", split.DisplayCode);
+
+        var reverse = OtpCodeExtractor.TryExtract("Slack", "84920148 is your security code for sign in");
+        Assert.NotNull(reverse);
+        Assert.Equal("84920148", reverse!.RawCode);
+
+        var indo = OtpCodeExtractor.TryExtract("Bank", "Kode verifikasi OTP Anda: 904122");
+        Assert.NotNull(indo);
+        Assert.Equal("904122", indo!.RawCode);
+
+        // False positives MUST be rejected
+        Assert.Null(OtpCodeExtractor.TryExtract("Calendar", "Team meeting in 2026 at 14:30"));
+        Assert.Null(OtpCodeExtractor.TryExtract("Billing", "Your verification receipt for $482910 USD was paid"));
+        Assert.Null(OtpCodeExtractor.TryExtract("News", "Check out https://example.com/verify/482910 for details"));
+        Assert.Null(OtpCodeExtractor.TryExtract("Chat", "Hey call me back around 5551234"));
+    }
+
+    [Fact]
+    public void ScreenshotDetector_ClassifiesKnownCaptureAppsAndSizes()
+    {
+        Assert.True(ScreenshotDetector.IsLikelyScreenshot("SnippingTool", 800, 500));
+        Assert.True(ScreenshotDetector.IsLikelyScreenshot("ScreenClippingHost.exe", 640, 360));
+        Assert.True(ScreenshotDetector.IsLikelyScreenshot("Cove", 400, 300));
+        Assert.True(ScreenshotDetector.IsLikelyScreenshot("explorer", 1920, 1080));
+        Assert.False(ScreenshotDetector.IsLikelyScreenshot("explorer", 64, 64));
+        Assert.False(ScreenshotDetector.IsLikelyScreenshot("SnippingTool", 24, 24));
+        Assert.False(ScreenshotDetector.IsLikelyScreenshot("Photoshop", 1200, 800));
+
+        string fname = ScreenshotDetector.BuildFriendlyFileName(new DateTimeOffset(2026, 12, 26, 13, 5, 9, TimeSpan.Zero));
+        Assert.Equal("Screenshot_2026-12-26_13-05-09.png", fname);
+    }
+
+    [Fact]
+    public void DockMediaMatcher_MatchesActiveSmtcSessionToDockApp()
+    {
+        var spotifySnap = new MediaSnapshot(
+            HasSession: true,
+            IsPlaying: true,
+            Title: "Track",
+            Artist: "Artist",
+            Album: "",
+            SourceAppId: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            Position: TimeSpan.Zero,
+            Duration: TimeSpan.FromMinutes(3),
+            ThumbnailBytes: null,
+            SampledAtUtc: DateTimeOffset.UtcNow);
+
+        var spotifyApp = new DockAppInfo("spotify", "Spotify", @"C:\Apps\Spotify.exe", null, true, true, false, [1]);
+        var notepadApp = new DockAppInfo("notepad", "Notepad", @"C:\Windows\notepad.exe", null, true, true, false, [2]);
+
+        Assert.True(DockMediaMatcher.Matches(spotifyApp, spotifySnap));
+        Assert.False(DockMediaMatcher.Matches(notepadApp, spotifySnap));
+        Assert.False(DockMediaMatcher.Matches(spotifyApp, MediaSnapshot.Empty));
+    }
+
+    [Fact]
+    public void TrayIconPacketParser_ParsesValidPacketAndSurvivesMalformedInput()
+    {
+        byte[] buf = new byte[8 + 952];
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0, 4), TrayIconPacketParser.ShellTraySignature);
+        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(4, 4), (uint)TrayNotifyMessage.Add);
+
+        var nic = buf.AsSpan(8);
+        BinaryPrimitives.WriteUInt32LittleEndian(nic[0..4], 952); // cbSize
+        BinaryPrimitives.WriteUInt32LittleEndian(nic[4..8], 0x00123456); // hWnd
+        BinaryPrimitives.WriteUInt32LittleEndian(nic[8..12], 7); // uID
+        var flags = TrayNotifyFlags.Message | TrayNotifyFlags.Icon | TrayNotifyFlags.Tip | TrayNotifyFlags.Guid;
+        BinaryPrimitives.WriteUInt32LittleEndian(nic[12..16], (uint)flags);
+        BinaryPrimitives.WriteUInt32LittleEndian(nic[16..20], 0x0401); // callback
+        BinaryPrimitives.WriteUInt32LittleEndian(nic[20..24], 0x00ABCDEF); // hIcon
+
+        byte[] tipBytes = Encoding.Unicode.GetBytes("Discord\0");
+        tipBytes.CopyTo(nic[24..]);
+
+        var expectedGuid = Guid.Parse("11223344-5566-7788-99aa-bbccddeeff00");
+        expectedGuid.TryWriteBytes(nic[936..952]);
+
+        Assert.True(TrayIconPacketParser.TryParse(buf, out var pkt));
+        Assert.Equal(TrayNotifyMessage.Add, pkt.Message);
+        Assert.Equal(0x00123456u, pkt.OwnerHwnd32);
+        Assert.Equal(7u, pkt.IconId);
+        Assert.Equal(0x0401u, pkt.CallbackMessage);
+        Assert.Equal(0x00ABCDEFu, pkt.IconHandle32);
+        Assert.Equal("Discord", pkt.Tooltip);
+        Assert.Equal(expectedGuid, pkt.IconGuid);
+
+        // Stable key uses GUID when present
+        string key = TrayIconPacketParser.BuildStableKey("Discord", expectedGuid, 7, 123);
+        Assert.StartsWith("discord:guid:", key);
+
+        // Short / invalid signature packets return false without throwing
+        Assert.False(TrayIconPacketParser.TryParse(ReadOnlySpan<byte>.Empty, out _));
+        Assert.False(TrayIconPacketParser.TryParse(new byte[16], out _));
+        Assert.False(TrayIconPacketParser.TryParse(new byte[1024], out _));
+    }
+
+    [Fact]
+    public void ShellSettings_Tier1OptionsRoundTripCleanly()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), $"cove-tier1-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var store = new JsonSettingsStore(temp);
+            var s = store.Current;
+            s.TopBar.EnableSystemTrayHost = false;
+            s.TopBar.PinnedTrayIcons = ["discord:id:1", "tailscale:guid:abc"];
+            s.Notch.EnableOtpDetection = false;
+            s.Notch.EnableScreenshotLanding = false;
+            s.Notch.ScreenshotLandingDurationMs = 12000;
+            s.Dock.ShowHoverWindowPreviews = false;
+            s.Dock.EnableDockMediaControls = false;
+            store.Save(s);
+
+            using var reloaded = new JsonSettingsStore(temp);
+            Assert.False(reloaded.Current.TopBar.EnableSystemTrayHost);
+            Assert.Equal(2, reloaded.Current.TopBar.PinnedTrayIcons.Count);
+            Assert.False(reloaded.Current.Notch.EnableOtpDetection);
+            Assert.False(reloaded.Current.Notch.EnableScreenshotLanding);
+            Assert.Equal(12000, reloaded.Current.Notch.ScreenshotLandingDurationMs);
+            Assert.False(reloaded.Current.Dock.ShowHoverWindowPreviews);
+            Assert.False(reloaded.Current.Dock.EnableDockMediaControls);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
     }
 }

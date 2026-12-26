@@ -9,6 +9,7 @@ using System.Windows.Media.Imaging;
 using Cove.Core.Config;
 using Cove.Core.Contracts;
 using Cove.Core.Physics;
+using Cove.Core.Workspaces;
 using Cove.DesignSystem.Controls;
 using Cove.DesignSystem.Motion;
 
@@ -42,7 +43,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     private const double ScrollBarRowHeight = 10; // 6px top gap + 4px pill track
     private const double FooterHeight = 34;
     private const double WindowBorderTotal = 2;   // 1px top + 1px bottom SpecularRimBrush
-    private const double MinWindowWidth = 484;    // Always fits full 5-item keycap legend without clipping
+    private const double MinWindowWidth = 560;    // Always fits full keycap legend without clipping
 
     private readonly IWorkspaceService _workspaces;
     private readonly IWindowEffectsService _effects;
@@ -61,10 +62,14 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     private readonly Border _scopeIconHost;
     private readonly TextBlock _scopePillText;
     private readonly TextBlock _countText;
+    private readonly Border _filterPill;
+    private readonly TextBlock _filterQueryText;
     private readonly Image _selectedIconImage;
     private readonly TextBlock _selectedTitleText;
     private readonly Border _selectedMetaPill;
     private readonly TextBlock _selectedMetaText;
+    private readonly TextBlock _emptyPrimaryText;
+    private readonly TextBlock _emptySubText;
 
     private readonly ScrollViewer _scroller;
     private readonly Canvas _cardsCanvas;
@@ -83,6 +88,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     private int _renderGen;
     private bool _showAllWorkspaces;
     private string? _sameAppFilterExe;
+    private string _filterQuery = string.Empty;
     private bool _isOpen;
     private bool _prewarmed;
     private double _currentPresence01;
@@ -190,7 +196,75 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             _showAllWorkspaces = !_showAllWorkspaces;
             RebuildCards(preserveHandle: SelectedWindow?.Handle ?? 0);
         };
-        header.Children.Add(_scopePill);
+        var leftHeaderStack = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        leftHeaderStack.Children.Add(_scopePill);
+
+        _filterQueryText = new TextBlock
+        {
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+            MaxWidth = 140,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        _filterQueryText.SetResourceReference(TextBlock.FontFamilyProperty, "FontMono");
+        _filterQueryText.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+
+        var filterClearIcon = CoveIcons.Create(CoveIcons.Close, 9.5, "AccentBrush", strokeThickness: 1.8);
+        var filterClearBtn = new Border
+        {
+            Width = 16,
+            Height = 16,
+            Margin = new Thickness(5, 0, 0, 0),
+            CornerRadius = new CornerRadius(4),
+            Cursor = Cursors.Hand,
+            ToolTip = "Clear filter (Backspace)",
+            Child = filterClearIcon
+        };
+        filterClearBtn.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            if (!_isOpen || _filterQuery.Length == 0) return;
+            _filterQuery = string.Empty;
+            RebuildCards(preserveHandle: SelectedWindow?.Handle ?? 0);
+        };
+
+        var filterInner = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var filterSearchIcon = CoveIcons.Create(CoveIcons.Search, 11, "AccentBrush", strokeThickness: 1.75);
+        if (filterSearchIcon is FrameworkElement fse)
+        {
+            fse.Margin = new Thickness(0, 0, 5, 0);
+            fse.VerticalAlignment = VerticalAlignment.Center;
+        }
+        filterInner.Children.Add(filterSearchIcon);
+        filterInner.Children.Add(_filterQueryText);
+        filterInner.Children.Add(filterClearBtn);
+
+        _filterPill = new Border
+        {
+            Height = 24,
+            Margin = new Thickness(6, 0, 0, 0),
+            Padding = new Thickness(7, 0, 5, 0),
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+            SnapsToDevicePixels = true,
+            Child = filterInner
+        };
+        _filterPill.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
+        _filterPill.SetResourceReference(Border.BorderBrushProperty, "AccentBrush");
+        leftHeaderStack.Children.Add(_filterPill);
+
+        header.Children.Add(leftHeaderStack);
 
         var selectedInfoGrid = new Grid
         {
@@ -335,29 +409,29 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             fe.Margin = new Thickness(0, 0, 0, 8);
             fe.Opacity = 0.65;
         }
-        var emptyPrimary = new TextBlock
+        _emptyPrimaryText = new TextBlock
         {
             Text = "No open windows in this workspace",
             FontSize = 13,
             FontWeight = FontWeights.Medium,
             HorizontalAlignment = HorizontalAlignment.Center
         };
-        emptyPrimary.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        emptyPrimary.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+        _emptyPrimaryText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        _emptyPrimaryText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
 
-        var emptySub = new TextBlock
+        _emptySubText = new TextBlock
         {
             Text = "Press Space to view windows across all workspaces",
             FontSize = 11.5,
             Margin = new Thickness(0, 3, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Center
         };
-        emptySub.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-        emptySub.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+        _emptySubText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        _emptySubText.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
 
         _emptyState.Children.Add(emptyIcon);
-        _emptyState.Children.Add(emptyPrimary);
-        _emptyState.Children.Add(emptySub);
+        _emptyState.Children.Add(_emptyPrimaryText);
+        _emptyState.Children.Add(_emptySubText);
 
         var stripHost = new Grid { Margin = new Thickness(StripPadX, StripPadTop, StripPadX, StripPadBottom) };
         stripHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -381,10 +455,11 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         // 3. Footer Keycap Legend Bar (consistent with Spotlight & Clipboard)
         // -----------------------------------------------------------------
         var footerLegend = CoveUiChrome.MakeKeycapLegend(
+            ("Type", "Filter"),
+            ("1–9", "Jump"),
+            ("Del", "Close"),
             ("Space", "Scope"),
-            ("W", "Close"),
-            ("M", "Minimize"),
-            ("1–9", "Move"),
+            ("Shift+1–9", "Move WS"),
             ("Esc", "Cancel"));
         footerLegend.HorizontalAlignment = HorizontalAlignment.Center;
         footerLegend.VerticalAlignment = VerticalAlignment.Center;
@@ -481,6 +556,15 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
             case SwitcherAction.ToggleScope:
                 if (!_isOpen) return;
+                if (e.WorkspaceNumber == 0 && _filterQuery.Length > 0)
+                {
+                    if (_filterQuery.Length < 32 && !_filterQuery.EndsWith(' '))
+                    {
+                        _filterQuery += ' ';
+                        RebuildCards(preserveHandle: 0, keepIndex: 0);
+                    }
+                    return;
+                }
                 _sameAppFilterExe = null;
                 _showAllWorkspaces = !_showAllWorkspaces;
                 RebuildCards(preserveHandle: SelectedWindow?.Handle ?? 0);
@@ -501,6 +585,35 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
                 if (!_isOpen || SelectedWindow is not { } toMove) return;
                 _workspaces.MoveWindowToWorkspace(toMove.Handle, e.WorkspaceNumber, follow: false);
                 RebuildCards(preserveHandle: 0, keepIndex: _selectedIndex);
+                break;
+
+            case SwitcherAction.JumpToIndex:
+                if (!_isOpen) return;
+                int targetIdx = e.WorkspaceNumber - 1;
+                if (targetIdx >= 0 && targetIdx < _windows.Count)
+                {
+                    _selectedIndex = targetIdx;
+                    _input.IsSwitcherSessionActive = false;
+                    CommitAndClose();
+                }
+                break;
+
+            case SwitcherAction.FilterAppendChar:
+                if (!_isOpen || e.TypedChar == '\0' || _filterQuery.Length >= 32) return;
+                _filterQuery += e.TypedChar;
+                RebuildCards(preserveHandle: 0, keepIndex: 0);
+                break;
+
+            case SwitcherAction.FilterBackspace:
+                if (!_isOpen || _filterQuery.Length == 0) return;
+                _filterQuery = _filterQuery[..^1];
+                RebuildCards(preserveHandle: SelectedWindow?.Handle ?? 0, keepIndex: 0);
+                break;
+
+            case SwitcherAction.FilterClear:
+                if (!_isOpen || _filterQuery.Length == 0) return;
+                _filterQuery = string.Empty;
+                RebuildCards(preserveHandle: SelectedWindow?.Handle ?? 0, keepIndex: 0);
                 break;
 
             case SwitcherAction.Commit:
@@ -526,21 +639,25 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
     private IReadOnlyList<WorkspaceWindowInfo> QueryFilteredWindows(bool allWorkspaces, string? sameAppExe)
     {
         var raw = _workspaces.GetSwitcherWindows(allWorkspaces, sameAppExe);
-        if (_closingHandles.Count == 0)
-            return raw;
-
-        var filtered = new List<WorkspaceWindowInfo>(raw.Count);
-        foreach (var w in raw)
+        IReadOnlyList<WorkspaceWindowInfo> baseList = raw;
+        if (_closingHandles.Count > 0)
         {
-            if (!_closingHandles.Contains(w.Handle))
-                filtered.Add(w);
+            var remaining = new List<WorkspaceWindowInfo>(raw.Count);
+            foreach (var w in raw)
+            {
+                if (!_closingHandles.Contains(w.Handle))
+                    remaining.Add(w);
+            }
+            baseList = remaining;
         }
-        return filtered;
+
+        return AltTabFilterEngine.Filter(baseList, _filterQuery);
     }
 
     private void OpenSwitcher(int stepDelta)
     {
         _isOpen = true;
+        _filterQuery = string.Empty;
         _mouseMovedSinceOpen = false;
         _lastMousePos = new Point(-1, -1);
         _currentPresence01 = 0;
@@ -654,8 +771,24 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
 
         _countText.Text = _windows.Count > 0 ? $"{_windows.Count}" : string.Empty;
 
+        if (_filterQuery.Length > 0)
+        {
+            _filterQueryText.Text = _filterQuery;
+            _filterPill.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _filterPill.Visibility = Visibility.Collapsed;
+        }
+
         if (_windows.Count == 0)
         {
+            _emptyPrimaryText.Text = _filterQuery.Length > 0
+                ? $"No windows matching \"{_filterQuery}\""
+                : "No open windows in this workspace";
+            _emptySubText.Text = _filterQuery.Length > 0
+                ? "Press Backspace to clear filter or Ctrl+Space to search all workspaces"
+                : "Press Space to view windows across all workspaces";
             _scroller.Visibility = Visibility.Collapsed;
             _scrollTrack.Visibility = Visibility.Collapsed;
             _emptyState.Visibility = Visibility.Visible;
@@ -822,7 +955,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         Grid.SetColumn(textStack, 1);
         footerGrid.Children.Add(textStack);
 
-        // Right fixed 24px slot: subtle badge when idle, crisp close button on hover
+        // Right fixed 24px slot: 1–9 jump keycap (or workspace tag) when idle, crisp close button on hover
         var rightSlot = new Grid
         {
             Width = 24,
@@ -832,9 +965,11 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
         };
 
         Border? tagBadge = null;
-        if (_showAllWorkspaces || win.IsSticky || win.IsMinimized)
+        string? tag = index < 9
+            ? (index + 1).ToString()
+            : (win.IsSticky ? "Pin" : win.IsMinimized ? "Min" : _showAllWorkspaces ? $"W{win.WorkspaceIndex}" : null);
+        if (tag is not null)
         {
-            string tag = win.IsSticky ? "Pin" : win.IsMinimized ? "Min" : $"W{win.WorkspaceIndex}";
             var tagLbl = new TextBlock
             {
                 Text = tag,
@@ -843,19 +978,21 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center
             };
-            tagLbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
-            tagLbl.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedBrush");
+            tagLbl.SetResourceReference(TextBlock.FontFamilyProperty, index < 9 ? "FontMono" : "FontPrimary");
+            tagLbl.SetResourceReference(TextBlock.ForegroundProperty, isSelected && index < 9 ? "AccentBrush" : "TextMutedBrush");
             Typography.SetNumeralAlignment(tagLbl, FontNumeralAlignment.Tabular);
 
             tagBadge = new Border
             {
-                Padding = new Thickness(4, 1.5, 4, 1.5),
+                MinWidth = 18,
+                Height = 18,
+                Padding = new Thickness(4, 1, 4, 1),
                 CornerRadius = new CornerRadius(4),
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = tagLbl
             };
-            tagBadge.SetResourceReference(Border.BackgroundProperty, "SubtleControlFill");
+            tagBadge.SetResourceReference(Border.BackgroundProperty, isSelected && index < 9 ? "AccentSoftFill" : "SubtleControlFill");
             rightSlot.Children.Add(tagBadge);
         }
 
@@ -869,7 +1006,7 @@ public sealed class AltTabSwitcherWindow : AcrylicGlassWindow, IDisposable
             VerticalAlignment = VerticalAlignment.Center,
             Cursor = Cursors.Hand,
             Visibility = Visibility.Collapsed,
-            ToolTip = "Close window (W)",
+            ToolTip = "Close window (Del)",
             SnapsToDevicePixels = true,
             Child = closeIcon
         };

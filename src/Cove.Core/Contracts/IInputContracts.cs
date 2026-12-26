@@ -136,11 +136,18 @@ public enum SwitcherAction
     CloseSelected,
     MinimizeSelected,
     MoveToWorkspace,
+    JumpToIndex,
+    FilterAppendChar,
+    FilterBackspace,
+    FilterClear,
     Commit,
     Cancel
 }
 
-public sealed record SwitcherKeyEventArgs(SwitcherAction Action, int WorkspaceNumber = 0);
+public sealed record SwitcherKeyEventArgs(
+    SwitcherAction Action,
+    int WorkspaceNumber = 0,
+    char TypedChar = '\0');
 
 public interface IGlobalInputService : IDisposable
 {

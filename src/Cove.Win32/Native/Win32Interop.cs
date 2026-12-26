@@ -97,6 +97,8 @@ public static class Win32Interop
     public const int WM_COPYDATA = 0x004A;
     public const int WM_CLIPBOARDUPDATE = 0x031D;
 
+    public const ushort VK_BACK = 0x08;
+    public const ushort VK_RETURN = 0x0D;
     public const ushort VK_SHIFT = 0x10;
     public const ushort VK_CONTROL = 0x11;
     public const ushort VK_MENU = 0x12;
@@ -105,12 +107,15 @@ public static class Win32Interop
     public const ushort VK_SPACE = 0x20;
     public const ushort VK_UP = 0x26;
     public const ushort VK_DOWN = 0x28;
+    public const ushort VK_DELETE = 0x2E;
     public const ushort VK_RWIN = 0x5C;
     public const ushort VK_LSHIFT = 0xA0;
     public const ushort VK_RSHIFT = 0xA1;
     public const ushort VK_RCONTROL = 0xA3;
     public const ushort VK_LMENU = 0xA4;
     public const ushort VK_RMENU = 0xA5;
+    public const ushort VK_OEM_MINUS = 0xBD;
+    public const ushort VK_OEM_PERIOD = 0xBE;
     public const ushort VK_OEM_3 = 0xC0;
     public const ushort VK_NONAME = 0xFC;
 

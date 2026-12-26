@@ -213,6 +213,7 @@ public interface IRunningAppsService : IDisposable
     void LaunchNewInstance(DockAppInfo app);
     void CloseWindow(nint hwnd);
     void CloseAllWindows(DockAppInfo app);
+    void MoveWindowToScreenPoint(nint hwnd, int screenX, int screenY);
     bool IsActiveWindowOverlappingBottomZone(int dockZoneHeightPx, double dockLeftPx = double.NaN, double dockRightPx = double.NaN);
     bool IsCursorAtBottomEdge(int thresholdPx, double minX = double.NaN, double maxX = double.NaN);
     bool TryGetCursorPositionPx(out int x, out int y);

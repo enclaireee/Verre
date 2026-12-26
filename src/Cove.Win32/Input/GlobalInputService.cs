@@ -250,24 +250,63 @@ public sealed class GlobalInputService : IGlobalInputService
                     DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.Previous));
                     return 1;
                 }
-                if (vk == Win32Interop.VK_SPACE)
+                if (vk == Win32Interop.VK_RETURN)
                 {
-                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.ToggleScope));
+                    _isSwitcherActive = false;
+                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.Commit));
+                    ScheduleAltMenuSuppression();
                     return 1;
                 }
-                if (vk == (uint)'W')
+                if (vk == Win32Interop.VK_DELETE)
                 {
                     DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.CloseSelected));
                     return 1;
                 }
-                if (vk == (uint)'M')
+                if (vk == Win32Interop.VK_BACK)
                 {
-                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.MinimizeSelected));
+                    bool ctrlHeld = IsKeyDown(Win32Interop.VK_CONTROL);
+                    DispatchSwitcher(new SwitcherKeyEventArgs(ctrlHeld ? SwitcherAction.FilterClear : SwitcherAction.FilterBackspace));
+                    return 1;
+                }
+                if (vk == Win32Interop.VK_SPACE)
+                {
+                    bool ctrlHeld = IsKeyDown(Win32Interop.VK_CONTROL);
+                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.ToggleScope, WorkspaceNumber: ctrlHeld ? 1 : 0));
                     return 1;
                 }
                 if (vk is >= (uint)'1' and <= (uint)'9')
                 {
-                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.MoveToWorkspace, (int)(vk - '0')));
+                    int digit = (int)(vk - '0');
+                    bool shiftHeld = IsKeyDown(Win32Interop.VK_SHIFT);
+                    DispatchSwitcher(new SwitcherKeyEventArgs(
+                        shiftHeld ? SwitcherAction.MoveToWorkspace : SwitcherAction.JumpToIndex,
+                        digit));
+                    return 1;
+                }
+                if (vk == (uint)'M' && IsKeyDown(Win32Interop.VK_CONTROL))
+                {
+                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.MinimizeSelected));
+                    return 1;
+                }
+                if (vk == (uint)'W' && IsKeyDown(Win32Interop.VK_CONTROL))
+                {
+                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.CloseSelected));
+                    return 1;
+                }
+                if (vk is >= (uint)'A' and <= (uint)'Z' && !IsKeyDown(Win32Interop.VK_CONTROL))
+                {
+                    char c = (char)('a' + (vk - 'A'));
+                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.FilterAppendChar, TypedChar: c));
+                    return 1;
+                }
+                if (vk == Win32Interop.VK_OEM_MINUS && !IsKeyDown(Win32Interop.VK_CONTROL))
+                {
+                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.FilterAppendChar, TypedChar: '-'));
+                    return 1;
+                }
+                if (vk == Win32Interop.VK_OEM_PERIOD && !IsKeyDown(Win32Interop.VK_CONTROL))
+                {
+                    DispatchSwitcher(new SwitcherKeyEventArgs(SwitcherAction.FilterAppendChar, TypedChar: '.'));
                     return 1;
                 }
                 if (vk == Win32Interop.VK_ESCAPE)

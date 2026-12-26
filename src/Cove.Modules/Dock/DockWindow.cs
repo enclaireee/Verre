@@ -53,6 +53,8 @@ public sealed class DockWindow : Window, IShellModule
 
     private readonly ISettingsStore _settingsStore;
     private readonly IRunningAppsService _runningApps;
+    private readonly IWindowEffectsService _effects;
+    private readonly IMediaService _media;
     private readonly IBitmapIconCache _iconCache;
     private readonly IShellLogger _logger;
 
@@ -123,7 +125,12 @@ public sealed class DockWindow : Window, IShellModule
     private readonly List<double> _dragCentersScratch = new(16);
 
     private readonly DispatcherTimer _dodgeTimer;
+    private readonly DispatcherTimer _previewOpenTimer;
+    private readonly DispatcherTimer _previewCloseTimer;
     private DockContextMenuWindow? _activeContextMenu;
+    private DockWindowPreviewPopup? _previewPopup;
+    private DockTileVisual? _pendingPreviewTile;
+    private bool _isPointerOverPreview;
     private DisplayMonitorInfo? _cachedPrimaryMonitor;
 
     private Action? _openSpotlightAction;
@@ -172,11 +179,15 @@ public sealed class DockWindow : Window, IShellModule
     public DockWindow(
         ISettingsStore settingsStore,
         IRunningAppsService runningApps,
+        IWindowEffectsService effects,
+        IMediaService media,
         IBitmapIconCache iconCache,
         IShellLogger logger)
     {
         _settingsStore = settingsStore;
         _runningApps = runningApps;
+        _effects = effects;
+        _media = media;
         _iconCache = iconCache;
         _logger = logger;
 
@@ -404,6 +415,25 @@ public sealed class DockWindow : Window, IShellModule
         _dodgeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
         _dodgeTimer.Tick += (_, _) => EvaluateVisibility();
 
+        _previewOpenTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(240) };
+        _previewOpenTimer.Tick += (_, _) =>
+        {
+            _previewOpenTimer.Stop();
+            if (_disposed || !_isPointerOverDock || _activeContextMenu is not null || _draggedTile is not null)
+                return;
+            if (_pendingPreviewTile is { IsExiting: false } tile)
+                OpenPreviewForTile(tile);
+        };
+
+        _previewCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+        _previewCloseTimer.Tick += (_, _) =>
+        {
+            _previewCloseTimer.Stop();
+            if (_isPointerOverPreview || (_previewPopup?.IsHauling == true))
+                return;
+            DismissPreviewPopup();
+        };
+
         _runningApps.AppsChanged += OnAppsChanged;
         _settingsStore.SettingsChanged += OnSettingsChanged;
         AdaptiveThemeManager.ThemeApplied += OnThemeApplied;
@@ -453,6 +483,7 @@ public sealed class DockWindow : Window, IShellModule
             if (!_settingsStore.Current.Dock.Enabled || !HasVisibleTiles())
             {
                 _dodgeTimer.Stop();
+                DismissPreviewPopup();
                 DismissContextMenu();
                 HideTooltipImmediate();
                 Hide();
@@ -462,6 +493,7 @@ public sealed class DockWindow : Window, IShellModule
             if (hidden)
             {
                 _dodgeTimer.Stop();
+                DismissPreviewPopup();
                 DismissContextMenu();
                 HideTooltipImmediate();
                 Hide();
@@ -527,6 +559,7 @@ public sealed class DockWindow : Window, IShellModule
         {
             if (e.ButtonState != MouseButtonState.Pressed) return;
             DismissContextMenu();
+            DismissPreviewPopup();
 
             Point pt = e.GetPosition(_dockAssembly);
             UpdateCursorFromOverlay(pt);
@@ -632,6 +665,13 @@ public sealed class DockWindow : Window, IShellModule
     {
         _hoveredSlotIndex = -1;
         _hasCursorSample = false;
+        _pendingPreviewTile = null;
+        _previewOpenTimer.Stop();
+        if (_previewPopup is { IsVisible: true } && !_isPointerOverPreview && !_previewPopup.IsHauling)
+        {
+            _previewCloseTimer.Stop();
+            _previewCloseTimer.Start();
+        }
         _hoverStrengthSpring.SetTarget(0.0, HoverReleaseSpring);
         _haloOpacitySpring.SetTarget(0.0, SpringConfig.FlyoutClose);
         HideTooltipSmoothly();
@@ -800,6 +840,7 @@ public sealed class DockWindow : Window, IShellModule
     private void OpenContextMenuForTile(DockTileVisual tile)
     {
         DismissContextMenu();
+        DismissPreviewPopup();
         HideTooltipSmoothly();
 
         var app = tile.App;
@@ -842,6 +883,70 @@ public sealed class DockWindow : Window, IShellModule
         _activeContextMenu = menu;
         SyncDodgeTimerState();
         menu.ShowAnchoredAbove(anchorCenterX, dockTopDip);
+    }
+
+    private void OpenPreviewForTile(DockTileVisual tile)
+    {
+        var dock = _settingsStore.Current.Dock;
+        if (!dock.ShowHoverWindowPreviews || tile.IsLauncher || tile.IsExiting)
+            return;
+
+        var app = tile.App;
+        if ((!app.IsRunning && !app.IsRunningOnOtherWorkspace) || app.WindowHandles.Count == 0)
+            return;
+
+        HideTooltipSmoothly();
+        _previewCloseTimer.Stop();
+
+        var mon = _cachedPrimaryMonitor ??= WindowEffectsBridge.Current?.GetPrimaryMonitor();
+        double scale = mon is not null ? Math.Max(0.5, mon.DpiScale) : 1.0;
+        double screenBottom = mon is not null ? mon.BoundsPx.Bottom / scale : SystemParameters.PrimaryScreenHeight;
+        double anchorCenterX = Left + _hostCenterX + tile.CenterXSpring.Value;
+        double dockTopDip = screenBottom - _currentBottomMargin - _capsuleHeight;
+
+        _previewPopup ??= new DockWindowPreviewPopup(
+            _effects,
+            _runningApps,
+            _media,
+            _iconCache,
+            onPointerEntered: () =>
+            {
+                _isPointerOverPreview = true;
+                _previewCloseTimer.Stop();
+                _lastPointerActiveTickMs = Environment.TickCount64;
+                SyncDodgeTimerState();
+            },
+            onPointerLeft: () =>
+            {
+                _isPointerOverPreview = false;
+                _lastPointerActiveTickMs = Environment.TickCount64;
+                if (!_isPointerOverDock)
+                {
+                    _previewCloseTimer.Stop();
+                    _previewCloseTimer.Start();
+                }
+                SyncDodgeTimerState();
+            },
+            onDismissed: () =>
+            {
+                _isPointerOverPreview = false;
+                _lastPointerActiveTickMs = Environment.TickCount64;
+                SyncDodgeTimerState();
+            },
+            respectReduceMotion: _respectReduceMotion);
+
+        _previewPopup.ShowForApp(app, anchorCenterX, dockTopDip, dock.EnableDockMediaControls);
+        SyncDodgeTimerState();
+    }
+
+    private void DismissPreviewPopup()
+    {
+        _previewOpenTimer.Stop();
+        _previewCloseTimer.Stop();
+        _pendingPreviewTile = null;
+        _isPointerOverPreview = false;
+        _previewPopup?.AnimateClose();
+        SyncDodgeTimerState();
     }
 
     private void DismissContextMenu()
@@ -926,7 +1031,11 @@ public sealed class DockWindow : Window, IShellModule
     private void SyncDodgeTimerState()
     {
         var dock = _settingsStore.Current.Dock;
-        bool interacting = _isPointerOverDock || _draggedTile is not null || _activeContextMenu is not null;
+        bool interacting = _isPointerOverDock ||
+                           _isPointerOverPreview ||
+                           _draggedTile is not null ||
+                           _activeContextMenu is not null ||
+                           (_previewPopup is { IsVisible: true });
         bool shouldPoll = !_disposed &&
                           !_isFullscreenHidden &&
                           dock.Enabled &&
@@ -1541,13 +1650,55 @@ public sealed class DockWindow : Window, IShellModule
                 double targetHaloOpacity = dock.Style == DockVisualStyle.MinimalIcons ? 0.92 : 0.76;
                 _haloOpacitySpring.SetTarget(targetHaloOpacity, SpringConfig.FlyoutOpen);
 
-                if (dock.ShowTooltips && _activeContextMenu is null)
-                    ShowOrGlideTooltip(hoveredTile);
+                bool canShowPreview = dock.ShowHoverWindowPreviews &&
+                                      _activeContextMenu is null &&
+                                      !hoveredTile.IsLauncher &&
+                                      (hoveredTile.App.IsRunning || hoveredTile.App.IsRunningOnOtherWorkspace) &&
+                                      hoveredTile.App.WindowHandles.Count > 0;
+
+                if (canShowPreview)
+                {
+                    _previewCloseTimer.Stop();
+                    _pendingPreviewTile = hoveredTile;
+                    if (_previewPopup is { IsVisible: true })
+                    {
+                        // Instantly glide preview popup to the newly hovered running app
+                        _previewOpenTimer.Stop();
+                        OpenPreviewForTile(hoveredTile);
+                    }
+                    else
+                    {
+                        _previewOpenTimer.Stop();
+                        _previewOpenTimer.Start();
+                        if (dock.ShowTooltips && _activeContextMenu is null)
+                            ShowOrGlideTooltip(hoveredTile);
+                    }
+                }
                 else
-                    HideTooltipSmoothly();
+                {
+                    _pendingPreviewTile = null;
+                    _previewOpenTimer.Stop();
+                    if (_previewPopup is { IsVisible: true } && !_isPointerOverPreview)
+                    {
+                        _previewCloseTimer.Stop();
+                        _previewCloseTimer.Start();
+                    }
+
+                    if (dock.ShowTooltips && _activeContextMenu is null)
+                        ShowOrGlideTooltip(hoveredTile);
+                    else
+                        HideTooltipSmoothly();
+                }
             }
             else
             {
+                _pendingPreviewTile = null;
+                _previewOpenTimer.Stop();
+                if (_previewPopup is { IsVisible: true } && !_isPointerOverPreview)
+                {
+                    _previewCloseTimer.Stop();
+                    _previewCloseTimer.Start();
+                }
                 _haloOpacitySpring.SetTarget(0.0, SpringConfig.FlyoutClose);
                 HideTooltipSmoothly();
             }
@@ -2360,7 +2511,11 @@ public sealed class DockWindow : Window, IShellModule
         if (_disposed) return;
         _disposed = true;
         _dodgeTimer.Stop();
+        _previewOpenTimer.Stop();
+        _previewCloseTimer.Stop();
         DetachRenderLoop();
+        _previewPopup?.Dispose();
+        _previewPopup = null;
         DismissContextMenu();
         _runningApps.AppsChanged -= OnAppsChanged;
         _settingsStore.SettingsChanged -= OnSettingsChanged;

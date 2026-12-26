@@ -36,6 +36,7 @@ public interface IClipboardHistoryService : IDisposable
     void Start();
     void RememberForegroundBeforePopup();
     void CopyText(string text);
+    void CopyImageFile(string imagePath);
     void PasteEntry(ClipboardEntry entry, bool plainTextOnly = false);
     void PasteTextDirectly(string text);
     void TogglePin(string entryId);

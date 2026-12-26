@@ -71,6 +71,17 @@
           "type": "string",
           "default": "ddd, HH:mm",
           "description": "Standard .NET DateTime format string for the right-side clock (e.g. 'ddd, HH:mm', 'h:mm tt', 'ddd d MMM, HH:mm')."
+        },
+        "enableSystemTrayHost": {
+          "type": "boolean",
+          "default": true,
+          "description": "Non-destructively hosts third-party Windows notification-area (system tray) icons in Control Center and optional top-bar pins."
+        },
+        "pinnedTrayIcons": {
+          "type": "array",
+          "default": [],
+          "items": { "type": "string" },
+          "description": "Stable keys of background system tray icons pinned directly to the top bar."
         }
       }
     },
@@ -99,6 +110,23 @@
           "type": "boolean",
           "default": true,
           "description": "Show live orange/green dots when an app accesses your microphone or camera, with 1-click mic mute."
+        },
+        "enableOtpDetection": {
+          "type": "boolean",
+          "default": true,
+          "description": "Locally extract 2FA / OTP verification codes from Windows notifications and show a 1-click Copy chip in Center Cove."
+        },
+        "enableScreenshotLanding": {
+          "type": "boolean",
+          "default": true,
+          "description": "Briefly land newly captured screenshots in Center Cove for instant drag-out or Quick Markup annotation."
+        },
+        "screenshotLandingDurationMs": {
+          "type": "integer",
+          "minimum": 3000,
+          "maximum": 30000,
+          "default": 8000,
+          "description": "Milliseconds a landed screenshot stays visible in Center Cove before auto-dismissing into Clipboard History."
         },
         "expandOnHover": {
           "type": "boolean",
@@ -194,6 +222,16 @@
           "type": "boolean",
           "default": true,
           "description": "Show in-window gliding glass tooltip pill above hovered dock icons."
+        },
+        "showHoverWindowPreviews": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show live DWM window preview cards above hovered running Dock icons with drag-to-move support."
+        },
+        "enableDockMediaControls": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline Prev / Play-Pause / Next controls inside the hover preview for the active media player."
         },
         "showLauncherButton": {
           "type": "boolean",

@@ -197,11 +197,25 @@ public sealed class TaskbarGuard : ITaskbarGuard
         }
     }
 
+    private static nint FindExplorerTrayWindow()
+    {
+        uint selfPid = (uint)Environment.ProcessId;
+        nint hwnd = 0;
+        while (true)
+        {
+            hwnd = Win32Interop.FindWindowEx(0, hwnd, "Shell_TrayWnd", null);
+            if (hwnd == 0) return 0;
+            Win32Interop.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid != selfPid)
+                return hwnd;
+        }
+    }
+
     private static void SetAllTaskbarsVisible(bool visible)
     {
         int cmd = visible ? Win32Interop.SW_SHOW : Win32Interop.SW_HIDE;
 
-        nint primary = Win32Interop.FindWindow("Shell_TrayWnd", null);
+        nint primary = FindExplorerTrayWindow();
         if (primary != 0)
             Win32Interop.ShowWindow(primary, cmd);
 
@@ -217,7 +231,7 @@ public sealed class TaskbarGuard : ITaskbarGuard
 
     private static void EnsureAllTaskbarsHidden()
     {
-        nint primary = Win32Interop.FindWindow("Shell_TrayWnd", null);
+        nint primary = FindExplorerTrayWindow();
         if (primary != 0 && Win32Interop.IsWindowVisible(primary))
             Win32Interop.ShowWindow(primary, Win32Interop.SW_HIDE);
 
@@ -246,7 +260,7 @@ public sealed class TaskbarGuard : ITaskbarGuard
             ? info.rcMonitor
             : new Win32Interop.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1032 };
 
-        nint primary = Win32Interop.FindWindow("Shell_TrayWnd", null);
+        nint primary = FindExplorerTrayWindow();
         if (primary != 0 && Win32Interop.GetWindowRect(primary, out var trayRect) && trayRect.Height > 0 && trayRect.Top > rect.Top)
             rect.Bottom = Math.Min(rect.Bottom, trayRect.Top);
 
@@ -284,7 +298,7 @@ public sealed class TaskbarGuard : ITaskbarGuard
         {
             // During post-wake settle, a slow maximized window (e.g., Chromium/Electron) may have
             // finished shrinking to Shell_TrayWnd.Top after work.Bottom was already re-expanded.
-            nint primary = Win32Interop.FindWindow("Shell_TrayWnd", null);
+            nint primary = FindExplorerTrayWindow();
             if (primary != 0 &&
                 Win32Interop.GetWindowRect(primary, out var trayRect) &&
                 trayRect.Height > 0 &&
@@ -379,7 +393,7 @@ public sealed class TaskbarGuard : ITaskbarGuard
         // Always cross-check the real Shell_TrayWnd rect so even if Cove launched while the taskbar
         // was already hidden (making _savedWorkArea.Bottom == monitorBottom), the bottom reservation
         // is still accurately restored.
-        nint primary = Win32Interop.FindWindow("Shell_TrayWnd", null);
+        nint primary = FindExplorerTrayWindow();
         if (primary != 0 && Win32Interop.GetWindowRect(primary, out var trayRect) && trayRect.Height > 0 && trayRect.Width > 0)
         {
             int monTop = hasMonitor ? info.rcMonitor.Top : 0;

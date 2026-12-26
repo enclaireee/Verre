@@ -19,6 +19,9 @@ public sealed class MediaNotchWidget : ITopBarWidget
     private readonly IAudioMixerService _audio;
     private readonly IPrivacyMonitorService _privacy;
     private readonly IScreenCaptureService _capture;
+    private readonly IClipboardHistoryService _clipboard;
+    private readonly IOtpNotificationService _otpService;
+    private readonly IScreenshotLandingBus _screenshotBus;
     private readonly IShellActions _actions;
     private readonly ILyricsProvider _lyrics;
     private readonly IOsdBus _osd;
@@ -28,6 +31,8 @@ public sealed class MediaNotchWidget : ITopBarWidget
 
     private readonly Border _centerSpacer;
     private readonly DispatcherTimer _osdHideTimer;
+    private readonly DispatcherTimer _otpExpireTimer;
+    private readonly DispatcherTimer _screenshotHideTimer;
     private readonly DispatcherTimer _focusTickTimer;
     private readonly List<string> _shelfFiles = new();
 
@@ -50,6 +55,9 @@ public sealed class MediaNotchWidget : ITopBarWidget
         IAudioMixerService audio,
         IPrivacyMonitorService privacy,
         IScreenCaptureService capture,
+        IClipboardHistoryService clipboard,
+        IOtpNotificationService otpService,
+        IScreenshotLandingBus screenshotBus,
         IShellActions actions,
         ILyricsProvider lyrics,
         IOsdBus osd,
@@ -61,6 +69,9 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _audio = audio;
         _privacy = privacy;
         _capture = capture;
+        _clipboard = clipboard;
+        _otpService = otpService;
+        _screenshotBus = screenshotBus;
         _actions = actions;
         _lyrics = lyrics;
         _osd = osd;
@@ -81,6 +92,27 @@ public sealed class MediaNotchWidget : ITopBarWidget
         {
             _osdHideTimer.Stop();
             _island?.SetActiveOsd(null);
+        };
+
+        _otpExpireTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
+        _otpExpireTimer.Tick += (_, _) =>
+        {
+            _otpExpireTimer.Stop();
+            _otpService.DismissActive();
+            _island?.SetActiveOtp(null);
+        };
+
+        _screenshotHideTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
+        _screenshotHideTimer.Tick += (_, _) =>
+        {
+            if (_island is { IsPointerOrDragActive: true })
+            {
+                // Keep screenshot landed while the user is hovering or dragging it out
+                _screenshotHideTimer.Interval = TimeSpan.FromSeconds(2);
+                return;
+            }
+            _screenshotHideTimer.Stop();
+            _island?.SetActiveScreenshot(null);
         };
 
         _focusTickTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -142,17 +174,20 @@ public sealed class MediaNotchWidget : ITopBarWidget
     {
         _media.MediaChanged += OnMediaChanged;
         _privacy.StatusChanged += OnPrivacyChanged;
+        _otpService.ActiveOtpChanged += OnOtpChanged;
+        _screenshotBus.ScreenshotLanded += OnScreenshotLanded;
         _settingsStore.SettingsChanged += OnSettingsChanged;
         _osd.Notified += OnOsdNotified;
         _fullscreen.FullscreenStateChanged += OnFullscreenChanged;
 
         _privacy.Start();
         await _media.StartAsync(cancellationToken);
+        _ = _otpService.StartAsync(cancellationToken);
 
         _centerSpacer.Dispatcher.Invoke(() =>
         {
             _island = new DynamicIslandWindow(
-                _media, _audio, _privacy, _capture, _actions,
+                _media, _audio, _privacy, _capture, _clipboard, _otpService, _actions,
                 _osd, _focusTimer, _settingsStore, _shelfFiles)
             {
                 ShowActivated = false
@@ -212,6 +247,34 @@ public sealed class MediaNotchWidget : ITopBarWidget
     private void OnPrivacyChanged(object? sender, PrivacyStatusSnapshot snapshot) =>
         _centerSpacer.Dispatcher.BeginInvoke(() => _island?.UpdatePrivacy(snapshot));
 
+    private void OnOtpChanged(object? sender, OtpNotification? otp) =>
+        _centerSpacer.Dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed) return;
+            if (otp is null || !_settingsStore.Current.Notch.EnableOtpDetection)
+            {
+                _otpExpireTimer.Stop();
+                _island?.SetActiveOtp(null);
+                return;
+            }
+
+            _island?.SetActiveOtp(otp);
+            _otpExpireTimer.Stop();
+            _otpExpireTimer.Interval = TimeSpan.FromSeconds(45);
+            _otpExpireTimer.Start();
+        });
+
+    private void OnScreenshotLanded(object? sender, ScreenshotLandingItem item) =>
+        _centerSpacer.Dispatcher.BeginInvoke(() =>
+        {
+            if (_disposed || !_settingsStore.Current.Notch.EnableScreenshotLanding) return;
+            _island?.SetActiveScreenshot(item);
+            _screenshotHideTimer.Stop();
+            int ms = Math.Clamp(_settingsStore.Current.Notch.ScreenshotLandingDurationMs, 3000, 30000);
+            _screenshotHideTimer.Interval = TimeSpan.FromMilliseconds(ms);
+            _screenshotHideTimer.Start();
+        });
+
     private void ApplyMediaSnapshot(MediaSnapshot snap)
     {
         _snapshot = snap;
@@ -252,6 +315,8 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _disposed = true;
 
         _osdHideTimer.Stop();
+        _otpExpireTimer.Stop();
+        _screenshotHideTimer.Stop();
         _focusTickTimer.Stop();
         try { _lyricsCts?.Cancel(); } catch { }
         _lyricsCts?.Dispose();
@@ -261,6 +326,8 @@ public sealed class MediaNotchWidget : ITopBarWidget
         _focusTimer.PhaseCompleted -= _phaseCompletedHandler;
         _media.MediaChanged -= OnMediaChanged;
         _privacy.StatusChanged -= OnPrivacyChanged;
+        _otpService.ActiveOtpChanged -= OnOtpChanged;
+        _screenshotBus.ScreenshotLanded -= OnScreenshotLanded;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
         _osd.Notified -= OnOsdNotified;
         _fullscreen.FullscreenStateChanged -= OnFullscreenChanged;

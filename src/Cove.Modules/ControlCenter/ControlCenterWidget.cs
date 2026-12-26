@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Cove.Core.Config;
@@ -21,6 +22,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
     private readonly ISystemStatusService _systemStatus;
     private readonly ICaffeineService _caffeine;
     private readonly ISystemTelemetryService _telemetry;
+    private readonly ISystemTrayHostService _trayHost;
+    private readonly IBitmapIconCache _iconCache;
     private readonly IShellActions _actions;
     private readonly IOsdBus _osd;
     private readonly ISettingsStore _settingsStore;
@@ -42,6 +45,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
         ISystemStatusService systemStatus,
         ICaffeineService caffeine,
         ISystemTelemetryService telemetry,
+        ISystemTrayHostService trayHost,
+        IBitmapIconCache iconCache,
         IShellActions actions,
         IOsdBus osd,
         ISettingsStore settingsStore)
@@ -51,6 +56,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
         _systemStatus = systemStatus;
         _caffeine = caffeine;
         _telemetry = telemetry;
+        _trayHost = trayHost;
+        _iconCache = iconCache;
         _actions = actions;
         _osd = osd;
         _settingsStore = settingsStore;
@@ -163,7 +170,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
         }
 
         _flyout?.Close();
-        var flyout = new ControlCenterFlyout(_audio, _brightness, _systemStatus, _caffeine, _telemetry, _osd, _settingsStore);
+        _trayHost.PruneDeadIcons();
+        var flyout = new ControlCenterFlyout(_audio, _brightness, _systemStatus, _caffeine, _telemetry, _trayHost, _iconCache, _osd, _settingsStore);
         flyout.Closed += (_, _) => { if (ReferenceEquals(_flyout, flyout)) _flyout = null; };
         _flyout = flyout;
 
@@ -192,6 +200,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
         private readonly ISystemStatusService _systemStatus;
         private readonly ICaffeineService _caffeine;
         private readonly ISystemTelemetryService _telemetry;
+        private readonly ISystemTrayHostService _trayHost;
+        private readonly IBitmapIconCache _iconCache;
         private readonly IOsdBus _osd;
         private readonly ISettingsStore _settingsStore;
 
@@ -202,11 +212,14 @@ public sealed class ControlCenterWidget : ITopBarWidget
         private readonly TextBlock _briPctText;
         private readonly Slider _masterSlider;
         private readonly TextBlock _masterPct;
+        private readonly StackPanel _traySection;
+        private readonly WrapPanel _trayIconsPanel;
         private readonly TextBlock _cpuVal;
         private readonly TextBlock _ramVal;
         private readonly TextBlock _netVal;
         private readonly DispatcherTimer _telemetryTimer;
         private bool _updatingSliders;
+        private bool _trayPinMode;
         private volatile bool _isClosed;
         private int _telemetryInFlight;
         private int _pendingBrightness = -1;
@@ -219,6 +232,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
             ISystemStatusService systemStatus,
             ICaffeineService caffeine,
             ISystemTelemetryService telemetry,
+            ISystemTrayHostService trayHost,
+            IBitmapIconCache iconCache,
             IOsdBus osd,
             ISettingsStore settingsStore)
         {
@@ -227,6 +242,8 @@ public sealed class ControlCenterWidget : ITopBarWidget
             _systemStatus = systemStatus;
             _caffeine = caffeine;
             _telemetry = telemetry;
+            _trayHost = trayHost;
+            _iconCache = iconCache;
             _osd = osd;
             _settingsStore = settingsStore;
 
@@ -296,6 +313,45 @@ public sealed class ControlCenterWidget : ITopBarWidget
             };
             root.Children.Add(_masterSlider);
 
+            // 3b. Hosted Notification-Area (Background Apps) Tray Strip — shown only when apps are present
+            _trayIconsPanel = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
+            var trayHeader = new Grid { Margin = new Thickness(2, 0, 2, 0) };
+            trayHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            trayHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var trayTitle = new TextBlock { Text = "In the background", FontSize = 11.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+            trayTitle.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+            trayTitle.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
+            trayHeader.Children.Add(trayTitle);
+
+            var pinToggleText = new TextBlock { Text = "Pin icons", FontSize = 10.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+            pinToggleText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+            pinToggleText.SetResourceReference(TextBlock.ForegroundProperty, "AccentBrush");
+
+            var pinToggle = new Border
+            {
+                Padding = new Thickness(6, 2, 6, 2),
+                CornerRadius = new CornerRadius(5),
+                Cursor = Cursors.Hand,
+                Child = pinToggleText
+            };
+            pinToggle.SetResourceReference(Border.BackgroundProperty, "AccentSoftFill");
+            pinToggle.MouseLeftButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                _trayPinMode = !_trayPinMode;
+                pinToggleText.Text = _trayPinMode ? "Done" : "Pin icons";
+                RefreshBackgroundTray();
+            };
+            Grid.SetColumn(pinToggle, 1);
+            trayHeader.Children.Add(pinToggle);
+
+            _traySection = new StackPanel { Visibility = Visibility.Collapsed };
+            _traySection.Children.Add(CoveUiChrome.MakeHairlineDivider(verticalMargin: 10));
+            _traySection.Children.Add(trayHeader);
+            _traySection.Children.Add(_trayIconsPanel);
+            root.Children.Add(_traySection);
+
             root.Children.Add(CoveUiChrome.MakeHairlineDivider(verticalMargin: 12));
 
             // 4. Clean 3-column Tabular On-Demand Telemetry Footer (0% CPU when closed)
@@ -340,7 +396,111 @@ public sealed class ControlCenterWidget : ITopBarWidget
             RefreshToggles(_systemStatus.Current);
             RefreshCaffeine();
             RefreshAudio();
+            RefreshBackgroundTray();
             _ = RefreshBrightnessAsync();
+        }
+
+        private void RefreshBackgroundTray()
+        {
+            _trayIconsPanel.Children.Clear();
+            if (!_settingsStore.Current.TopBar.EnableSystemTrayHost)
+            {
+                _traySection.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            var icons = _trayHost.GetIcons();
+            if (icons.Count == 0)
+            {
+                _traySection.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            _traySection.Visibility = Visibility.Visible;
+            var pinned = new HashSet<string>(_settingsStore.Current.TopBar.PinnedTrayIcons, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var icon in icons)
+            {
+                bool isPinned = pinned.Contains(icon.Key);
+                var tile = new Border
+                {
+                    Width = 32,
+                    Height = 32,
+                    Margin = new Thickness(0, 0, 5, 5),
+                    CornerRadius = new CornerRadius(6),
+                    BorderThickness = new Thickness(1),
+                    Cursor = Cursors.Hand,
+                    ToolTip = isPinned ? $"{icon.Tooltip} (Pinned to top bar)" : icon.Tooltip,
+                    Child = BuildTrayIconVisual(icon, 16)
+                };
+                tile.SetResourceReference(Border.BackgroundProperty, isPinned && _trayPinMode ? "AccentSoftFill" : "SubtleControlFill");
+                tile.SetResourceReference(Border.BorderBrushProperty, isPinned && _trayPinMode ? "AccentBrush" : "DividerBrush");
+                tile.MouseEnter += (_, _) => tile.SetResourceReference(Border.BackgroundProperty, "HoverPillFill");
+                tile.MouseLeave += (_, _) => tile.SetResourceReference(Border.BackgroundProperty, isPinned && _trayPinMode ? "AccentSoftFill" : "SubtleControlFill");
+
+                tile.MouseLeftButtonUp += (_, e) =>
+                {
+                    e.Handled = true;
+                    if (_trayPinMode)
+                    {
+                        TogglePinKey(icon.Key);
+                        RefreshBackgroundTray();
+                        return;
+                    }
+                    var pt = tile.PointToScreen(e.GetPosition(tile));
+                    AnimateClose();
+                    _trayHost.SendClick(icon, rightClick: false, doubleClick: e.ClickCount >= 2, (int)pt.X, (int)pt.Y);
+                };
+                tile.MouseRightButtonUp += (_, e) =>
+                {
+                    e.Handled = true;
+                    if (_trayPinMode || Keyboard.Modifiers.HasFlag(ModifierKeys.Shift))
+                    {
+                        TogglePinKey(icon.Key);
+                        RefreshBackgroundTray();
+                        return;
+                    }
+                    var pt = tile.PointToScreen(e.GetPosition(tile));
+                    AnimateClose();
+                    _trayHost.SendClick(icon, rightClick: true, doubleClick: false, (int)pt.X, (int)pt.Y);
+                };
+                _trayIconsPanel.Children.Add(tile);
+            }
+        }
+
+        private UIElement BuildTrayIconVisual(HostedTrayIcon icon, double size)
+        {
+            System.Windows.Media.Imaging.BitmapSource? bmp = BitmapHelper.FromBytes(icon.IconPngBytes, decodePixelWidth: 32);
+            if (bmp is null && !string.IsNullOrWhiteSpace(icon.ExecutablePath))
+                _iconCache.TryGet(icon.ExecutablePath, icon.OwnerHwnd, decodePx: 32, out bmp);
+
+            if (bmp is not null)
+            {
+                var img = new Image
+                {
+                    Source = bmp,
+                    Width = size,
+                    Height = size,
+                    Stretch = Stretch.Uniform,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    HorizontalAlignment = HorizontalAlignment.Center
+                };
+                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                return img;
+            }
+
+            return CoveIcons.Create(CoveIcons.LayoutGrid, size - 1, "TextSecondaryBrush");
+        }
+
+        private void TogglePinKey(string key)
+        {
+            var settings = _settingsStore.Current;
+            int idx = settings.TopBar.PinnedTrayIcons.FindIndex(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
+            if (idx >= 0)
+                settings.TopBar.PinnedTrayIcons.RemoveAt(idx);
+            else
+                settings.TopBar.PinnedTrayIcons.Add(key);
+            _settingsStore.Save(settings);
         }
 
         private async Task RefreshBrightnessAsync()

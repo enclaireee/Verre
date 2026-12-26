@@ -16,6 +16,7 @@ using Cove.Core.Config;
 using Cove.Core.Contracts;
 using Cove.Core.Focus;
 using Cove.Core.Lyrics;
+using Cove.Core.Notifications;
 using Cove.Core.Physics;
 using Cove.DesignSystem.Controls;
 using Cove.DesignSystem.Motion;
@@ -73,6 +74,8 @@ public sealed class DynamicIslandWindow : Window
     private readonly IAudioMixerService _audio;
     private readonly IPrivacyMonitorService _privacy;
     private readonly IScreenCaptureService _capture;
+    private readonly IClipboardHistoryService _clipboard;
+    private readonly IOtpNotificationService _otpService;
     private readonly IShellActions _actions;
     private readonly IOsdBus _osd;
     private readonly FocusTimerEngine _focus;
@@ -124,6 +127,17 @@ public sealed class DynamicIslandWindow : Window
     private readonly Border _focusCompactBadge;
     private readonly TextBlock _focusCompactText;
     private readonly Border _idleNotchIndicator;
+
+    // Compact interactive OTP & Screenshot landing overlays
+    private readonly Grid _otpCompactStrip;
+    private readonly TextBlock _otpSourceText;
+    private readonly TextBlock _otpCodeText;
+    private readonly Grid _screenshotCompactStrip;
+    private readonly Image _screenshotThumb;
+    private readonly TextBlock _screenshotMetaText;
+    private Point _screenshotDragStart;
+    private bool _screenshotMouseDown;
+    private ScreenshotMarkupWindow? _markupWindow;
 
     // Expanded unified surface (fixed inner width prevents text squish during morph!)
     private readonly Grid _expandedContainer;
@@ -203,12 +217,17 @@ public sealed class DynamicIslandWindow : Window
     private LyricsDocument _lyricsDoc = LyricsDocument.NotFound;
     private PrivacyStatusSnapshot _privacySnap = PrivacyStatusSnapshot.Empty;
     private OsdNotification? _activeOsd;
+    private OtpNotification? _activeOtp;
+    private ScreenshotLandingItem? _activeScreenshot;
+    private string? _activeScreenshotDragPath;
     private IslandView _activeView = IslandView.Tools;
     private bool _isExpanded;
     private bool _isDraggingSeek;
     private bool _isDraggingOut;
     private bool _isFullscreenHidden;
     private bool _isClosed;
+
+    public bool IsPointerOrDragActive => _isDraggingOut || _capsuleBorder.IsMouseOver || (_markupWindow is { IsVisible: true });
     private bool _manualTabSelected;
     private string _lastArtColorKey = string.Empty;
     private Color? _albumAccentColor;
@@ -234,6 +253,8 @@ public sealed class DynamicIslandWindow : Window
         IAudioMixerService audio,
         IPrivacyMonitorService privacy,
         IScreenCaptureService capture,
+        IClipboardHistoryService clipboard,
+        IOtpNotificationService otpService,
         IShellActions actions,
         IOsdBus osd,
         FocusTimerEngine focus,
@@ -244,6 +265,8 @@ public sealed class DynamicIslandWindow : Window
         _audio = audio;
         _privacy = privacy;
         _capture = capture;
+        _clipboard = clipboard;
+        _otpService = otpService;
         _actions = actions;
         _osd = osd;
         _focus = focus;
@@ -514,6 +537,14 @@ public sealed class DynamicIslandWindow : Window
         _compactStrip.Children.Add(_idleNotchIndicator);
         _compactStrip.Children.Add(_compactSplitGrid);
 
+        // Interactive 2FA / OTP Copy Strip inside compact Center Cove
+        _otpCompactStrip = BuildOtpCompactStrip(out _otpSourceText, out _otpCodeText);
+        _compactStrip.Children.Add(_otpCompactStrip);
+
+        // Interactive Screenshot Landing Strip (thumbnail drag-out + Draw markup + dismiss)
+        _screenshotCompactStrip = BuildScreenshotCompactStrip(out _screenshotThumb, out _screenshotMetaText);
+        _compactStrip.Children.Add(_screenshotCompactStrip);
+
         // --- EXPANDED UNIFIED CONTENT (fixed width prevents squish during morph!) ---
         var expandedTransformGroup = new TransformGroup();
         expandedTransformGroup.Children.Add(_expandedScale);
@@ -707,7 +738,8 @@ public sealed class DynamicIslandWindow : Window
             {
                 _idleNotchIndicator.Background = IdleBarHoverBrush;
                 _idleNotchIndicator.Width = 32;
-                if (_settingsStore.Current.Notch.ExpandOnHover)
+                // Do not auto-expand over an interactive OTP copy chip or landed screenshot
+                if (_settingsStore.Current.Notch.ExpandOnHover && _activeOtp is null && _activeScreenshot is null)
                 {
                     _hoverOpenTimer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(_settingsStore.Current.Notch.HoverExpandDelayMs, 60, 500));
                     _hoverOpenTimer.Start();
@@ -902,6 +934,34 @@ public sealed class DynamicIslandWindow : Window
     public void SetActiveOsd(OsdNotification? osd)
     {
         _activeOsd = osd;
+        RefreshVisualState(animate: true);
+    }
+
+    public void SetActiveOtp(OtpNotification? otp)
+    {
+        _activeOtp = otp;
+        if (otp is not null)
+        {
+            _otpSourceText.Text = otp.SourceApp;
+            _otpCodeText.Text = otp.DisplayCode;
+        }
+        RefreshVisualState(animate: true);
+    }
+
+    public void SetActiveScreenshot(ScreenshotLandingItem? item)
+    {
+        _activeScreenshot = item;
+        _activeScreenshotDragPath = null;
+        if (item is not null && File.Exists(item.ImagePath))
+        {
+            _screenshotThumb.Source = LoadThumbBitmap(item.ImagePath, 96);
+            _screenshotMetaText.Text = $"{item.WidthPx}×{item.HeightPx}";
+            _activeScreenshotDragPath = PrepareFriendlyScreenshotDragFile(item);
+        }
+        else
+        {
+            _screenshotThumb.Source = null;
+        }
         RefreshVisualState(animate: true);
     }
 
@@ -1118,6 +1178,8 @@ public sealed class DynamicIslandWindow : Window
 
         if (_activeOsd is { } osd)
         {
+            _otpCompactStrip.Visibility = Visibility.Collapsed;
+            _screenshotCompactStrip.Visibility = Visibility.Collapsed;
             _idleNotchIndicator.Visibility = Visibility.Collapsed;
             _compactSplitGrid.Visibility = Visibility.Visible;
             _miniArtHost.Visibility = Visibility.Collapsed;
@@ -1146,8 +1208,26 @@ public sealed class DynamicIslandWindow : Window
 
             SetCapsuleOpacity(1.0);
         }
+        else if (_activeOtp is not null)
+        {
+            _idleNotchIndicator.Visibility = Visibility.Collapsed;
+            _compactSplitGrid.Visibility = Visibility.Collapsed;
+            _screenshotCompactStrip.Visibility = Visibility.Collapsed;
+            _otpCompactStrip.Visibility = Visibility.Visible;
+            SetCapsuleOpacity(1.0);
+        }
+        else if (_activeScreenshot is not null)
+        {
+            _idleNotchIndicator.Visibility = Visibility.Collapsed;
+            _compactSplitGrid.Visibility = Visibility.Collapsed;
+            _otpCompactStrip.Visibility = Visibility.Collapsed;
+            _screenshotCompactStrip.Visibility = Visibility.Visible;
+            SetCapsuleOpacity(1.0);
+        }
         else
         {
+            _otpCompactStrip.Visibility = Visibility.Collapsed;
+            _screenshotCompactStrip.Visibility = Visibility.Collapsed;
             _osdIconHost.Visibility = Visibility.Collapsed;
             _osdProgressTrack.Visibility = Visibility.Collapsed;
             _osdValueText.Visibility = Visibility.Collapsed;
@@ -1283,12 +1363,25 @@ public sealed class DynamicIslandWindow : Window
         }
 
         double compactW;
+        double targetCompactH = compactH;
         if (_activeOsd is { } osd)
         {
             double textW = MeasureTextWidth(osd.Title, 11.5, FontWeights.Medium, 150);
             compactW = osd.Progress01.HasValue
                 ? Math.Clamp(textW + 148, 224, 300)
                 : Math.Clamp(textW + 58, 152, 240);
+        }
+        else if (_activeOtp is { } otp)
+        {
+            double srcW = MeasureTextWidth(otp.SourceApp, 11, FontWeights.Medium, 100);
+            double codeW = MeasureTextWidth(otp.DisplayCode, 12, FontWeights.SemiBold, 90);
+            compactW = Math.Clamp(srcW + codeW + 114, 232, 344);
+            targetCompactH = Math.Max(compactH, 34);
+        }
+        else if (_activeScreenshot is not null)
+        {
+            compactW = 296;
+            targetCompactH = Math.Max(compactH, 48);
         }
         else if (_mediaSnap.HasSession)
         {
@@ -1318,7 +1411,8 @@ public sealed class DynamicIslandWindow : Window
             compactW = isMacNotch ? 124 : 84;
         }
 
-        return (Math.Round(compactW), compactH, isMacNotch ? 13 : compactH / 2.0);
+        _compactStrip.Height = targetCompactH;
+        return (Math.Round(compactW), targetCompactH, isMacNotch ? Math.Min(16, targetCompactH * 0.45) : targetCompactH / 2.0);
     }
 
     private double MeasureTextWidth(string text, double fontSize, FontWeight weight, double maxWidth)
@@ -3342,6 +3436,361 @@ public sealed class DynamicIslandWindow : Window
         return g;
     }
 
+    private Grid BuildOtpCompactStrip(out TextBlock sourceText, out TextBlock codeText)
+    {
+        var grid = new Grid
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var keyIcon = CoveIcons.Create(CoveIcons.Key, 12.5, "NotchAccentBrush", strokeThickness: 1.75);
+        if (keyIcon is FrameworkElement kfe)
+        {
+            kfe.Margin = new Thickness(0, 0, 7, 0);
+            kfe.VerticalAlignment = VerticalAlignment.Center;
+        }
+        grid.Children.Add(keyIcon);
+
+        var center = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        sourceText = new TextBlock
+        {
+            FontSize = 11,
+            FontWeight = FontWeights.Medium,
+            MaxWidth = 96,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 7, 0)
+        };
+        sourceText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        sourceText.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextSecondary");
+
+        codeText = new TextBlock
+        {
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        codeText.SetResourceReference(TextBlock.FontFamilyProperty, "FontMono");
+        codeText.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextPrimary");
+        Typography.SetNumeralAlignment(codeText, FontNumeralAlignment.Tabular);
+
+        center.Children.Add(sourceText);
+        center.Children.Add(codeText);
+        Grid.SetColumn(center, 1);
+        grid.Children.Add(center);
+
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0)
+        };
+
+        var copyLbl = new TextBlock
+        {
+            Text = "Copy",
+            FontSize = 10.5,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        copyLbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        copyLbl.SetResourceReference(TextBlock.ForegroundProperty, "NotchAccentForegroundBrush");
+
+        var copyBtn = new Border
+        {
+            Height = 20,
+            Padding = new Thickness(8, 0, 8, 0),
+            CornerRadius = new CornerRadius(10),
+            Cursor = Cursors.Hand,
+            ToolTip = "Copy verification code",
+            Child = copyLbl
+        };
+        copyBtn.SetResourceReference(Border.BackgroundProperty, "NotchAccentBrush");
+        copyBtn.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            CopyActiveOtp();
+        };
+
+        var dismissBtn = new Border
+        {
+            Width = 18,
+            Height = 18,
+            Margin = new Thickness(5, 0, 0, 0),
+            CornerRadius = new CornerRadius(9),
+            Cursor = Cursors.Hand,
+            ToolTip = "Dismiss",
+            Child = CoveIcons.Create(CoveIcons.Close, 9.5, "NotchTextSecondary", strokeThickness: 1.8)
+        };
+        dismissBtn.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
+        dismissBtn.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            _otpService.DismissActive();
+            SetActiveOtp(null);
+        };
+
+        actions.Children.Add(copyBtn);
+        actions.Children.Add(dismissBtn);
+        Grid.SetColumn(actions, 2);
+        grid.Children.Add(actions);
+
+        grid.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            CopyActiveOtp();
+        };
+
+        return grid;
+    }
+
+    private void CopyActiveOtp()
+    {
+        if (_activeOtp is not { } otp) return;
+        _clipboard.CopyText(otp.Code);
+        _otpService.DismissActive();
+        SetActiveOtp(null);
+        _osd.Publish(new OsdNotification(OsdKind.Toast, "\uE8C8", $"Copied {otp.DisplayCode}", DurationMs: 1300));
+    }
+
+    private Grid BuildScreenshotCompactStrip(out Image thumbImg, out TextBlock metaText)
+    {
+        var grid = new Grid
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed
+        };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        thumbImg = new Image
+        {
+            Width = 44,
+            Height = 32,
+            Stretch = Stretch.UniformToFill
+        };
+        RenderOptions.SetBitmapScalingMode(thumbImg, BitmapScalingMode.HighQuality);
+
+        var thumbFrame = new Border
+        {
+            Width = 44,
+            Height = 32,
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            BorderBrush = ArtRimBrush,
+            Cursor = Cursors.Hand,
+            ToolTip = "Drag into any app or folder · Click to mark up",
+            Child = thumbImg
+        };
+        thumbFrame.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
+        CoveUiChrome.AttachRoundedClip(thumbFrame, 6);
+
+        thumbFrame.MouseLeftButtonDown += (_, e) =>
+        {
+            e.Handled = true;
+            _screenshotMouseDown = true;
+            _screenshotDragStart = e.GetPosition(thumbFrame);
+        };
+        thumbFrame.MouseMove += (_, e) =>
+        {
+            if (!_screenshotMouseDown || e.LeftButton != MouseButtonState.Pressed) return;
+            Point cur = e.GetPosition(thumbFrame);
+            if (Math.Abs(cur.X - _screenshotDragStart.X) < 5 && Math.Abs(cur.Y - _screenshotDragStart.Y) < 5)
+                return;
+
+            _screenshotMouseDown = false;
+            StartScreenshotDragOut(thumbFrame);
+        };
+        thumbFrame.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            bool wasClick = _screenshotMouseDown;
+            _screenshotMouseDown = false;
+            if (wasClick)
+                OpenActiveScreenshotMarkup();
+        };
+        grid.Children.Add(thumbFrame);
+
+        var textStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(9, 0, 6, 0)
+        };
+        var titleLbl = new TextBlock
+        {
+            Text = "Screenshot",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold
+        };
+        titleLbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        titleLbl.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextPrimary");
+
+        metaText = new TextBlock
+        {
+            Text = "Drag out or Draw",
+            FontSize = 10,
+            FontWeight = FontWeights.Medium
+        };
+        metaText.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        metaText.SetResourceReference(TextBlock.ForegroundProperty, "NotchTextSecondary");
+        Typography.SetNumeralAlignment(metaText, FontNumeralAlignment.Tabular);
+
+        textStack.Children.Add(titleLbl);
+        textStack.Children.Add(metaText);
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
+
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        var drawInner = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var penIcon = CoveIcons.Create(CoveIcons.Pen, 11, "NotchAccentForegroundBrush", strokeThickness: 1.75);
+        if (penIcon is FrameworkElement pfe) pfe.Margin = new Thickness(0, 0, 4, 0);
+        var drawLbl = new TextBlock
+        {
+            Text = "Draw",
+            FontSize = 10.5,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        drawLbl.SetResourceReference(TextBlock.FontFamilyProperty, "FontPrimary");
+        drawLbl.SetResourceReference(TextBlock.ForegroundProperty, "NotchAccentForegroundBrush");
+        drawInner.Children.Add(penIcon);
+        drawInner.Children.Add(drawLbl);
+
+        var drawBtn = new Border
+        {
+            Height = 22,
+            Padding = new Thickness(8, 0, 9, 0),
+            CornerRadius = new CornerRadius(11),
+            Cursor = Cursors.Hand,
+            ToolTip = "Annotate screenshot",
+            Child = drawInner
+        };
+        drawBtn.SetResourceReference(Border.BackgroundProperty, "NotchAccentBrush");
+        drawBtn.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            OpenActiveScreenshotMarkup();
+        };
+
+        var dismissBtn = new Border
+        {
+            Width = 20,
+            Height = 20,
+            Margin = new Thickness(5, 0, 0, 0),
+            CornerRadius = new CornerRadius(10),
+            Cursor = Cursors.Hand,
+            ToolTip = "Dismiss (kept in Clipboard History)",
+            Child = CoveIcons.Create(CoveIcons.Close, 9.5, "NotchTextSecondary", strokeThickness: 1.8)
+        };
+        dismissBtn.SetResourceReference(Border.BackgroundProperty, "NotchSubtleFill");
+        dismissBtn.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            SetActiveScreenshot(null);
+        };
+
+        actions.Children.Add(drawBtn);
+        actions.Children.Add(dismissBtn);
+        Grid.SetColumn(actions, 2);
+        grid.Children.Add(actions);
+
+        return grid;
+    }
+
+    private void StartScreenshotDragOut(DependencyObject source)
+    {
+        if (_activeScreenshot is null) return;
+        string path = !string.IsNullOrEmpty(_activeScreenshotDragPath) && File.Exists(_activeScreenshotDragPath)
+            ? _activeScreenshotDragPath
+            : _activeScreenshot.ImagePath;
+        if (!File.Exists(path)) return;
+
+        _isDraggingOut = true;
+        try
+        {
+            var data = new DataObject(DataFormats.FileDrop, new[] { path });
+            DragDrop.DoDragDrop(source, data, DragDropEffects.Copy);
+        }
+        catch { }
+        finally
+        {
+            _isDraggingOut = false;
+        }
+    }
+
+    private void OpenActiveScreenshotMarkup()
+    {
+        if (_activeScreenshot is not { } item || !File.Exists(item.ImagePath))
+            return;
+
+        if (_markupWindow is { IsVisible: true })
+            _markupWindow.Close();
+
+        var win = new ScreenshotMarkupWindow(item.ImagePath, _clipboard, _osd, exportedPath =>
+        {
+            if (!File.Exists(exportedPath)) return;
+            _activeScreenshotDragPath = exportedPath;
+            _screenshotThumb.Source = LoadThumbBitmap(exportedPath, 96);
+        });
+        win.Closed += (_, _) => { if (ReferenceEquals(_markupWindow, win)) _markupWindow = null; };
+        _markupWindow = win;
+        SetActiveScreenshot(null);
+        win.Show();
+        win.Activate();
+    }
+
+    private static string? PrepareFriendlyScreenshotDragFile(ScreenshotLandingItem item)
+    {
+        try
+        {
+            if (!File.Exists(item.ImagePath)) return null;
+            string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Cove", "Screenshots");
+            Directory.CreateDirectory(dir);
+            string dest = System.IO.Path.Combine(dir, ScreenshotDetector.BuildFriendlyFileName(item.CapturedAtUtc.ToLocalTime()));
+            File.Copy(item.ImagePath, dest, overwrite: true);
+            return dest;
+        }
+        catch
+        {
+            return item.ImagePath;
+        }
+    }
+
+    private static BitmapSource? LoadThumbBitmap(string path, int decodeWidth)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.DecodePixelWidth = decodeWidth;
+            bmp.StreamSource = fs;
+            bmp.EndInit();
+            bmp.Freeze();
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     protected override void OnClosed(EventArgs e)
     {
         _isClosed = true;
@@ -3349,6 +3798,8 @@ public sealed class DynamicIslandWindow : Window
         _hoverCloseTimer.Stop();
         _tickTimer.Stop();
         _eqTimer.Stop();
+        try { _markupWindow?.Close(); } catch { }
+        _markupWindow = null;
         _shelfMetaCache.Clear();
         _springHost.Dispose();
         base.OnClosed(e);

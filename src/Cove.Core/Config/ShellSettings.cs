@@ -100,6 +100,7 @@ public sealed class ShellSettings
         ["workspaces"] = true,
         ["media-notch"] = true,
         ["telemetry"] = false,
+        ["system-tray"] = true,
         ["audio-quick"] = true,
         ["battery-status"] = true,
         ["control-center"] = true,
@@ -122,6 +123,8 @@ public sealed class TopBarSettings
     public bool ReserveAppBarSpace { get; set; } = true;
     public bool HideOnFullscreen { get; set; } = true;
     public string ClockFormat { get; set; } = "ddd MMM d  HH:mm";
+    public bool EnableSystemTrayHost { get; set; } = true;
+    public List<string> PinnedTrayIcons { get; set; } = new();
 }
 
 public sealed class NotchSettings
@@ -130,6 +133,9 @@ public sealed class NotchSettings
     public NotchIdleMode IdleMode { get; set; } = NotchIdleMode.MinimalPill;
     public bool EnableSyncedLyrics { get; set; } = true;
     public bool ShowPrivacyIndicators { get; set; } = true;
+    public bool EnableOtpDetection { get; set; } = true;
+    public bool EnableScreenshotLanding { get; set; } = true;
+    public int ScreenshotLandingDurationMs { get; set; } = 8000;
     public bool ExpandOnHover { get; set; } = true;
     public int HoverExpandDelayMs { get; set; } = 140;
 }
@@ -149,6 +155,8 @@ public sealed class DockSettings
     public double MagnificationStrength { get; set; } = 1.28;
     public bool ShowRunningIndicators { get; set; } = true;
     public bool ShowTooltips { get; set; } = true;
+    public bool ShowHoverWindowPreviews { get; set; } = true;
+    public bool EnableDockMediaControls { get; set; } = true;
     public bool ShowLauncherButton { get; set; } = true;
     public bool ShowBorder { get; set; } = true;
     public List<PinnedAppEntry> PinnedApps { get; set; } = CreateDefaultPinnedApps();
